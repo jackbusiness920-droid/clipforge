@@ -44,6 +44,9 @@ MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_SECONDS", str(24 * 60 * 60)))
 RATE_LIMIT_PER_HOUR = int(os.getenv("RATE_LIMIT_PER_HOUR", "20"))
 MAX_ACTIVE_JOBS = int(os.getenv("MAX_ACTIVE_JOBS", "4"))
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "1500")) * 1024 * 1024
+BGUTIL_HOME = Path(os.getenv("BGUTIL_HOME", "/opt/bgutil/server"))
+POT_PROVIDER_OK = False
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -78,7 +81,7 @@ def extract_video_id(raw_url: str) -> str | None:
     return candidate if VIDEO_ID_RE.fullmatch(candidate or "") else None
 
 
-INDEX_HTML = '<!doctype html><html lang="it"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1">\n<title>ClipForge — clip automatiche da YouTube</title><style>\n*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0b12;color:#f4f4f8}\n.wrap{max-width:980px;margin:auto;padding:24px 16px 64px}h1{font-size:42px;margin:8px 0 4px}h1 span{color:#8b5cf6}\n.sub{color:#b9b9c9;font-size:17px;line-height:1.45}.card{background:#151522;border:1px solid #26263a;border-radius:18px;padding:20px;margin:16px 0}\nlabel{display:block;font-weight:650;margin:14px 0 6px}input[type=url],select{width:100%;padding:14px;border-radius:12px;border:1px solid #34344d;background:#0e0e18;color:#fff;font-size:16px}\n.check{display:flex;gap:10px;align-items:flex-start;margin:16px 0;color:#d8d8e6;line-height:1.4}.check input{width:20px;height:20px;flex:none}\nbutton{width:100%;padding:16px;border:0;border-radius:14px;background:#7c3aed;color:#fff;font-size:18px;font-weight:750}button:disabled{opacity:.55}\n.status{margin-top:14px;padding:13px;border-radius:12px;background:#0e0e18;border:1px solid #2a2a42;line-height:1.45;white-space:pre-wrap;word-break:break-word}\n.ok{border-color:#14532d;color:#bbf7d0}.err{border-color:#7f1d1d;color:#fecaca}\n.bar{height:10px;background:#23233a;border-radius:99px;overflow:hidden;margin-top:10px;display:none}.bar i{display:block;height:100%;width:0;background:#8b5cf6;transition:width .4s}\n.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}.clip{background:#151522;border:1px solid #26263a;border-radius:16px;padding:12px}\n.clip video{width:100%;aspect-ratio:9/16;background:#000;border-radius:12px}.score{font-weight:800;font-size:18px;margin:10px 0 4px}\n.meta{color:#b9b9c9;font-size:14px;line-height:1.45}a.dl{display:block;text-align:center;margin-top:10px;padding:12px;border-radius:12px;background:#23233a;color:#fff;text-decoration:none;font-weight:700}\n.pill{display:inline-block;padding:5px 10px;border:1px solid #34344d;border-radius:99px;color:#d8d8e6;font-size:13px;margin:2px}\n</style></head><body><div class="wrap">\n<h1>Clip<span>Forge</span></h1>\n<p class="sub">Incolla un link YouTube: il server scarica il video, trova i momenti forti e crea <b>tutte le clip verticali</b> che trova. <b>Nessun limite di durata.</b> Video più lunghi richiedono più tempo.</p>\n<span class="pill">Durata illimitata</span><span class="pill">Tutte le clip trovate</span><span class="pill">Verticale 9:16</span><span class="pill">Sottotitoli karaoke parola per parola</span>\n<div class="card"><div id="server" class="status">Controllo server…</div>\n<label>Link YouTube</label><input id="url" type="url" inputmode="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off">\n<label>Layout clip</label><select id="layout">\n<option value="blur" selected>Video intero con sfondo sfocato (consigliato)</option>\n<option value="split">Streamer sopra (facecam automatica) / gameplay sotto</option>\n<option value="crop">Riempimento verticale</option></select>\n<label class="check"><input id="rights" type="checkbox"><span>Confermo che il video è mio oppure ho il permesso di usarlo.</span></label>\n<button id="go">Crea le clip</button>\n<div class="bar" id="barwrap"><i id="bar"></i></div>\n<div id="status" class="status" style="display:none"></div></div>\n<h2 id="rt" style="display:none"></h2><div id="results" class="grid"></div></div>\n<script>\nconst $=i=>document.getElementById(i);\nconst fmt=s=>{s=Math.max(0,Math.round(s||0));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+":":"")+String(m).padStart(2,"0")+":"+String(x).padStart(2,"0")};\nasync function check(){try{const r=await fetch("/health",{cache:"no-store"}),d=await r.json();if(!r.ok||!d.ok)throw Error("HTTP "+r.status);\n$("server").className="status ok";$("server").textContent="✅ Server collegato e pronto. Nessun limite di durata, tutte le clip dei momenti forti trovati."}\ncatch(e){$("server").className="status err";$("server").textContent="❌ Server non raggiungibile. Riprova tra poco o avvisa Muse in chat. ("+e.message+")"}}\ncheck();\nlet timer=null,started=0,shownClips=0;\nfunction st(t,c){const e=$("status");e.style.display="block";e.className="status "+(c||"");e.textContent=t}\nfunction prog(p){$("barwrap").style.display="block";$("bar").style.width=Math.max(0,Math.min(100,p||0))+"%"}\nfunction doneBtn(){$("go").disabled=false;$("go").textContent="Crea le clip"}\nasync function poll(id){try{const r=await fetch("/api/jobs/"+id,{cache:"no-store"}),d=await r.json();\nif(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status));const j=d.job,el=Math.round((Date.now()-started)/1000);prog(j.progress);\nif(j.status==="done"){clearInterval(timer);doneBtn();st("✅ Fatto in "+fmt(el)+": "+j.clips.length+" clip trovate.","ok");show(j.clips);return}\nif(j.status==="error"){clearInterval(timer);doneBtn();st("❌ "+(j.error||j.message),"err");return}\nif(j.clips&&j.clips.length>shownClips)show(j.clips,true);st("⏳ "+j.message+" · "+j.progress+"% · tempo trascorso "+fmt(el)+"\\nLascia questa pagina aperta. Le clip già pronte compaiono qui sotto: puoi guardarle e scaricarle subito, senza aspettare il 100%.")}\ncatch(e){st("⚠️ Connessione momentaneamente persa ("+e.message+"). Riprovo automaticamente…")}}\nfunction show(clips,partial){$("rt").style.display="block";$("rt").textContent=partial?clips.length+" clip già pronte (altre in arrivo…)":clips.length+" clip trovate";\nclips.slice(shownClips).forEach((c,off)=>{const i=shownClips+off;const d=document.createElement("div");d.className="clip";\nconst rs=Array.isArray(c.reasons)?c.reasons.join(" · "):"";\nd.innerHTML=\'<video controls preload="none" playsinline src="\'+c.download_url+\'?inline=1"></video><div class="score">#\'+(i+1)+" · Score "+c.score+\'</div><div class="meta">Momento forte a \'+fmt(c.peak_time)+" · clip "+fmt(c.start)+"–"+fmt(c.end)+(c.subtitles_burned?"<br>Sottotitoli karaoke inclusi":"")+(c.facecam_detected?"<br>Facecam trovata automaticamente":(c.layout_used==="blur"&&c.facecam_detected===false?"<br>Facecam non trovata: layout sfocato":""))+(rs?"<br>"+rs:"")+\'</div><a class="dl" href="\'+c.download_url+\'" download>Scarica MP4</a>\';\n$("results").appendChild(d)});shownClips=clips.length;if(!partial)$("rt").scrollIntoView({behavior:"smooth"})}\n$("go").onclick=async()=>{const url=$("url").value.trim();\nif(!url)return st("Incolla prima un link YouTube.","err");\nif(!$("rights").checked)return st("Conferma che il video è tuo o che hai il permesso di usarlo.","err");\n$("go").disabled=true;$("go").textContent="Lavoro in corso…";$("results").innerHTML="";$("rt").style.display="none";\nshownClips=0;prog(2);st("Invio il link al server…");\ntry{const r=await fetch("/api/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:url,rights_confirmed:true,layout:$("layout").value})});\nconst d=await r.json();if(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status));\nstarted=Date.now();st("⏳ Lavoro avviato. Scarico e analizzo il video…");\nclearInterval(timer);timer=setInterval(()=>poll(d.job.id),3000);poll(d.job.id)}\ncatch(e){doneBtn();st("❌ "+e.message,"err")}};\n</script></body></html>'
+INDEX_HTML = '<!doctype html><html lang="it"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1">\n<title>ClipForge — clip automatiche da YouTube</title><style>\n*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0b12;color:#f4f4f8}\n.wrap{max-width:980px;margin:auto;padding:24px 16px 64px}h1{font-size:42px;margin:8px 0 4px}h1 span{color:#8b5cf6}\n.sub{color:#b9b9c9;font-size:17px;line-height:1.45}.card{background:#151522;border:1px solid #26263a;border-radius:18px;padding:20px;margin:16px 0}\nlabel{display:block;font-weight:650;margin:14px 0 6px}input[type=url],select{width:100%;padding:14px;border-radius:12px;border:1px solid #34344d;background:#0e0e18;color:#fff;font-size:16px}\n.check{display:flex;gap:10px;align-items:flex-start;margin:16px 0;color:#d8d8e6;line-height:1.4}.check input{width:20px;height:20px;flex:none}\nbutton{width:100%;padding:16px;border:0;border-radius:14px;background:#7c3aed;color:#fff;font-size:18px;font-weight:750}button:disabled{opacity:.55}\n.status{margin-top:14px;padding:13px;border-radius:12px;background:#0e0e18;border:1px solid #2a2a42;line-height:1.45;white-space:pre-wrap;word-break:break-word}\n.ok{border-color:#14532d;color:#bbf7d0}.err{border-color:#7f1d1d;color:#fecaca}\n.bar{height:10px;background:#23233a;border-radius:99px;overflow:hidden;margin-top:10px;display:none}.bar i{display:block;height:100%;width:0;background:#8b5cf6;transition:width .4s}\n.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}.clip{background:#151522;border:1px solid #26263a;border-radius:16px;padding:12px}\n.clip video{width:100%;aspect-ratio:9/16;background:#000;border-radius:12px}.score{font-weight:800;font-size:18px;margin:10px 0 4px}\n.meta{color:#b9b9c9;font-size:14px;line-height:1.45}a.dl{display:block;text-align:center;margin-top:10px;padding:12px;border-radius:12px;background:#23233a;color:#fff;text-decoration:none;font-weight:700}\n.pill{display:inline-block;padding:5px 10px;border:1px solid #34344d;border-radius:99px;color:#d8d8e6;font-size:13px;margin:2px}\n</style></head><body><div class="wrap">\n<h1>Clip<span>Forge</span></h1>\n<p class="sub">Incolla un link YouTube: il server scarica il video, trova i momenti forti e crea <b>tutte le clip verticali</b> che trova. <b>Nessun limite di durata.</b> Video più lunghi richiedono più tempo.</p>\n<span class="pill">Durata illimitata</span><span class="pill">Tutte le clip trovate</span><span class="pill">Verticale 9:16</span><span class="pill">Sottotitoli karaoke parola per parola</span>\n<div class="card"><div id="server" class="status">Controllo server…</div>\n<label>Link YouTube</label><input id="url" type="url" inputmode="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off">\n<label>Oppure carica il file video (funziona sempre, senza YouTube)</label><input id="file" type="file" accept="video/mp4,video/webm,video/x-matroska,video/quicktime,.mkv,.mov,.m4v" style="width:100%;padding:12px;border-radius:12px;border:1px dashed #4c4c6e;background:#0e0e18;color:#fff"><div class="meta" style="margin-top:6px">Se scegli un file, viene usato quello e il link viene ignorato. Nota: con il file caricato non ci sono sottotitoli karaoke (mancano i sottotitoli YouTube).</div><label>Layout clip</label><select id="layout">\n<option value="blur" selected>Video intero con sfondo sfocato (consigliato)</option>\n<option value="split">Streamer sopra (facecam automatica) / gameplay sotto</option>\n<option value="crop">Riempimento verticale</option></select>\n<label>Lingua sottotitoli karaoke</label><select id="sublang">\n<option value="it" selected>Italiano (tradotti dall’inglese)</option>\n<option value="en">Inglese (originali)</option>\n<option value="auto">Automatico (originale se disponibile)</option></select>\n<label class="check"><input id="rights" type="checkbox"><span>Confermo che il video è mio oppure ho il permesso di usarlo.</span></label>\n<button id="go">Crea le clip</button>\n<div class="bar" id="barwrap"><i id="bar"></i></div>\n<div id="status" class="status" style="display:none"></div></div>\n<h2 id="rt" style="display:none"></h2><div id="results" class="grid"></div></div>\n<script>\nconst $=i=>document.getElementById(i);\nconst fmt=s=>{s=Math.max(0,Math.round(s||0));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+":":"")+String(m).padStart(2,"0")+":"+String(x).padStart(2,"0")};\nasync function check(){try{const r=await fetch("/health",{cache:"no-store"}),d=await r.json();if(!r.ok||!d.ok)throw Error("HTTP "+r.status);\n$("server").className="status ok";$("server").textContent="✅ Server collegato e pronto. Nessun limite di durata, tutte le clip dei momenti forti trovati."}\ncatch(e){$("server").className="status err";$("server").textContent="❌ Server non raggiungibile. Riprova tra poco o avvisa Muse in chat. ("+e.message+")"}}\ncheck();\nlet timer=null,started=0,shownClips=0;\nfunction st(t,c){const e=$("status");e.style.display="block";e.className="status "+(c||"");e.textContent=t}\nfunction prog(p){$("barwrap").style.display="block";$("bar").style.width=Math.max(0,Math.min(100,p||0))+"%"}\nfunction doneBtn(){$("go").disabled=false;$("go").textContent="Crea le clip"}\nasync function poll(id){try{const r=await fetch("/api/jobs/"+id,{cache:"no-store"}),d=await r.json();\nif(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status));const j=d.job,el=Math.round((Date.now()-started)/1000);prog(j.progress);\nif(j.status==="done"){clearInterval(timer);doneBtn();st("✅ Fatto in "+fmt(el)+": "+j.clips.length+" clip trovate.","ok");show(j.clips);return}\nif(j.status==="error"){clearInterval(timer);doneBtn();st("❌ "+(j.error||j.message),"err");return}\nif(j.clips&&j.clips.length>shownClips)show(j.clips,true);st("⏳ "+j.message+" · "+j.progress+"% · tempo trascorso "+fmt(el)+"\\nLascia questa pagina aperta. Le clip già pronte compaiono qui sotto: puoi guardarle e scaricarle subito, senza aspettare il 100%.")}\ncatch(e){st("⚠️ Connessione momentaneamente persa ("+e.message+"). Riprovo automaticamente…")}}\nfunction show(clips,partial){$("rt").style.display="block";$("rt").textContent=partial?clips.length+" clip già pronte (altre in arrivo…)":clips.length+" clip trovate";\nclips.slice(shownClips).forEach((c,off)=>{const i=shownClips+off;const d=document.createElement("div");d.className="clip";\nconst rs=Array.isArray(c.reasons)?c.reasons.join(" · "):"";\nd.innerHTML=\'<video controls preload="none" playsinline src="\'+c.download_url+\'?inline=1"></video><div class="score">#\'+(i+1)+" · Score "+c.score+\'</div><div class="meta">Momento forte a \'+fmt(c.peak_time)+" · clip "+fmt(c.start)+"–"+fmt(c.end)+(c.subtitles_burned?"<br>Sottotitoli karaoke inclusi":"")+(c.facecam_detected?"<br>Facecam trovata automaticamente":(c.layout_used==="blur"&&c.facecam_detected===false?"<br>Facecam non trovata: layout sfocato":""))+(rs?"<br>"+rs:"")+\'</div><a class="dl" href="\'+c.download_url+\'" download>Scarica MP4</a>\';\n$("results").appendChild(d)});shownClips=clips.length;if(!partial)$("rt").scrollIntoView({behavior:"smooth"})}\n$("go").onclick=async()=>{const url=$("url").value.trim();const file=$("file").files[0];\nif(!url&&!file)return st("Incolla un link YouTube oppure scegli un file video.","err");\nif(!$("rights").checked)return st("Conferma che il video è tuo o che hai il permesso di usarlo.","err");\n$("go").disabled=true;$("go").textContent="Lavoro in corso…";$("results").innerHTML="";$("rt").style.display="none";\nshownClips=0;prog(2);st("Invio il link al server…");\ntry{let d;\nif(file){st("Carico il file sul server… 0%");d=await new Promise((res,rej)=>{const x=new XMLHttpRequest();\nx.open("POST","/api/jobs/upload?layout="+encodeURIComponent($("layout").value)+"&sublang="+encodeURIComponent($("sublang").value)+"&rights=1&filename="+encodeURIComponent(file.name));\nx.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(100*e.loaded/e.total);prog(Math.max(2,p/3));st("Carico il file sul server… "+p+"%")}};\nx.onload=()=>{try{const j=JSON.parse(x.responseText);if(x.status>=200&&x.status<300&&j.ok)res(j);else rej(Error(j.error||("HTTP "+x.status)))}catch(e){rej(Error("HTTP "+x.status))}};\nx.onerror=()=>rej(Error("connessione persa durante il caricamento"));x.send(file)})}\nelse{const r=await fetch("/api/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:url,rights_confirmed:true,layout:$("layout").value,sub_lang:$("sublang").value})});\nd=await r.json();if(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status))}\nstarted=Date.now();st("⏳ Lavoro avviato. Scarico e analizzo il video…");\nclearInterval(timer);timer=setInterval(()=>poll(d.job.id),3000);poll(d.job.id)}\ncatch(e){doneBtn();st("❌ "+e.message,"err")}};\n</script></body></html>'
 
 
 @dataclass
@@ -87,6 +90,8 @@ class Job:
     video_id: str
     url: str
     layout: str = "blur"
+    sub_lang: str = "it"  # it=tradotti IT, en=originali EN, auto=originale se c'è
+    source_type: str = "youtube"  # youtube|upload
     status: str = "queued"  # queued|downloading|analyzing|rendering|done|error
     progress: int = 0
     message: str = "In coda"
@@ -104,6 +109,8 @@ class Job:
             "message": self.message,
             "error": self.error,
             "clips": self.clips,
+            "layout": self.layout,
+            "sub_lang": self.sub_lang,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -158,7 +165,9 @@ def download_video(job: Job, workdir: Path) -> Path:
         "--write-subs",
         "--write-auto-subs",
         "--sub-langs",
-        "it.*,en.*",
+        # it: traccia italiana (anche tradotta automaticamente da en,
+        # es. it-en); en/auto: originale inglese prima, italiano riserva.
+        "it.*,en.*" if job.sub_lang == "it" else "en.*,it.*",
         # json3 contiene i tempi di ogni parola (serve per il karaoke);
         # se non c'è, yt-dlp ripiega su srt e distribuiamo noi le parole.
         "--sub-format",
@@ -208,14 +217,31 @@ def download_video(job: Job, workdir: Path) -> Path:
             pass
         command[1:1] = ["--cookies", str(cookies_file)]
 
-    # YouTube blocca spesso gli IP dei datacenter: proviamo più "client"
-    # del player, alcuni vengono bloccati molto meno del client web.
+    # V6 no-cookie: prima tentativi SENZA cookie con PO token provider
+    # locale (bgutil su 127.0.0.1:4416, client mweb) e client default.
+    # I cookie (se presenti) sono l'ultima risorsa: così quelli scaduti
+    # non avvelenano i primi tentativi e quelli validi durano di più.
+    # Nota onesta: il PO token NON garantisce di superare il muro IP
+    # datacenter ("Sign in to confirm you're not a bot"); in quel caso
+    # resta il caricamento diretto del file dal sito.
+    base = [part for part in command]
+    if cookies_file is not None:
+        cookie_args = ["--cookies", str(cookies_file)]
+        base = [part for part in base if part not in cookie_args]
+        # rimuove anche il valore rimasto se l'ordine differiva
+        base = [part for part in base if part != str(cookies_file)]
+    else:
+        cookie_args = []
     strategies: list[list[str]] = [
+        ["--extractor-args", "youtube:player_client=default,mweb"],
         [],
-        ["--extractor-args", "youtube:player_client=tv,web_safari"],
-        ["--extractor-args", "youtube:player_client=android_vr,ios"],
-        ["--extractor-args", "youtube:player_client=mweb,tv_embedded"],
+        ["--extractor-args", "youtube:player_client=tv_samsung,visionos,web_embedded"],
     ]
+    if cookie_args:
+        strategies += [
+            cookie_args + ["--extractor-args", "youtube:player_client=default,mweb"],
+            cookie_args,
+        ]
     result = None
     for index, extra in enumerate(strategies):
         if index:
@@ -227,7 +253,7 @@ def download_video(job: Job, workdir: Path) -> Path:
             )
             for old in workdir.glob("source.*"):
                 old.unlink(missing_ok=True)
-        attempt = command[:-1] + extra + [command[-1]]
+        attempt = base[:-1] + extra + [base[-1]]
         result = run(attempt)
         if result.returncode == 0:
             break
@@ -248,7 +274,8 @@ def download_video(job: Job, workdir: Path) -> Path:
         raise RuntimeError(
             "Download non riuscito. Possibili cause: video privato, restrizioni "
             "di età/regione, live in corso, video troppo lungo oppure YouTube "
-            f"sta bloccando l'IP del server.\n{tail[-1500:]}"
+            f"sta bloccando l'IP del server. In quel caso carica il file video "
+            f"direttamente dal sito (funziona sempre).\n{tail[-1500:]}"
         )
     videos = [
         p
@@ -487,6 +514,9 @@ def make_ass(
         "ScriptType: v4.00+",
         "PlayResX: 720",
         "PlayResY: 1280",
+        # WrapStyle 2 = niente a-capo automatico: una sola riga, sempre
+        # nella stessa posizione (niente blocchi che salgono random).
+        "WrapStyle: 2",
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
@@ -587,12 +617,21 @@ def srt_to_words(
     return words
 
 
-def load_subtitle_words(workdir: Path) -> list[tuple[float, float, str]]:
-    """Preferisce json3 (italiano prima), altrimenti SRT distribuito."""
+def load_subtitle_words(
+    workdir: Path, sub_lang: str = "it"
+) -> list[tuple[float, float, str]]:
+    """Preferisce json3 nella lingua scelta, altrimenti SRT distribuito.
+
+    it = italiano (anche tradotto, file tipo source.it-en.json3);
+    en/auto = inglese originale prima, italiano come riserva.
+    """
+    preferred = "it" if sub_lang == "it" else "en"
 
     def lang_rank(path: Path) -> int:
-        name = path.name.lower()
-        return 0 if ".it" in name else 1
+        parts = path.name.lower().split(".")
+        # source.<lang>[-<src>].json3 -> lingua primaria = prima parte
+        primary = parts[1].split("-")[0] if len(parts) > 2 else ""
+        return 0 if primary == preferred else 1
 
     json3_files = sorted(workdir.glob("source*.json3"), key=lang_rank)
     if json3_files:
@@ -608,7 +647,11 @@ def load_subtitle_words(workdir: Path) -> list[tuple[float, float, str]]:
 def group_words(
     words: list[tuple[float, float, str]], clip_start: float, clip_end: float
 ) -> list[list[tuple[float, float, str]]]:
-    """Gruppi brevi da mostrare insieme: max 5 parole, pause e punteggiatura."""
+    """Gruppi brevi per hook/ritenzione: max 4 parole (spesso 3), una riga.
+
+    Oltre alle 4 parole c'è un tetto di caratteri: con font grande una
+    riga sola resta leggibile e non va a capo (niente salti di posizione).
+    """
     selected = [w for w in words if w[1] > clip_start and w[0] < clip_end]
     groups: list[list[tuple[float, float, str]]] = []
     current: list[tuple[float, float, str]] = []
@@ -616,7 +659,13 @@ def group_words(
         if current:
             gap = word[0] - current[-1][1]
             span = word[1] - current[0][0]
-            if len(current) >= 5 or gap > 0.8 or span > 2.6:
+            chars = sum(len(w[2]) + 1 for w in current)
+            if (
+                len(current) >= 4
+                or (len(current) >= 2 and chars + len(word[2]) > 19)
+                or gap > 0.7
+                or span > 2.0
+            ):
                 groups.append(current)
                 current = []
         current.append(word)
@@ -640,18 +689,24 @@ def make_ass_karaoke(
         "ScriptType: v4.00+",
         "PlayResX: 720",
         "PlayResY: 1280",
+        # WrapStyle 2 = niente a-capo automatico: una sola riga, sempre
+        # nella stessa posizione (niente blocchi che salgono random).
+        "WrapStyle: 2",
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         # Primary = colore evidenziato (giallo), Secondary = parola non ancora detta (bianco)
-        "Style: Karaoke,Arial,60,&H0000FFFF,&H00FFFFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,5,2,2,40,40,190,1",
+        "Style: Karaoke,Arial,52,&H0000FFFF,&H00FFFFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,5,2,2,40,40,190,1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
-    for group in groups:
+    for gi, group in enumerate(groups):
         start = max(group[0][0], clip_start) - clip_start
-        end = min(group[-1][1] + 0.15, clip_end) - clip_start
+        # Mai sovrapporre due blocchi: libass sposterebbe il secondo
+        # più in alto per evitare la collisione (posizione "random").
+        next_start = groups[gi + 1][0][0] if gi + 1 < len(groups) else clip_end
+        end = min(group[-1][1] + 0.15, next_start, clip_end) - clip_start
         if end <= start:
             end = start + 0.4
         parts = []
@@ -668,6 +723,9 @@ def make_ass_karaoke(
             text_parts.append(f"{{\\k{centis}}}{clean}")
         lines.append(
             f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Karaoke,,0,0,0,,"
+            # Posizione FISSA: ancorato in basso al centro (360,1090 su
+            # 720x1280), identica per ogni blocco, qualunque sia il testo.
+            + "{\\an2\\pos(360,1090)}"
             + " ".join(text_parts)
         )
     out.write_text("\n".join(lines), encoding="utf-8")
@@ -726,18 +784,18 @@ def cluster_face_detections(
     # Allarga intorno al volto per includere testa/spalle e riempire la
     # fascia superiore (720x448, rapporto ~1.607) senza deformare.
     target_ratio = 720 / 448
-    crop_w = min(1.0, face_w * 2.7)
+    crop_w = min(1.0, face_w * 3.1)  # V7: margine più largo, bordi faccia non tagliati
     crop_h = crop_w / target_ratio * (16 / 9)  # correzione: coordinate relative su 16:9
     # In coordinate relative, h_rel = w_rel * (W/H) / target_ratio.
     # Con sorgente 16:9 il fattore è (16/9)/1.607 ≈ 1.106; lo ricalcoliamo
     # in detect_facecam passando il rapporto reale tramite face_h minimo.
-    if crop_h < face_h * 1.9:
-        crop_h = face_h * 1.9
+    if crop_h < face_h * 2.15:
+        crop_h = face_h * 2.15
         crop_w = min(1.0, crop_h / 1.106)
     crop_h = min(1.0, crop_h)
     cx, cy = face_x + face_w / 2, face_y + face_h / 2
     crop_x = min(max(cx - crop_w / 2, 0.0), 1.0 - crop_w)
-    crop_y = min(max(cy - crop_h * 0.42, 0.0), 1.0 - crop_h)
+    crop_y = min(max(cy - crop_h * 0.45, 0.0), 1.0 - crop_h)
     return {
         "x": round(crop_x, 4),
         "y": round(crop_y, 4),
@@ -896,7 +954,14 @@ def process_job(job: Job) -> None:
     workdir = DATA_DIR / "jobs" / job.id
     workdir.mkdir(parents=True, exist_ok=True)
     try:
-        source = download_video(job, workdir)
+        if job.source_type == "upload":
+            uploaded = sorted(workdir.glob("source.*"))
+            if not uploaded:
+                raise RuntimeError("File caricato non trovato sul server.")
+            source = uploaded[0]
+            set_job(job, "analyzing", 30, "File ricevuto: analizzo il video")
+        else:
+            source = download_video(job, workdir)
         duration = probe_duration(source)
         if duration <= 0:
             raise RuntimeError("Durata video non leggibile.")
@@ -911,7 +976,7 @@ def process_job(job: Job) -> None:
         if not moments:
             raise RuntimeError("Nessun momento utilizzabile trovato nel video.")
 
-        subtitle_words = load_subtitle_words(workdir)
+        subtitle_words = load_subtitle_words(workdir, job.sub_lang)
 
         facecam = None
         if job.layout == "split":
@@ -1038,7 +1103,8 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "clipforge-cloud",
-                    "version": "v5-facecam-karaoke",
+                    "version": "v7-hook",
+                    "pot_provider": POT_PROVIDER_OK,
                     "yt_dlp": shutil.which("yt-dlp") is not None,
                     "ffmpeg": shutil.which("ffmpeg") is not None,
                     "auth_required": bool(API_KEY),
@@ -1089,8 +1155,79 @@ class Handler(BaseHTTPRequestHandler):
 
         self.json_response(404, {"ok": False, "error": "Endpoint non trovato."})
 
+    def handle_upload(self, parsed) -> None:
+        """Fallback senza YouTube: il browser invia il file video grezzo.
+
+        POST /api/jobs/upload?layout=split&rights=1&filename=video.mp4
+        Body: byte del file (niente multipart, streaming su disco).
+        """
+        if not self.authorized():
+            self.json_response(401, {"ok": False, "error": "Chiave API non valida."})
+            return
+        if self.rate_limited():
+            self.json_response(429, {"ok": False, "error": "Troppi lavori nell'ultima ora."})
+            return
+        query = parse_qs(parsed.query)
+        if query.get("rights", [""])[0] != "1":
+            self.json_response(400, {"ok": False, "error": "Conferma che il video è tuo o che hai il permesso di usarlo."})
+            return
+        layout = query.get("layout", ["blur"])[0].lower()
+        if layout not in {"blur", "split", "crop"}:
+            layout = "blur"
+        sub_lang = query.get("sublang", ["it"])[0].lower()
+        if sub_lang not in {"it", "en", "auto"}:
+            sub_lang = "it"
+        filename = query.get("filename", ["video.mp4"])[0]
+        suffix = Path(filename).suffix.lower()
+        if suffix not in {".mp4", ".webm", ".mkv", ".mov", ".m4v"}:
+            self.json_response(400, {"ok": False, "error": "Formato non supportato: usa MP4, WebM, MKV o MOV."})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0:
+            self.json_response(400, {"ok": False, "error": "Nessun file ricevuto."})
+            return
+        if length > MAX_UPLOAD_BYTES:
+            self.json_response(413, {"ok": False, "error": f"File troppo grande (max {MAX_UPLOAD_BYTES // (1024*1024)} MB sul server gratuito)."})
+            return
+        with JOBS_LOCK:
+            active = sum(1 for e in JOBS.values() if e.status in {"queued", "downloading", "analyzing", "rendering"})
+        if active >= MAX_ACTIVE_JOBS:
+            self.json_response(429, {"ok": False, "error": "Il server è già occupato con altri lavori. Riprova tra qualche minuto."})
+            return
+        job = Job(id=str(uuid.uuid4()), video_id="upload", url="", layout=layout, sub_lang=sub_lang, source_type="upload")
+        workdir = DATA_DIR / "jobs" / job.id
+        workdir.mkdir(parents=True, exist_ok=True)
+        target = workdir / f"source{suffix}"
+        remaining = length
+        try:
+            with target.open("wb") as fh:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    remaining -= len(chunk)
+        except Exception:
+            shutil.rmtree(workdir, ignore_errors=True)
+            self.json_response(500, {"ok": False, "error": "Caricamento interrotto. Riprova."})
+            return
+        if remaining > 0 or target.stat().st_size == 0:
+            shutil.rmtree(workdir, ignore_errors=True)
+            self.json_response(400, {"ok": False, "error": "Caricamento incompleto. Riprova."})
+            return
+        with JOBS_LOCK:
+            JOBS[job.id] = job
+        EXECUTOR.submit(process_job, job)
+        self.json_response(202, {"ok": True, "job": job.public()})
+
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
+        if parsed.path == "/api/jobs/upload":
+            self.handle_upload(parsed)
+            return
         if parsed.path != "/api/jobs":
             self.json_response(404, {"ok": False, "error": "Endpoint non trovato."})
             return
@@ -1112,6 +1249,9 @@ class Handler(BaseHTTPRequestHandler):
         layout = str(payload.get("layout", "blur")).lower()
         if layout not in {"blur", "split", "crop"}:
             layout = "blur"
+        sub_lang = str(payload.get("sub_lang", "it")).lower()
+        if sub_lang not in {"it", "en", "auto"}:
+            sub_lang = "it"
         if not rights:
             self.json_response(
                 400,
@@ -1147,6 +1287,7 @@ class Handler(BaseHTTPRequestHandler):
             video_id=video_id,
             url=f"https://www.youtube.com/watch?v={video_id}",
             layout=layout,
+            sub_lang=sub_lang,
         )
         with JOBS_LOCK:
             JOBS[job.id] = job
@@ -1154,8 +1295,47 @@ class Handler(BaseHTTPRequestHandler):
         self.json_response(202, {"ok": True, "job": job.public()})
 
 
+def start_pot_provider() -> None:
+    """Avvia bgutil PO-token provider in locale (127.0.0.1:4416).
+
+    Se manca o muore, il server continua senza: download con client
+    default, cookie opzionali e upload file restano disponibili.
+    """
+    global POT_PROVIDER_OK
+    deno = shutil.which("deno")
+    entry = BGUTIL_HOME / "src" / "main.ts"
+    if not deno or not entry.exists():
+        print("PO token provider non disponibile (deno o bgutil mancanti)", flush=True)
+        return
+    try:
+        proc = subprocess.Popen(
+            [deno, "run", "--allow-env", "--allow-net",
+             f"--allow-ffi={BGUTIL_HOME}", f"--allow-read={BGUTIL_HOME}",
+             str(entry)],
+            cwd=str(BGUTIL_HOME),
+            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+        )
+    except Exception as exc:
+        print(f"PO token provider non avviato: {exc}", flush=True)
+        return
+    import urllib.request
+    for _ in range(30):
+        if proc.poll() is not None:
+            break
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:4416/ping", timeout=2) as resp:
+                if resp.status == 200:
+                    POT_PROVIDER_OK = True
+                    print("PO token provider attivo su 127.0.0.1:4416", flush=True)
+                    return
+        except Exception:
+            time.sleep(1)
+    print("PO token provider non risponde: continuo senza", flush=True)
+
+
 def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    threading.Thread(target=start_pot_provider, daemon=True).start()
     threading.Thread(target=cleanup_old_jobs, daemon=True).start()
     print(f"ClipForge Cloud in ascolto su {HOST}:{PORT}, dati in {DATA_DIR}", flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
