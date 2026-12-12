@@ -6,9 +6,9 @@ ENV PYTHONUNBUFFERED=1 \
     DATA_DIR=/data
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl nodejs \
+    && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir --upgrade "yt-dlp[default]"
+    && pip install --no-cache-dir --upgrade "yt-dlp[default,deno]"
 
 WORKDIR /app
 COPY app/server.py /app/server.py
