@@ -194,6 +194,16 @@ def download_video(job: Job, workdir: Path) -> Path:
         except Exception:
             cookies_file = None
     if cookies_file is not None:
+        # yt-dlp riscrive il file cookie a fine download: il Secret File
+        # su Render è in sola lettura, quindi ne passiamo una copia
+        # scrivibile nella cartella di lavoro del job.
+        try:
+            writable = workdir / "cookies.txt"
+            if cookies_file.resolve() != writable.resolve():
+                shutil.copyfile(cookies_file, writable)
+            cookies_file = writable
+        except Exception:
+            pass
         command[1:1] = ["--cookies", str(cookies_file)]
 
     # YouTube blocca spesso gli IP dei datacenter: proviamo più "client"
