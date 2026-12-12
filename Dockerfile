@@ -6,9 +6,9 @@ ENV PYTHONUNBUFFERED=1 \
     DATA_DIR=/data
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl \
+    && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl libglib2.0-0 fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir --upgrade "yt-dlp[default,deno]"
+    && pip install --no-cache-dir --upgrade "yt-dlp[default,deno]" "opencv-python-headless<5"
 
 WORKDIR /app
 COPY app/server.py /app/server.py
