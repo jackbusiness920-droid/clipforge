@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""
+ClipForge Cloud Backend
+
+API pensata per essere messa online (VPS/Docker) e usata dal sito:
+l'utente incolla un link YouTube, il server scarica il video, analizza
+l'audio, sceglie i momenti migliori e renderizza clip verticali MP4.
+
+Usare solo per video propri, Creative Commons o con permesso del
+proprietario. Prima di un lancio commerciale servono termini d'uso,
+privacy, gestione diritti/copyright e verifica delle regole YouTube.
+"""
+
+from __future__ import annotations
+
+import array
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+import wave
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+HOST = os.getenv("HOST", "0.0.0.0")
+PORT = int(os.getenv("PORT", "8080"))
+DATA_DIR = Path(os.getenv("DATA_DIR", "/data" if Path("/data").exists() else "data"))
+API_KEY = os.getenv("CLIPFORGE_API_KEY", "").strip()
+ALLOWED_ORIGIN = os.getenv("ALLOWED_ORIGIN", "*").strip() or "*"
+MAX_DURATION = int(os.getenv("MAX_DURATION_SECONDS", str(2 * 60 * 60)))
+MAX_CLIPS = int(os.getenv("MAX_CLIPS", "100"))
+MIN_CLIP_SCORE = int(os.getenv("MIN_CLIP_SCORE", "45"))
+MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
+JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_SECONDS", str(24 * 60 * 60)))
+RATE_LIMIT_PER_HOUR = int(os.getenv("RATE_LIMIT_PER_HOUR", "20"))
+MAX_ACTIVE_JOBS = int(os.getenv("MAX_ACTIVE_JOBS", "4"))
+
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def extract_video_id(raw_url: str) -> str | None:
+    try:
+        parsed = urlparse(raw_url.strip())
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+        "www.youtu.be",
+        "youtube-nocookie.com",
+        "www.youtube-nocookie.com",
+    }:
+        return None
+    candidate = ""
+    if host.endswith("youtu.be"):
+        candidate = parsed.path.strip("/").split("/")[0]
+    elif parsed.path == "/watch":
+        candidate = parse_qs(parsed.query).get("v", [""])[0]
+    else:
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) >= 2 and parts[0] in {"shorts", "live", "embed", "v"}:
+            candidate = parts[1]
+    return candidate if VIDEO_ID_RE.fullmatch(candidate or "") else None
+
+
+INDEX_HTML = '<!doctype html><html lang="it"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1">\n<title>ClipForge — clip automatiche da YouTube</title><style>\n*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0b12;color:#f4f4f8}\n.wrap{max-width:980px;margin:auto;padding:24px 16px 64px}h1{font-size:42px;margin:8px 0 4px}h1 span{color:#8b5cf6}\n.sub{color:#b9b9c9;font-size:17px;line-height:1.45}.card{background:#151522;border:1px solid #26263a;border-radius:18px;padding:20px;margin:16px 0}\nlabel{display:block;font-weight:650;margin:14px 0 6px}input[type=url],select{width:100%;padding:14px;border-radius:12px;border:1px solid #34344d;background:#0e0e18;color:#fff;font-size:16px}\n.check{display:flex;gap:10px;align-items:flex-start;margin:16px 0;color:#d8d8e6;line-height:1.4}.check input{width:20px;height:20px;flex:none}\nbutton{width:100%;padding:16px;border:0;border-radius:14px;background:#7c3aed;color:#fff;font-size:18px;font-weight:750}button:disabled{opacity:.55}\n.status{margin-top:14px;padding:13px;border-radius:12px;background:#0e0e18;border:1px solid #2a2a42;line-height:1.45;white-space:pre-wrap;word-break:break-word}\n.ok{border-color:#14532d;color:#bbf7d0}.err{border-color:#7f1d1d;color:#fecaca}\n.bar{height:10px;background:#23233a;border-radius:99px;overflow:hidden;margin-top:10px;display:none}.bar i{display:block;height:100%;width:0;background:#8b5cf6;transition:width .4s}\n.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}.clip{background:#151522;border:1px solid #26263a;border-radius:16px;padding:12px}\n.clip video{width:100%;aspect-ratio:9/16;background:#000;border-radius:12px}.score{font-weight:800;font-size:18px;margin:10px 0 4px}\n.meta{color:#b9b9c9;font-size:14px;line-height:1.45}a.dl{display:block;text-align:center;margin-top:10px;padding:12px;border-radius:12px;background:#23233a;color:#fff;text-decoration:none;font-weight:700}\n.pill{display:inline-block;padding:5px 10px;border:1px solid #34344d;border-radius:99px;color:#d8d8e6;font-size:13px;margin:2px}\n</style></head><body><div class="wrap">\n<h1>Clip<span>Forge</span></h1>\n<p class="sub">Incolla un link YouTube: il server scarica il video, trova i momenti forti e crea <b>tutte le clip verticali</b> che trova. <b>Nessun limite di durata.</b> Video più lunghi richiedono più tempo.</p>\n<span class="pill">Durata illimitata</span><span class="pill">Tutte le clip trovate</span><span class="pill">Verticale 9:16</span><span class="pill">Sottotitoli se disponibili</span>\n<div class="card"><div id="server" class="status">Controllo server…</div>\n<label>Link YouTube</label><input id="url" type="url" inputmode="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off">\n<label>Layout clip</label><select id="layout">\n<option value="blur" selected>Video intero con sfondo sfocato (consigliato)</option>\n<option value="split">Streamer sopra / gameplay sotto</option>\n<option value="crop">Riempimento verticale</option></select>\n<label class="check"><input id="rights" type="checkbox"><span>Confermo che il video è mio oppure ho il permesso di usarlo.</span></label>\n<button id="go">Crea le clip</button>\n<div class="bar" id="barwrap"><i id="bar"></i></div>\n<div id="status" class="status" style="display:none"></div></div>\n<h2 id="rt" style="display:none"></h2><div id="results" class="grid"></div></div>\n<script>\nconst $=i=>document.getElementById(i);\nconst fmt=s=>{s=Math.max(0,Math.round(s||0));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+":":"")+String(m).padStart(2,"0")+":"+String(x).padStart(2,"0")};\nasync function check(){try{const r=await fetch("/health",{cache:"no-store"}),d=await r.json();if(!r.ok||!d.ok)throw Error("HTTP "+r.status);\n$("server").className="status ok";$("server").textContent="✅ Server collegato e pronto. Nessun limite di durata, tutte le clip dei momenti forti trovati."}\ncatch(e){$("server").className="status err";$("server").textContent="❌ Server non raggiungibile. Riprova tra poco o avvisa Muse in chat. ("+e.message+")"}}\ncheck();\nlet timer=null,started=0;\nfunction st(t,c){const e=$("status");e.style.display="block";e.className="status "+(c||"");e.textContent=t}\nfunction prog(p){$("barwrap").style.display="block";$("bar").style.width=Math.max(0,Math.min(100,p||0))+"%"}\nfunction doneBtn(){$("go").disabled=false;$("go").textContent="Crea le clip"}\nasync function poll(id){try{const r=await fetch("/api/jobs/"+id,{cache:"no-store"}),d=await r.json();\nif(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status));const j=d.job,el=Math.round((Date.now()-started)/1000);prog(j.progress);\nif(j.status==="done"){clearInterval(timer);doneBtn();st("✅ Fatto in "+fmt(el)+": "+j.clips.length+" clip trovate.","ok");show(j.clips);return}\nif(j.status==="error"){clearInterval(timer);doneBtn();st("❌ "+(j.error||j.message),"err");return}\nst("⏳ "+j.message+" · "+j.progress+"% · tempo trascorso "+fmt(el)+"\\nLascia questa pagina aperta: i video lunghi richiedono più tempo.")}\ncatch(e){st("⚠️ Connessione momentaneamente persa ("+e.message+"). Riprovo automaticamente…")}}\nfunction show(clips){$("rt").style.display="block";$("rt").textContent=clips.length+" clip trovate";$("results").innerHTML="";\nclips.forEach((c,i)=>{const d=document.createElement("div");d.className="clip";\nconst rs=Array.isArray(c.reasons)?c.reasons.join(" · "):"";\nd.innerHTML=\'<video controls preload="none" playsinline src="\'+c.download_url+\'?inline=1"></video><div class="score">#\'+(i+1)+" · Score "+c.score+\'</div><div class="meta">Momento forte a \'+fmt(c.peak_time)+" · clip "+fmt(c.start)+"–"+fmt(c.end)+(c.subtitles_burned?"<br>Sottotitoli inclusi":"")+(rs?"<br>"+rs:"")+\'</div><a class="dl" href="\'+c.download_url+\'" download>Scarica MP4</a>\';\n$("results").appendChild(d)});$("rt").scrollIntoView({behavior:"smooth"})}\n$("go").onclick=async()=>{const url=$("url").value.trim();\nif(!url)return st("Incolla prima un link YouTube.","err");\nif(!$("rights").checked)return st("Conferma che il video è tuo o che hai il permesso di usarlo.","err");\n$("go").disabled=true;$("go").textContent="Lavoro in corso…";$("results").innerHTML="";$("rt").style.display="none";\nprog(2);st("Invio il link al server…");\ntry{const r=await fetch("/api/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:url,rights_confirmed:true,layout:$("layout").value})});\nconst d=await r.json();if(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status));\nstarted=Date.now();st("⏳ Lavoro avviato. Scarico e analizzo il video…");\nclearInterval(timer);timer=setInterval(()=>poll(d.job.id),3000);poll(d.job.id)}\ncatch(e){doneBtn();st("❌ "+e.message,"err")}};\n</script></body></html>'
+
+
+@dataclass
+class Job:
+    id: str
+    video_id: str
+    url: str
+    layout: str = "blur"
+    status: str = "queued"  # queued|downloading|analyzing|rendering|done|error
+    progress: int = 0
+    message: str = "In coda"
+    error: str | None = None
+    clips: list[dict[str, Any]] = field(default_factory=list)
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "video_id": self.video_id,
+            "status": self.status,
+            "progress": self.progress,
+            "message": self.message,
+            "error": self.error,
+            "clips": self.clips,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+JOBS: dict[str, Job] = {}
+JOBS_LOCK = threading.Lock()
+EXECUTOR = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="clipforge")
+RATE: dict[str, list[float]] = {}
+RATE_LOCK = threading.Lock()
+
+
+def set_job(job: Job, status: str, progress: int, message: str) -> None:
+    with JOBS_LOCK:
+        job.status = status
+        job.progress = max(0, min(100, progress))
+        job.message = message
+        job.updated_at = time.time()
+
+
+def run(command: list[str], timeout: int = 3600) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def download_video(job: Job, workdir: Path) -> Path:
+    set_job(job, "downloading", 10, "Scarico il video sul server")
+    output = str(workdir / "source.%(ext)s")
+    command = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-progress",
+        "--socket-timeout",
+        "30",
+        "--retries",
+        "3",
+        "--fragment-retries",
+        "3",
+        "--restrict-filenames",
+        "--format",
+        # 720p H.264 è sufficiente per clip verticali 720x1280 ed è molto
+        # più veloce da scaricare/processare di 1080p AV1.
+        "bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/best[height<=720]/best",
+        "--merge-output-format",
+        "mp4",
+        "--write-subs",
+        "--write-auto-subs",
+        "--sub-langs",
+        "it.*,en.*",
+        "--convert-subs",
+        "srt",
+        "--output",
+        output,
+        job.url,
+    ]
+    if MAX_DURATION > 0:
+        command[1:1] = ["--match-filter", f"duration <= {MAX_DURATION}"]
+    # Le versioni recenti di yt-dlp usano un runtime JS per alcuni formati YouTube.
+    for runtime in ("deno", "node"):
+        if shutil.which(runtime):
+            command[1:1] = ["--js-runtimes", runtime]
+            break
+    result = run(command)
+    if result.returncode != 0:
+        tail = "\n".join(result.stdout.strip().splitlines()[-10:])
+        raise RuntimeError(
+            "Download non riuscito. Possibili cause: video privato, restrizioni "
+            "di età/regione, live in corso, video troppo lungo oppure YouTube "
+            f"sta bloccando l'IP del server.\n{tail[-1500:]}"
+        )
+    videos = [
+        p
+        for p in workdir.glob("source.*")
+        if p.suffix.lower() in {".mp4", ".webm", ".mkv", ".mov"}
+    ]
+    if not videos:
+        raise RuntimeError("Download completato ma file video non trovato.")
+    return max(videos, key=lambda p: p.stat().st_size)
+
+
+def probe_duration(path: Path) -> float:
+    result = run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        timeout=120,
+    )
+    try:
+        return float(result.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def extract_wav(source: Path, wav_path: Path) -> None:
+    result = run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(source),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            str(wav_path),
+        ],
+        timeout=1800,
+    )
+    if result.returncode != 0 or not wav_path.exists():
+        raise RuntimeError("Non riesco a estrarre l'audio dal video.")
+
+
+def rms_series(wav_path: Path, bucket_seconds: float = 0.5) -> tuple[list[float], list[float]]:
+    """Restituisce RMS e zero-crossing rate per bucket da 0,5 secondi."""
+    with wave.open(str(wav_path), "rb") as wav:
+        rate = wav.getframerate()
+        channels = wav.getnchannels()
+        width = wav.getsampwidth()
+        frames = wav.readframes(wav.getnframes())
+    if width != 2:
+        raise RuntimeError("Formato audio non supportato per l'analisi.")
+    samples = array.array("h")
+    samples.frombytes(frames)
+    if channels > 1:
+        samples = samples[::channels]
+
+    bucket = max(1, int(rate * bucket_seconds))
+    rms: list[float] = []
+    zcr: list[float] = []
+    for start in range(0, len(samples), bucket):
+        chunk = samples[start : start + bucket]
+        if not chunk:
+            continue
+        energy = math.sqrt(sum(int(s) * int(s) for s in chunk) / len(chunk)) / 32768.0
+        crossings = sum(
+            1 for a, b in zip(chunk, chunk[1:]) if (a < 0 <= b) or (b < 0 <= a)
+        )
+        rms.append(energy)
+        zcr.append(crossings / max(1, len(chunk)))
+    return rms, zcr
+
+
+def mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
+def percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, int(round((pct / 100) * (len(ordered) - 1)))))
+    return ordered[index]
+
+
+def choose_moments(
+    rms: list[float], zcr: list[float], duration: float, max_clips: int
+) -> list[dict[str, Any]]:
+    """
+    Score trasparente, non casuale:
+    - picco di energia rispetto alla mediana del video
+    - salto improvviso rispetto ai secondi precedenti
+    - contrasto con il tratto prima/dopo
+    - densità vocale approssimata (energia + zero-crossing)
+    - penalità per tratti quasi silenziosi
+    """
+    if not rms or duration <= 0:
+        return []
+    bucket = 0.5
+    median = percentile(rms, 50)
+    p90 = percentile(rms, 90) or max(rms) or 1.0
+    scale = max(0.01, p90 - median)
+
+    scored: list[dict[str, Any]] = []
+    for i, value in enumerate(rms):
+        t = i * bucket
+        before = rms[max(0, i - 16) : max(0, i - 2)]
+        after = rms[i + 2 : i + 18]
+        around = before + after
+        # Ai bordi manca contesto: usa la mediana, così inizio/fine video
+        # non diventano falsi picchi solo perché "prima" è vuoto.
+        before_mean = mean(before) if before else median
+        around_mean = mean(around) if around else median
+        peak_score = max(0.0, min(1.0, (value - median) / scale))
+        jump_score = max(0.0, min(1.0, (value - before_mean) / scale))
+        contrast_score = max(0.0, min(1.0, (value - around_mean) / scale))
+        voice_score = max(0.0, min(1.0, (zcr[i] / 0.18))) * min(1.0, value / max(0.02, p90))
+        silence_penalty = 0.35 if value < median * 0.45 else 0.0
+        edge_penalty = 0.25 if duration > 30 and (t < 3 or t > duration - 3) else 0.0
+        raw = (
+            0.42 * peak_score
+            + 0.28 * jump_score
+            + 0.18 * contrast_score
+            + 0.12 * voice_score
+            - silence_penalty
+            - edge_penalty
+        )
+        reasons: list[str] = []
+        if peak_score > 0.55:
+            reasons.append("picco di reazione")
+        if jump_score > 0.45:
+            reasons.append("salto improvviso di energia")
+        if contrast_score > 0.4:
+            reasons.append("momento molto più intenso del contesto")
+        if voice_score > 0.55:
+            reasons.append("parlato/reazione densa")
+        if not reasons:
+            reasons.append("energia sopra la media del video")
+        scored.append(
+            {
+                "peak_time": round(t, 2),
+                "score": int(round(max(0.0, min(1.0, raw)) * 100)),
+                "reasons": reasons,
+            }
+        )
+
+    # Prendi i picchi migliori, evitando clip sovrapposte o troppo vicine.
+    chosen: list[dict[str, Any]] = []
+    ranked = sorted(scored, key=lambda x: x["score"], reverse=True)
+    for candidate in ranked:
+        # Restituisci tutti i momenti sopra soglia qualità, senza tetto
+        # artificiale basso; se nessuno supera la soglia, tieni solo il migliore.
+        if candidate["score"] < MIN_CLIP_SCORE and chosen:
+            break
+        peak = candidate["peak_time"]
+        if any(abs(peak - c["peak_time"]) < 35 for c in chosen):
+            continue
+        start = max(0.0, peak - 12)
+        end = min(duration, peak + 18)
+        # Clip troppo corte a inizio/fine video: allargale se possibile.
+        if end - start < 20:
+            end = min(duration, start + 25)
+            start = max(0.0, end - 25)
+        if end - start < 8:
+            continue
+        chosen.append(
+            {
+                **candidate,
+                "start": round(start, 2),
+                "end": round(end, 2),
+                "duration": round(end - start, 2),
+            }
+        )
+        if len(chosen) >= max_clips:
+            break
+    return sorted(chosen, key=lambda x: x["score"], reverse=True)
+
+
+def parse_srt(path: Path) -> list[tuple[float, float, str]]:
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    blocks = re.split(r"\n\s*\n", text.strip())
+    entries: list[tuple[float, float, str]] = []
+
+    def ts(value: str) -> float:
+        value = value.strip().replace(".", ",")
+        h, m, rest = value.split(":")
+        s, ms = rest.split(",")
+        return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000
+
+    for block in blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        timing = next((line for line in lines if "-->" in line), None)
+        if not timing:
+            continue
+        start_raw, end_raw = timing.split("-->", 1)
+        body = " ".join(
+            re.sub(r"<[^>]+>", "", line)
+            for line in lines
+            if "-->" not in line and not line.isdigit()
+        ).strip()
+        if body:
+            entries.append((ts(start_raw), ts(end_raw), body))
+    return entries
+
+
+def ass_time(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds % 60
+    return f"{h}:{m:02d}:{s:05.2f}"
+
+
+def make_ass(
+    subtitles: list[tuple[float, float, str]], clip_start: float, clip_end: float, out: Path
+) -> bool:
+    selected = [
+        (max(start, clip_start) - clip_start, min(end, clip_end) - clip_start, text)
+        for start, end, text in subtitles
+        if end > clip_start and start < clip_end
+    ]
+    if not selected:
+        return False
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        "PlayResX: 720",
+        "PlayResY: 1280",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        "Style: Default,Arial,54,&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,4,1,2,36,36,150,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    for start, end, text in selected:
+        clean = text.replace("{", "(").replace("}", ")").replace("\n", " ")
+        lines.append(
+            f"Dialogue: 0,{ass_time(start)},{ass_time(max(end, start + 0.4))},Default,,0,0,0,,{clean}"
+        )
+    out.write_text("\n".join(lines), encoding="utf-8")
+    return True
+
+
+def layout_filter(layout: str, subtitle_path: Path | None) -> str:
+    if layout == "split":
+        # Sopra: crop centrale-alto (zona streamer approssimata).
+        # Sotto: crop centrale del gameplay. Regolabile in futuro dall'editor.
+        base = (
+            "[0:v]split=2[top][bottom];"
+            "[top]crop=iw*0.62:ih*0.62:iw*0.19:0,scale=720:448:force_original_aspect_ratio=increase,crop=720:448[topv];"
+            "[bottom]scale=720:832:force_original_aspect_ratio=increase,crop=720:832[bottomv];"
+            "[topv][bottomv]vstack=inputs=2[base]"
+        )
+    elif layout == "crop":
+        base = "[0:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280[base]"
+    else:  # blur: video intero centrato su sfondo sfocato, nessun taglio importante
+        base = (
+            "[0:v]split=2[bg][fg];"
+            "[bg]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,boxblur=12:4,scale=720:1280[bgb];"
+            "[fg]scale=720:-2[fgs];"
+            "[bgb][fgs]overlay=(W-w)/2:(H-h)/2[base]"
+        )
+    if subtitle_path:
+        escaped = str(subtitle_path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+        return f"{base};[base]subtitles='{escaped}'[vout]"
+    return f"{base};[base]null[vout]"
+
+
+def render_clip(
+    source: Path,
+    moment: dict[str, Any],
+    subtitles: list[tuple[float, float, str]],
+    layout: str,
+    out_path: Path,
+    workdir: Path,
+) -> bool:
+    ass_path = workdir / f"{out_path.stem}.ass"
+    has_subs = make_ass(subtitles, moment["start"], moment["end"], ass_path)
+    command = [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        str(moment["start"]),
+        "-to",
+        str(moment["end"]),
+        "-i",
+        str(source),
+        "-filter_complex",
+        layout_filter(layout, ass_path if has_subs else None),
+        "-map",
+        "[vout]",
+        "-map",
+        "0:a?",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "superfast",
+        "-crf",
+        "22",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "160k",
+        "-movflags",
+        "+faststart",
+        str(out_path),
+    ]
+    result = run(command, timeout=1800)
+    if result.returncode != 0 or not out_path.exists():
+        tail = "\n".join(result.stdout.strip().splitlines()[-8:])
+        raise RuntimeError(f"Rendering clip non riuscito.\n{tail[-1200:]}")
+    return has_subs
+
+
+def process_job(job: Job) -> None:
+    workdir = DATA_DIR / "jobs" / job.id
+    workdir.mkdir(parents=True, exist_ok=True)
+    try:
+        source = download_video(job, workdir)
+        duration = probe_duration(source)
+        if duration <= 0:
+            raise RuntimeError("Durata video non leggibile.")
+        if MAX_DURATION > 0 and duration > MAX_DURATION:
+            raise RuntimeError("Video troppo lungo per il limite impostato sul server.")
+
+        set_job(job, "analyzing", 45, "Analizzo audio e cerco i momenti migliori")
+        wav_path = workdir / "audio.wav"
+        extract_wav(source, wav_path)
+        rms, zcr = rms_series(wav_path)
+        moments = choose_moments(rms, zcr, duration, MAX_CLIPS)
+        if not moments:
+            raise RuntimeError("Nessun momento utilizzabile trovato nel video.")
+
+        subtitle_files = sorted(workdir.glob("source*.srt"))
+        subtitles = parse_srt(subtitle_files[0]) if subtitle_files else []
+
+        set_job(job, "rendering", 65, f"Creo {len(moments)} clip verticali")
+        clips: list[dict[str, Any]] = []
+        for index, moment in enumerate(moments, start=1):
+            filename = f"clip-{index}-score-{moment['score']}.mp4"
+            out_path = workdir / filename
+            subtitles_burned = render_clip(
+                source, moment, subtitles, job.layout, out_path, workdir
+            )
+            clips.append(
+                {
+                    **moment,
+                    "filename": filename,
+                    "download_url": f"/api/jobs/{job.id}/files/{filename}",
+                    "size_bytes": out_path.stat().st_size,
+                    "subtitles_burned": subtitles_burned,
+                }
+            )
+            set_job(
+                job,
+                "rendering",
+                65 + int(30 * index / len(moments)),
+                f"Clip {index} di {len(moments)} pronta",
+            )
+
+        with JOBS_LOCK:
+            job.clips = clips
+        set_job(job, "done", 100, "Clip pronte")
+        # Il sorgente e l'audio non servono più: risparmia spazio sul server.
+        for temporary in [source, wav_path]:
+            temporary.unlink(missing_ok=True)
+    except Exception as exc:  # il job deve riportare l'errore, non far cadere il server
+        with JOBS_LOCK:
+            job.error = str(exc)
+        set_job(job, "error", 100, "Qualcosa è andato storto")
+
+
+def cleanup_old_jobs() -> None:
+    while True:
+        time.sleep(3600)
+        cutoff = time.time() - JOB_TTL_SECONDS
+        with JOBS_LOCK:
+            old = [job_id for job_id, job in JOBS.items() if job.created_at < cutoff]
+            for job_id in old:
+                JOBS.pop(job_id, None)
+        for job_id in old:
+            shutil.rmtree(DATA_DIR / "jobs" / job_id, ignore_errors=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ClipForgeCloud/1.0"
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        print(f"[{self.log_date_time_string()}] {fmt % args}", flush=True)
+
+    def cors(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key")
+        self.send_header("Cache-Control", "no-store")
+
+    def json_response(self, status: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.cors()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def authorized(self) -> bool:
+        if not API_KEY:
+            return True
+        supplied = self.headers.get("X-API-Key", "")
+        return secrets.compare_digest(supplied, API_KEY)
+
+    def rate_limited(self) -> bool:
+        ip = self.client_address[0]
+        now = time.time()
+        with RATE_LOCK:
+            hits = [t for t in RATE.get(ip, []) if now - t < 3600]
+            hits.append(now)
+            RATE[ip] = hits
+            return len(hits) > RATE_LIMIT_PER_HOUR
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(204)
+        self.cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path in {"/", "/index.html"}:
+            body = INDEX_HTML.encode("utf-8")
+            self.send_response(200)
+            self.cors()
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if parsed.path == "/health":
+            self.json_response(
+                200,
+                {
+                    "ok": True,
+                    "service": "clipforge-cloud",
+                    "yt_dlp": shutil.which("yt-dlp") is not None,
+                    "ffmpeg": shutil.which("ffmpeg") is not None,
+                    "auth_required": bool(API_KEY),
+                "max_duration_seconds": MAX_DURATION,
+                "max_clips": MAX_CLIPS,
+                "min_clip_score": MIN_CLIP_SCORE,
+                },
+            )
+            return
+
+        match = re.fullmatch(r"/api/jobs/([a-f0-9-]{36})", parsed.path)
+        if match:
+            if not self.authorized():
+                self.json_response(401, {"ok": False, "error": "Chiave API non valida."})
+                return
+            with JOBS_LOCK:
+                job = JOBS.get(match.group(1))
+            if not job:
+                self.json_response(404, {"ok": False, "error": "Lavoro non trovato o scaduto."})
+                return
+            self.json_response(200, {"ok": True, "job": job.public()})
+            return
+
+        match = re.fullmatch(r"/api/jobs/([a-f0-9-]{36})/files/([^/]+)", parsed.path)
+        if match:
+            if not self.authorized():
+                self.json_response(401, {"ok": False, "error": "Chiave API non valida."})
+                return
+            filename = unquote(match.group(2))
+            if not SAFE_NAME_RE.fullmatch(filename):
+                self.json_response(400, {"ok": False, "error": "Nome file non valido."})
+                return
+            path = DATA_DIR / "jobs" / match.group(1) / filename
+            if not path.is_file():
+                self.json_response(404, {"ok": False, "error": "Clip non trovata o scaduta."})
+                return
+            size = path.stat().st_size
+            self.send_response(200)
+            self.cors()
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(size))
+            disposition = "inline" if "inline" in parse_qs(parsed.query) else "attachment"
+            self.send_header("Content-Disposition", f'{disposition}; filename="{filename}"')
+            self.end_headers()
+            with path.open("rb") as fh:
+                shutil.copyfileobj(fh, self.wfile, length=1024 * 1024)
+            return
+
+        self.json_response(404, {"ok": False, "error": "Endpoint non trovato."})
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path != "/api/jobs":
+            self.json_response(404, {"ok": False, "error": "Endpoint non trovato."})
+            return
+        if not self.authorized():
+            self.json_response(401, {"ok": False, "error": "Chiave API non valida."})
+            return
+        if self.rate_limited():
+            self.json_response(429, {"ok": False, "error": "Troppi lavori nell'ultima ora."})
+            return
+        try:
+            length = min(int(self.headers.get("Content-Length", "0")), 64 * 1024)
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, json.JSONDecodeError):
+            self.json_response(400, {"ok": False, "error": "Dati non validi."})
+            return
+
+        url = str(payload.get("url", "")).strip()
+        rights = payload.get("rights_confirmed") is True
+        layout = str(payload.get("layout", "blur")).lower()
+        if layout not in {"blur", "split", "crop"}:
+            layout = "blur"
+        if not rights:
+            self.json_response(
+                400,
+                {
+                    "ok": False,
+                    "error": "Conferma che il video è tuo o che hai il permesso di usarlo.",
+                },
+            )
+            return
+        video_id = extract_video_id(url)
+        if not video_id:
+            self.json_response(400, {"ok": False, "error": "Link YouTube non valido."})
+            return
+
+        with JOBS_LOCK:
+            active = sum(
+                1
+                for existing in JOBS.values()
+                if existing.status in {"queued", "downloading", "analyzing", "rendering"}
+            )
+        if active >= MAX_ACTIVE_JOBS:
+            self.json_response(
+                429,
+                {
+                    "ok": False,
+                    "error": "Il server è già occupato con altri lavori. Riprova tra qualche minuto.",
+                },
+            )
+            return
+
+        job = Job(
+            id=str(uuid.uuid4()),
+            video_id=video_id,
+            url=f"https://www.youtube.com/watch?v={video_id}",
+            layout=layout,
+        )
+        with JOBS_LOCK:
+            JOBS[job.id] = job
+        EXECUTOR.submit(process_job, job)
+        self.json_response(202, {"ok": True, "job": job.public()})
+
+
+def main() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    threading.Thread(target=cleanup_old_jobs, daemon=True).start()
+    print(f"ClipForge Cloud in ascolto su {HOST}:{PORT}, dati in {DATA_DIR}", flush=True)
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
