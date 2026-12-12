@@ -78,7 +78,7 @@ def extract_video_id(raw_url: str) -> str | None:
     return candidate if VIDEO_ID_RE.fullmatch(candidate or "") else None
 
 
-INDEX_HTML = '<!doctype html><html lang="it"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1">\n<title>ClipForge — clip automatiche da YouTube</title><style>\n*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0b12;color:#f4f4f8}\n.wrap{max-width:980px;margin:auto;padding:24px 16px 64px}h1{font-size:42px;margin:8px 0 4px}h1 span{color:#8b5cf6}\n.sub{color:#b9b9c9;font-size:17px;line-height:1.45}.card{background:#151522;border:1px solid #26263a;border-radius:18px;padding:20px;margin:16px 0}\nlabel{display:block;font-weight:650;margin:14px 0 6px}input[type=url],select{width:100%;padding:14px;border-radius:12px;border:1px solid #34344d;background:#0e0e18;color:#fff;font-size:16px}\n.check{display:flex;gap:10px;align-items:flex-start;margin:16px 0;color:#d8d8e6;line-height:1.4}.check input{width:20px;height:20px;flex:none}\nbutton{width:100%;padding:16px;border:0;border-radius:14px;background:#7c3aed;color:#fff;font-size:18px;font-weight:750}button:disabled{opacity:.55}\n.status{margin-top:14px;padding:13px;border-radius:12px;background:#0e0e18;border:1px solid #2a2a42;line-height:1.45;white-space:pre-wrap;word-break:break-word}\n.ok{border-color:#14532d;color:#bbf7d0}.err{border-color:#7f1d1d;color:#fecaca}\n.bar{height:10px;background:#23233a;border-radius:99px;overflow:hidden;margin-top:10px;display:none}.bar i{display:block;height:100%;width:0;background:#8b5cf6;transition:width .4s}\n.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}.clip{background:#151522;border:1px solid #26263a;border-radius:16px;padding:12px}\n.clip video{width:100%;aspect-ratio:9/16;background:#000;border-radius:12px}.score{font-weight:800;font-size:18px;margin:10px 0 4px}\n.meta{color:#b9b9c9;font-size:14px;line-height:1.45}a.dl{display:block;text-align:center;margin-top:10px;padding:12px;border-radius:12px;background:#23233a;color:#fff;text-decoration:none;font-weight:700}\n.pill{display:inline-block;padding:5px 10px;border:1px solid #34344d;border-radius:99px;color:#d8d8e6;font-size:13px;margin:2px}\n</style></head><body><div class="wrap">\n<h1>Clip<span>Forge</span></h1>\n<p class="sub">Incolla un link YouTube: il server scarica il video, trova i momenti forti e crea <b>tutte le clip verticali</b> che trova. <b>Nessun limite di durata.</b> Video più lunghi richiedono più tempo.</p>\n<span class="pill">Durata illimitata</span><span class="pill">Tutte le clip trovate</span><span class="pill">Verticale 9:16</span><span class="pill">Sottotitoli se disponibili</span>\n<div class="card"><div id="server" class="status">Controllo server…</div>\n<label>Link YouTube</label><input id="url" type="url" inputmode="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off">\n<label>Layout clip</label><select id="layout">\n<option value="blur" selected>Video intero con sfondo sfocato (consigliato)</option>\n<option value="split">Streamer sopra / gameplay sotto</option>\n<option value="crop">Riempimento verticale</option></select>\n<label class="check"><input id="rights" type="checkbox"><span>Confermo che il video è mio oppure ho il permesso di usarlo.</span></label>\n<button id="go">Crea le clip</button>\n<div class="bar" id="barwrap"><i id="bar"></i></div>\n<div id="status" class="status" style="display:none"></div></div>\n<h2 id="rt" style="display:none"></h2><div id="results" class="grid"></div></div>\n<script>\nconst $=i=>document.getElementById(i);\nconst fmt=s=>{s=Math.max(0,Math.round(s||0));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+":":"")+String(m).padStart(2,"0")+":"+String(x).padStart(2,"0")};\nasync function check(){try{const r=await fetch("/health",{cache:"no-store"}),d=await r.json();if(!r.ok||!d.ok)throw Error("HTTP "+r.status);\n$("server").className="status ok";$("server").textContent="✅ Server collegato e pronto. Nessun limite di durata, tutte le clip dei momenti forti trovati."}\ncatch(e){$("server").className="status err";$("server").textContent="❌ Server non raggiungibile. Riprova tra poco o avvisa Muse in chat. ("+e.message+")"}}\ncheck();\nlet timer=null,started=0;\nfunction st(t,c){const e=$("status");e.style.display="block";e.className="status "+(c||"");e.textContent=t}\nfunction prog(p){$("barwrap").style.display="block";$("bar").style.width=Math.max(0,Math.min(100,p||0))+"%"}\nfunction doneBtn(){$("go").disabled=false;$("go").textContent="Crea le clip"}\nasync function poll(id){try{const r=await fetch("/api/jobs/"+id,{cache:"no-store"}),d=await r.json();\nif(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status));const j=d.job,el=Math.round((Date.now()-started)/1000);prog(j.progress);\nif(j.status==="done"){clearInterval(timer);doneBtn();st("✅ Fatto in "+fmt(el)+": "+j.clips.length+" clip trovate.","ok");show(j.clips);return}\nif(j.status==="error"){clearInterval(timer);doneBtn();st("❌ "+(j.error||j.message),"err");return}\nst("⏳ "+j.message+" · "+j.progress+"% · tempo trascorso "+fmt(el)+"\\nLascia questa pagina aperta: i video lunghi richiedono più tempo.")}\ncatch(e){st("⚠️ Connessione momentaneamente persa ("+e.message+"). Riprovo automaticamente…")}}\nfunction show(clips){$("rt").style.display="block";$("rt").textContent=clips.length+" clip trovate";$("results").innerHTML="";\nclips.forEach((c,i)=>{const d=document.createElement("div");d.className="clip";\nconst rs=Array.isArray(c.reasons)?c.reasons.join(" · "):"";\nd.innerHTML=\'<video controls preload="none" playsinline src="\'+c.download_url+\'?inline=1"></video><div class="score">#\'+(i+1)+" · Score "+c.score+\'</div><div class="meta">Momento forte a \'+fmt(c.peak_time)+" · clip "+fmt(c.start)+"–"+fmt(c.end)+(c.subtitles_burned?"<br>Sottotitoli inclusi":"")+(rs?"<br>"+rs:"")+\'</div><a class="dl" href="\'+c.download_url+\'" download>Scarica MP4</a>\';\n$("results").appendChild(d)});$("rt").scrollIntoView({behavior:"smooth"})}\n$("go").onclick=async()=>{const url=$("url").value.trim();\nif(!url)return st("Incolla prima un link YouTube.","err");\nif(!$("rights").checked)return st("Conferma che il video è tuo o che hai il permesso di usarlo.","err");\n$("go").disabled=true;$("go").textContent="Lavoro in corso…";$("results").innerHTML="";$("rt").style.display="none";\nprog(2);st("Invio il link al server…");\ntry{const r=await fetch("/api/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:url,rights_confirmed:true,layout:$("layout").value})});\nconst d=await r.json();if(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status));\nstarted=Date.now();st("⏳ Lavoro avviato. Scarico e analizzo il video…");\nclearInterval(timer);timer=setInterval(()=>poll(d.job.id),3000);poll(d.job.id)}\ncatch(e){doneBtn();st("❌ "+e.message,"err")}};\n</script></body></html>'
+INDEX_HTML = '<!doctype html><html lang="it"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1">\n<title>ClipForge — clip automatiche da YouTube</title><style>\n*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0b12;color:#f4f4f8}\n.wrap{max-width:980px;margin:auto;padding:24px 16px 64px}h1{font-size:42px;margin:8px 0 4px}h1 span{color:#8b5cf6}\n.sub{color:#b9b9c9;font-size:17px;line-height:1.45}.card{background:#151522;border:1px solid #26263a;border-radius:18px;padding:20px;margin:16px 0}\nlabel{display:block;font-weight:650;margin:14px 0 6px}input[type=url],select{width:100%;padding:14px;border-radius:12px;border:1px solid #34344d;background:#0e0e18;color:#fff;font-size:16px}\n.check{display:flex;gap:10px;align-items:flex-start;margin:16px 0;color:#d8d8e6;line-height:1.4}.check input{width:20px;height:20px;flex:none}\nbutton{width:100%;padding:16px;border:0;border-radius:14px;background:#7c3aed;color:#fff;font-size:18px;font-weight:750}button:disabled{opacity:.55}\n.status{margin-top:14px;padding:13px;border-radius:12px;background:#0e0e18;border:1px solid #2a2a42;line-height:1.45;white-space:pre-wrap;word-break:break-word}\n.ok{border-color:#14532d;color:#bbf7d0}.err{border-color:#7f1d1d;color:#fecaca}\n.bar{height:10px;background:#23233a;border-radius:99px;overflow:hidden;margin-top:10px;display:none}.bar i{display:block;height:100%;width:0;background:#8b5cf6;transition:width .4s}\n.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}.clip{background:#151522;border:1px solid #26263a;border-radius:16px;padding:12px}\n.clip video{width:100%;aspect-ratio:9/16;background:#000;border-radius:12px}.score{font-weight:800;font-size:18px;margin:10px 0 4px}\n.meta{color:#b9b9c9;font-size:14px;line-height:1.45}a.dl{display:block;text-align:center;margin-top:10px;padding:12px;border-radius:12px;background:#23233a;color:#fff;text-decoration:none;font-weight:700}\n.pill{display:inline-block;padding:5px 10px;border:1px solid #34344d;border-radius:99px;color:#d8d8e6;font-size:13px;margin:2px}\n</style></head><body><div class="wrap">\n<h1>Clip<span>Forge</span></h1>\n<p class="sub">Incolla un link YouTube: il server scarica il video, trova i momenti forti e crea <b>tutte le clip verticali</b> che trova. <b>Nessun limite di durata.</b> Video più lunghi richiedono più tempo.</p>\n<span class="pill">Durata illimitata</span><span class="pill">Tutte le clip trovate</span><span class="pill">Verticale 9:16</span><span class="pill">Sottotitoli karaoke parola per parola</span>\n<div class="card"><div id="server" class="status">Controllo server…</div>\n<label>Link YouTube</label><input id="url" type="url" inputmode="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off">\n<label>Layout clip</label><select id="layout">\n<option value="blur" selected>Video intero con sfondo sfocato (consigliato)</option>\n<option value="split">Streamer sopra (facecam automatica) / gameplay sotto</option>\n<option value="crop">Riempimento verticale</option></select>\n<label class="check"><input id="rights" type="checkbox"><span>Confermo che il video è mio oppure ho il permesso di usarlo.</span></label>\n<button id="go">Crea le clip</button>\n<div class="bar" id="barwrap"><i id="bar"></i></div>\n<div id="status" class="status" style="display:none"></div></div>\n<h2 id="rt" style="display:none"></h2><div id="results" class="grid"></div></div>\n<script>\nconst $=i=>document.getElementById(i);\nconst fmt=s=>{s=Math.max(0,Math.round(s||0));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+":":"")+String(m).padStart(2,"0")+":"+String(x).padStart(2,"0")};\nasync function check(){try{const r=await fetch("/health",{cache:"no-store"}),d=await r.json();if(!r.ok||!d.ok)throw Error("HTTP "+r.status);\n$("server").className="status ok";$("server").textContent="✅ Server collegato e pronto. Nessun limite di durata, tutte le clip dei momenti forti trovati."}\ncatch(e){$("server").className="status err";$("server").textContent="❌ Server non raggiungibile. Riprova tra poco o avvisa Muse in chat. ("+e.message+")"}}\ncheck();\nlet timer=null,started=0,shownClips=0;\nfunction st(t,c){const e=$("status");e.style.display="block";e.className="status "+(c||"");e.textContent=t}\nfunction prog(p){$("barwrap").style.display="block";$("bar").style.width=Math.max(0,Math.min(100,p||0))+"%"}\nfunction doneBtn(){$("go").disabled=false;$("go").textContent="Crea le clip"}\nasync function poll(id){try{const r=await fetch("/api/jobs/"+id,{cache:"no-store"}),d=await r.json();\nif(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status));const j=d.job,el=Math.round((Date.now()-started)/1000);prog(j.progress);\nif(j.status==="done"){clearInterval(timer);doneBtn();st("✅ Fatto in "+fmt(el)+": "+j.clips.length+" clip trovate.","ok");show(j.clips);return}\nif(j.status==="error"){clearInterval(timer);doneBtn();st("❌ "+(j.error||j.message),"err");return}\nif(j.clips&&j.clips.length>shownClips)show(j.clips,true);st("⏳ "+j.message+" · "+j.progress+"% · tempo trascorso "+fmt(el)+"\\nLascia questa pagina aperta. Le clip già pronte compaiono qui sotto: puoi guardarle e scaricarle subito, senza aspettare il 100%.")}\ncatch(e){st("⚠️ Connessione momentaneamente persa ("+e.message+"). Riprovo automaticamente…")}}\nfunction show(clips,partial){$("rt").style.display="block";$("rt").textContent=partial?clips.length+" clip già pronte (altre in arrivo…)":clips.length+" clip trovate";\nclips.slice(shownClips).forEach((c,off)=>{const i=shownClips+off;const d=document.createElement("div");d.className="clip";\nconst rs=Array.isArray(c.reasons)?c.reasons.join(" · "):"";\nd.innerHTML=\'<video controls preload="none" playsinline src="\'+c.download_url+\'?inline=1"></video><div class="score">#\'+(i+1)+" · Score "+c.score+\'</div><div class="meta">Momento forte a \'+fmt(c.peak_time)+" · clip "+fmt(c.start)+"–"+fmt(c.end)+(c.subtitles_burned?"<br>Sottotitoli karaoke inclusi":"")+(c.facecam_detected?"<br>Facecam trovata automaticamente":(c.layout_used==="blur"&&c.facecam_detected===false?"<br>Facecam non trovata: layout sfocato":""))+(rs?"<br>"+rs:"")+\'</div><a class="dl" href="\'+c.download_url+\'" download>Scarica MP4</a>\';\n$("results").appendChild(d)});shownClips=clips.length;if(!partial)$("rt").scrollIntoView({behavior:"smooth"})}\n$("go").onclick=async()=>{const url=$("url").value.trim();\nif(!url)return st("Incolla prima un link YouTube.","err");\nif(!$("rights").checked)return st("Conferma che il video è tuo o che hai il permesso di usarlo.","err");\n$("go").disabled=true;$("go").textContent="Lavoro in corso…";$("results").innerHTML="";$("rt").style.display="none";\nshownClips=0;prog(2);st("Invio il link al server…");\ntry{const r=await fetch("/api/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:url,rights_confirmed:true,layout:$("layout").value})});\nconst d=await r.json();if(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status));\nstarted=Date.now();st("⏳ Lavoro avviato. Scarico e analizzo il video…");\nclearInterval(timer);timer=setInterval(()=>poll(d.job.id),3000);poll(d.job.id)}\ncatch(e){doneBtn();st("❌ "+e.message,"err")}};\n</script></body></html>'
 
 
 @dataclass
@@ -159,8 +159,10 @@ def download_video(job: Job, workdir: Path) -> Path:
         "--write-auto-subs",
         "--sub-langs",
         "it.*,en.*",
-        "--convert-subs",
-        "srt",
+        # json3 contiene i tempi di ogni parola (serve per il karaoke);
+        # se non c'è, yt-dlp ripiega su srt e distribuiamo noi le parole.
+        "--sub-format",
+        "json3/srt/best",
         "--output",
         output,
         job.url,
@@ -502,13 +504,321 @@ def make_ass(
     return True
 
 
-def layout_filter(layout: str, subtitle_path: Path | None) -> str:
-    if layout == "split":
-        # Sopra: crop centrale-alto (zona streamer approssimata).
-        # Sotto: crop centrale del gameplay. Regolabile in futuro dall'editor.
+def parse_json3(path: Path) -> list[tuple[float, float, str]]:
+    """Parole con tempi dai sottotitoli json3 di YouTube.
+
+    I sottotitoli automatici hanno un offset per ogni parola; quelli
+    manuali hanno solo la riga intera, e in quel caso distribuiamo le
+    parole nel tempo della riga.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return []
+    words: list[tuple[float, float, str]] = []
+    for event in data.get("events", []) or []:
+        segs = event.get("segs") or []
+        if not segs:
+            continue
+        start_ms = event.get("tStartMs", 0) or 0
+        duration_ms = event.get("dDurationMs", 0) or 0
+        pieces: list[tuple[float, str]] = []
+        for seg in segs:
+            text = (seg.get("utf8") or "").replace("\n", " ").strip()
+            if not text:
+                continue
+            offset = seg.get("tOffsetMs")
+            # Nel json3 la prima parola spesso non ha offset: vale 0.
+            if offset is None and not pieces:
+                offset = 0
+            pieces.append(((start_ms + offset) / 1000.0 if offset is not None else -1.0, text))
+        if not pieces:
+            continue
+        if all(t >= 0 for t, _ in pieces) and len(pieces) > 1:
+            # Tempi veri parola per parola.
+            for t, text in pieces:
+                for word in text.split():
+                    words.append((t, t, word))
+        else:
+            # Riga intera: distribuisci le parole sulla durata.
+            line = " ".join(text for _, text in pieces)
+            line_words = line.split()
+            if not line_words:
+                continue
+            start = start_ms / 1000.0
+            span = max(duration_ms / 1000.0, 0.4 * len(line_words))
+            step = span / len(line_words)
+            for i, word in enumerate(line_words):
+                words.append((start + i * step, start + (i + 1) * step, word))
+    # Ordina, rimuovi duplicati da caption "a rullo" e fissa la fine parola.
+    words.sort(key=lambda w: w[0])
+    cleaned: list[tuple[float, float, str]] = []
+    for start, end, word in words:
+        if cleaned and word.lower() == cleaned[-1][2].lower() and start - cleaned[-1][0] < 0.35:
+            continue
+        cleaned.append((start, end, word))
+    result: list[tuple[float, float, str]] = []
+    for i, (start, end, word) in enumerate(cleaned):
+        next_start = cleaned[i + 1][0] if i + 1 < len(cleaned) else start + 0.5
+        if end <= start:
+            end = min(next_start, start + 0.8)
+        end = max(end, start + 0.12)
+        result.append((round(start, 3), round(end, 3), word))
+    return result
+
+
+def srt_to_words(
+    entries: list[tuple[float, float, str]],
+) -> list[tuple[float, float, str]]:
+    """Fallback senza json3: parole distribuite nel tempo di ogni blocco SRT."""
+    words: list[tuple[float, float, str]] = []
+    for start, end, text in entries:
+        line_words = text.split()
+        if not line_words:
+            continue
+        span = max(end - start, 0.3 * len(line_words))
+        weights = [max(len(w), 2) for w in line_words]
+        total = sum(weights)
+        cursor = start
+        for word, weight in zip(line_words, weights):
+            step = span * weight / total
+            words.append((round(cursor, 3), round(cursor + step, 3), word))
+            cursor += step
+    return words
+
+
+def load_subtitle_words(workdir: Path) -> list[tuple[float, float, str]]:
+    """Preferisce json3 (italiano prima), altrimenti SRT distribuito."""
+
+    def lang_rank(path: Path) -> int:
+        name = path.name.lower()
+        return 0 if ".it" in name else 1
+
+    json3_files = sorted(workdir.glob("source*.json3"), key=lang_rank)
+    if json3_files:
+        words = parse_json3(json3_files[0])
+        if words:
+            return words
+    srt_files = sorted(workdir.glob("source*.srt"), key=lang_rank)
+    if srt_files:
+        return srt_to_words(parse_srt(srt_files[0]))
+    return []
+
+
+def group_words(
+    words: list[tuple[float, float, str]], clip_start: float, clip_end: float
+) -> list[list[tuple[float, float, str]]]:
+    """Gruppi brevi da mostrare insieme: max 5 parole, pause e punteggiatura."""
+    selected = [w for w in words if w[1] > clip_start and w[0] < clip_end]
+    groups: list[list[tuple[float, float, str]]] = []
+    current: list[tuple[float, float, str]] = []
+    for word in selected:
+        if current:
+            gap = word[0] - current[-1][1]
+            span = word[1] - current[0][0]
+            if len(current) >= 5 or gap > 0.8 or span > 2.6:
+                groups.append(current)
+                current = []
+        current.append(word)
+        if word[2].endswith((".", "!", "?", "…")) and len(current) >= 2:
+            groups.append(current)
+            current = []
+    if current:
+        groups.append(current)
+    return groups
+
+
+def make_ass_karaoke(
+    words: list[tuple[float, float, str]], clip_start: float, clip_end: float, out: Path
+) -> bool:
+    """ASS karaoke: la parola pronunciata si evidenzia in giallo (tag \\k)."""
+    groups = group_words(words, clip_start, clip_end)
+    if not groups:
+        return False
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        "PlayResX: 720",
+        "PlayResY: 1280",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        # Primary = colore evidenziato (giallo), Secondary = parola non ancora detta (bianco)
+        "Style: Karaoke,Arial,60,&H0000FFFF,&H00FFFFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,5,2,2,40,40,190,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    for group in groups:
+        start = max(group[0][0], clip_start) - clip_start
+        end = min(group[-1][1] + 0.15, clip_end) - clip_start
+        if end <= start:
+            end = start + 0.4
+        parts = []
+        cursor = group[0][0]
+        for w_start, w_end, word in group:
+            # Il tag \\k dura fino alla parola successiva: così l'evidenziazione
+            # resta sulla parola finché non inizia la prossima.
+            parts.append((w_start, word))
+        text_parts = []
+        for i, (w_start, word) in enumerate(parts):
+            next_start = parts[i + 1][0] if i + 1 < len(parts) else group[-1][1]
+            centis = max(5, int(round((next_start - w_start) * 100)))
+            clean = word.replace("{", "(").replace("}", ")").replace("\\", "/").upper()
+            text_parts.append(f"{{\\k{centis}}}{clean}")
+        lines.append(
+            f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Karaoke,,0,0,0,,"
+            + " ".join(text_parts)
+        )
+    out.write_text("\n".join(lines), encoding="utf-8")
+    return True
+
+
+def cluster_face_detections(
+    detections: list[tuple[int, float, float, float, float]],
+    sampled_frames: int,
+) -> dict[str, Any] | None:
+    """Trova la facecam fissa: il volto che ricompare sempre nella stessa zona.
+
+    detections: (indice frame, x, y, w, h) con coordinate relative 0..1.
+    Restituisce il box di crop relativo (già allargato per la fascia
+    superiore 720x448) oppure None se nessun volto è abbastanza stabile.
+    """
+    if not detections or sampled_frames <= 0:
+        return None
+    clusters: list[dict[str, Any]] = []
+    for frame_idx, x, y, w, h in detections:
+        cx, cy = x + w / 2, y + h / 2
+        best = None
+        best_dist = None
+        for cluster in clusters:
+            dist = math.hypot(cx - cluster["cx"], cy - cluster["cy"])
+            tolerance = max(0.09, cluster["w"] * 0.9)
+            if dist <= tolerance and (best_dist is None or dist < best_dist):
+                best, best_dist = cluster, dist
+        if best is None:
+            clusters.append(
+                {"cx": cx, "cy": cy, "w": w, "h": h, "frames": {frame_idx}, "boxes": [(x, y, w, h)]}
+            )
+        else:
+            n = len(best["boxes"])
+            best["cx"] = (best["cx"] * n + cx) / (n + 1)
+            best["cy"] = (best["cy"] * n + cy) / (n + 1)
+            best["w"] = (best["w"] * n + w) / (n + 1)
+            best["h"] = (best["h"] * n + h) / (n + 1)
+            best["frames"].add(frame_idx)
+            best["boxes"].append((x, y, w, h))
+    # Il cluster vincente è quello visto in più frame diversi.
+    clusters.sort(key=lambda c: (len(c["frames"]), len(c["boxes"])), reverse=True)
+    winner = clusters[0]
+    seen = len(winner["frames"])
+    if seen < 3 or seen < 0.2 * sampled_frames:
+        return None
+    boxes = sorted(winner["boxes"])
+    mid = boxes[len(boxes) // 2]
+    # Box mediano per robustezza contro detection anomale.
+    xs = sorted(b[0] for b in boxes)
+    ys = sorted(b[1] for b in boxes)
+    ws = sorted(b[2] for b in boxes)
+    hs = sorted(b[3] for b in boxes)
+    m = len(boxes) // 2
+    face_x, face_y, face_w, face_h = xs[m], ys[m], ws[m], hs[m]
+    # Allarga intorno al volto per includere testa/spalle e riempire la
+    # fascia superiore (720x448, rapporto ~1.607) senza deformare.
+    target_ratio = 720 / 448
+    crop_w = min(1.0, face_w * 2.7)
+    crop_h = crop_w / target_ratio * (16 / 9)  # correzione: coordinate relative su 16:9
+    # In coordinate relative, h_rel = w_rel * (W/H) / target_ratio.
+    # Con sorgente 16:9 il fattore è (16/9)/1.607 ≈ 1.106; lo ricalcoliamo
+    # in detect_facecam passando il rapporto reale tramite face_h minimo.
+    if crop_h < face_h * 1.9:
+        crop_h = face_h * 1.9
+        crop_w = min(1.0, crop_h / 1.106)
+    crop_h = min(1.0, crop_h)
+    cx, cy = face_x + face_w / 2, face_y + face_h / 2
+    crop_x = min(max(cx - crop_w / 2, 0.0), 1.0 - crop_w)
+    crop_y = min(max(cy - crop_h * 0.42, 0.0), 1.0 - crop_h)
+    return {
+        "x": round(crop_x, 4),
+        "y": round(crop_y, 4),
+        "w": round(crop_w, 4),
+        "h": round(crop_h, 4),
+        "face": {"x": round(face_x, 4), "y": round(face_y, 4),
+                 "w": round(face_w, 4), "h": round(face_h, 4)},
+        "frames_seen": seen,
+        "frames_sampled": sampled_frames,
+        "confidence": round(seen / sampled_frames, 3),
+    }
+
+
+def detect_facecam(source: Path, duration: float) -> dict[str, Any] | None:
+    """Campiona frame e cerca la facecam fissa con Haar cascade (OpenCV).
+
+    Senza cv2 o senza volto stabile restituisce None: il chiamante usa
+    il layout blur invece di ritagliare gameplay a caso.
+    """
+    try:
+        import cv2
+    except Exception:
+        return None
+    try:
+        cascade_path = str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml")
+        cascade = cv2.CascadeClassifier(cascade_path)
+        if cascade.empty():
+            return None
+        capture = cv2.VideoCapture(str(source))
+        if not capture.isOpened():
+            return None
+        interval = max(20.0, duration / 40.0) if duration > 0 else 20.0
+        times = []
+        t = min(5.0, duration / 2) if duration > 0 else 0.0
+        while t < duration and len(times) < 40:
+            times.append(t)
+            t += interval
+        if not times:
+            times = [0.0]
+        detections: list[tuple[int, float, float, float, float]] = []
+        sampled = 0
+        for frame_idx, moment in enumerate(times):
+            capture.set(cv2.CAP_PROP_POS_MSEC, moment * 1000)
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                continue
+            sampled += 1
+            height, width = frame.shape[:2]
+            scale = 640 / width if width > 640 else 1.0
+            small = cv2.resize(frame, (int(width * scale), int(height * scale))) if scale < 1 else frame
+            gray = cv2.equalizeHist(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
+            faces = cascade.detectMultiScale(
+                gray, scaleFactor=1.1, minNeighbors=5, minSize=(28, 28)
+            )
+            sh, sw = gray.shape[:2]
+            for fx, fy, fw, fh in faces:
+                detections.append(
+                    (frame_idx, fx / sw, fy / sh, fw / sw, fh / sh)
+                )
+        capture.release()
+        if sampled == 0:
+            return None
+        return cluster_face_detections(detections, sampled)
+    except Exception:
+        return None
+
+
+def layout_filter(
+    layout: str, subtitle_path: Path | None, facecam: dict[str, Any] | None = None
+) -> str:
+    if layout == "split" and facecam:
+        # Sopra: crop sulla facecam rilevata automaticamente.
+        # Sotto: crop centrale del gameplay.
+        fx = min(max(float(facecam["x"]), 0.0), 0.99)
+        fy = min(max(float(facecam["y"]), 0.0), 0.99)
+        fw = min(max(float(facecam["w"]), 0.05), 1.0 - fx)
+        fh = min(max(float(facecam["h"]), 0.05), 1.0 - fy)
         base = (
             "[0:v]split=2[top][bottom];"
-            "[top]crop=iw*0.62:ih*0.62:iw*0.19:0,scale=720:448:force_original_aspect_ratio=increase,crop=720:448[topv];"
+            f"[top]crop=w=iw*{fw:.4f}:h=ih*{fh:.4f}:x=iw*{fx:.4f}:y=ih*{fy:.4f},"
+            "scale=720:448:force_original_aspect_ratio=increase,crop=720:448[topv];"
             "[bottom]scale=720:832:force_original_aspect_ratio=increase,crop=720:832[bottomv];"
             "[topv][bottomv]vstack=inputs=2[base]"
         )
@@ -530,13 +840,20 @@ def layout_filter(layout: str, subtitle_path: Path | None) -> str:
 def render_clip(
     source: Path,
     moment: dict[str, Any],
-    subtitles: list[tuple[float, float, str]],
+    subtitle_words: list[tuple[float, float, str]],
     layout: str,
     out_path: Path,
     workdir: Path,
-) -> bool:
+    facecam: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    # Split senza facecam rilevata: meglio blur che gameplay tagliato sopra.
+    effective_layout = layout
+    if layout == "split" and not facecam:
+        effective_layout = "blur"
     ass_path = workdir / f"{out_path.stem}.ass"
-    has_subs = make_ass(subtitles, moment["start"], moment["end"], ass_path)
+    has_subs = make_ass_karaoke(
+        subtitle_words, moment["start"], moment["end"], ass_path
+    )
     command = [
         "ffmpeg",
         "-y",
@@ -547,7 +864,7 @@ def render_clip(
         "-i",
         str(source),
         "-filter_complex",
-        layout_filter(layout, ass_path if has_subs else None),
+        layout_filter(effective_layout, ass_path if has_subs else None, facecam),
         "-map",
         "[vout]",
         "-map",
@@ -555,13 +872,15 @@ def render_clip(
         "-c:v",
         "libx264",
         "-preset",
-        "superfast",
+        "ultrafast",
         "-crf",
-        "22",
+        "25",
+        "-r",
+        "30",
         "-c:a",
         "aac",
         "-b:a",
-        "160k",
+        "128k",
         "-movflags",
         "+faststart",
         str(out_path),
@@ -570,7 +889,7 @@ def render_clip(
     if result.returncode != 0 or not out_path.exists():
         tail = "\n".join(result.stdout.strip().splitlines()[-8:])
         raise RuntimeError(f"Rendering clip non riuscito.\n{tail[-1200:]}")
-    return has_subs
+    return has_subs, effective_layout
 
 
 def process_job(job: Job) -> None:
@@ -592,16 +911,23 @@ def process_job(job: Job) -> None:
         if not moments:
             raise RuntimeError("Nessun momento utilizzabile trovato nel video.")
 
-        subtitle_files = sorted(workdir.glob("source*.srt"))
-        subtitles = parse_srt(subtitle_files[0]) if subtitle_files else []
+        subtitle_words = load_subtitle_words(workdir)
 
-        set_job(job, "rendering", 65, f"Creo {len(moments)} clip verticali")
+        facecam = None
+        if job.layout == "split":
+            set_job(job, "analyzing", 58, "Cerco la facecam dello streamer nel video")
+            facecam = detect_facecam(source, duration)
+
+        note = ""
+        if job.layout == "split" and not facecam:
+            note = " (facecam non trovata: uso layout sfocato)"
+        set_job(job, "rendering", 65, f"Creo {len(moments)} clip verticali{note}")
         clips: list[dict[str, Any]] = []
         for index, moment in enumerate(moments, start=1):
             filename = f"clip-{index}-score-{moment['score']}.mp4"
             out_path = workdir / filename
-            subtitles_burned = render_clip(
-                source, moment, subtitles, job.layout, out_path, workdir
+            subtitles_burned, layout_used = render_clip(
+                source, moment, subtitle_words, job.layout, out_path, workdir, facecam
             )
             clips.append(
                 {
@@ -610,8 +936,18 @@ def process_job(job: Job) -> None:
                     "download_url": f"/api/jobs/{job.id}/files/{filename}",
                     "size_bytes": out_path.stat().st_size,
                     "subtitles_burned": subtitles_burned,
+                    "subtitles_karaoke": subtitles_burned,
+                    "layout_used": layout_used,
+                    "facecam_detected": bool(facecam) if job.layout == "split" else None,
+                    "facecam_box": (
+                        {k: facecam[k] for k in ("x", "y", "w", "h", "confidence")}
+                        if facecam
+                        else None
+                    ),
                 }
             )
+            with JOBS_LOCK:
+                job.clips = list(clips)
             set_job(
                 job,
                 "rendering",
@@ -702,6 +1038,7 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "clipforge-cloud",
+                    "version": "v5-facecam-karaoke",
                     "yt_dlp": shutil.which("yt-dlp") is not None,
                     "ffmpeg": shutil.which("ffmpeg") is not None,
                     "auth_required": bool(API_KEY),
