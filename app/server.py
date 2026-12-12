@@ -168,13 +168,71 @@ def download_video(job: Job, workdir: Path) -> Path:
     if MAX_DURATION > 0:
         command[1:1] = ["--match-filter", f"duration <= {MAX_DURATION}"]
     # Le versioni recenti di yt-dlp usano un runtime JS per alcuni formati YouTube.
-    for runtime in ("deno", "node"):
-        if shutil.which(runtime):
-            command[1:1] = ["--js-runtimes", runtime]
+    # Su Debian il binario può chiamarsi "nodejs" invece di "node".
+    for runtime in ("deno", "node", "nodejs"):
+        path = shutil.which(runtime)
+        if path:
+            name = "deno" if runtime == "deno" else "node"
+            command[1:1] = ["--js-runtimes", f"{name}:{path}"]
             break
-    result = run(command)
-    if result.returncode != 0:
-        tail = "\n".join(result.stdout.strip().splitlines()[-10:])
+    # Cookie YouTube opzionali (account del proprietario): su Render si
+    # caricano come Secret File "cookies.txt" oppure variabile
+    # YOUTUBE_COOKIES_B64. Servono quando YouTube blocca l'IP del server
+    # chiedendo "Sign in to confirm you're not a bot".
+    cookies_file = None
+    for candidate in (Path("/etc/secrets/cookies.txt"), DATA_DIR / "cookies.txt"):
+        if candidate.exists() and candidate.stat().st_size > 0:
+            cookies_file = candidate
+            break
+    if cookies_file is None and os.getenv("YOUTUBE_COOKIES_B64"):
+        try:
+            import base64
+
+            target = workdir / "cookies.txt"
+            target.write_bytes(base64.b64decode(os.environ["YOUTUBE_COOKIES_B64"]))
+            cookies_file = target
+        except Exception:
+            cookies_file = None
+    if cookies_file is not None:
+        command[1:1] = ["--cookies", str(cookies_file)]
+
+    # YouTube blocca spesso gli IP dei datacenter: proviamo più "client"
+    # del player, alcuni vengono bloccati molto meno del client web.
+    strategies: list[list[str]] = [
+        [],
+        ["--extractor-args", "youtube:player_client=tv,web_safari"],
+        ["--extractor-args", "youtube:player_client=android_vr,ios"],
+        ["--extractor-args", "youtube:player_client=mweb,tv_embedded"],
+    ]
+    result = None
+    for index, extra in enumerate(strategies):
+        if index:
+            set_job(
+                job,
+                "downloading",
+                10 + index * 2,
+                "YouTube sta limitando il server: riprovo con un altro metodo",
+            )
+            for old in workdir.glob("source.*"):
+                old.unlink(missing_ok=True)
+        attempt = command[:-1] + extra + [command[-1]]
+        result = run(attempt)
+        if result.returncode == 0:
+            break
+        # Errori definitivi: inutile riprovare con altri client.
+        lowered = result.stdout.lower()
+        if any(
+            marker in lowered
+            for marker in (
+                "private video",
+                "video unavailable",
+                "this video is not available",
+                "removed by the uploader",
+            )
+        ):
+            break
+    if result is None or result.returncode != 0:
+        tail = "\n".join((result.stdout if result else "").strip().splitlines()[-10:])
         raise RuntimeError(
             "Download non riuscito. Possibili cause: video privato, restrizioni "
             "di età/regione, live in corso, video troppo lungo oppure YouTube "
