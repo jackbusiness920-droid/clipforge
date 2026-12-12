@@ -8,7 +8,7 @@ ENV PYTHONUNBUFFERED=1 \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl nodejs \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir --upgrade yt-dlp
+    && pip install --no-cache-dir --upgrade "yt-dlp[default]"
 
 WORKDIR /app
 COPY app/server.py /app/server.py
