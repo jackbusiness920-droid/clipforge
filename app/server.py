@@ -142,6 +142,54 @@ def run(command: list[str], timeout: int = 3600) -> subprocess.CompletedProcess[
     )
 
 
+
+COOKIES_LOCK = threading.Lock()
+
+
+def _cookie_source() -> Path | None:
+    """V8: usa la copia cookie piu recente.
+
+    Il Secret File Render e in sola lettura e contiene la copia esportata
+    da Jack; DATA_DIR/cookies.txt contiene la copia aggiornata da yt-dlp
+    durante i download riusciti (YouTube ruota i valori di sessione).
+    Vince la piu recente: dopo un riavvio DATA_DIR riparte vuota e torna
+    a vincere il Secret File appena sostituito da Jack.
+    """
+    candidates = []
+    for candidate in (Path("/etc/secrets/cookies.txt"), DATA_DIR / "cookies.txt"):
+        try:
+            if candidate.exists() and candidate.stat().st_size > 0:
+                candidates.append(candidate)
+        except OSError:
+            pass
+    if not candidates:
+        return None
+    return max(candidates, key=lambda c: c.stat().st_mtime)
+
+
+def _persist_cookies(writable: Path) -> None:
+    """V8: salva i cookie aggiornati da yt-dlp per il prossimo job.
+
+    Prima la copia scrivibile viveva nella cartella del job e veniva
+    buttata: ogni download ripartiva dai valori vecchi del Secret File,
+    gia ruotati da YouTube, e la sessione moriva in poche ore.
+    """
+    try:
+        if not writable.exists() or writable.stat().st_size == 0:
+            return
+        with COOKIES_LOCK:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = DATA_DIR / "cookies.txt.tmp"
+            shutil.copyfile(writable, tmp)
+            try:
+                tmp.chmod(0o600)
+            except OSError:
+                pass
+            os.replace(tmp, DATA_DIR / "cookies.txt")
+    except OSError:
+        pass
+
+
 def download_video(job: Job, workdir: Path) -> Path:
     set_job(job, "downloading", 10, "Scarico il video sul server")
     output = str(workdir / "source.%(ext)s")
@@ -190,11 +238,7 @@ def download_video(job: Job, workdir: Path) -> Path:
     # caricano come Secret File "cookies.txt" oppure variabile
     # YOUTUBE_COOKIES_B64. Servono quando YouTube blocca l'IP del server
     # chiedendo "Sign in to confirm you're not a bot".
-    cookies_file = None
-    for candidate in (Path("/etc/secrets/cookies.txt"), DATA_DIR / "cookies.txt"):
-        if candidate.exists() and candidate.stat().st_size > 0:
-            cookies_file = candidate
-            break
+    cookies_file = _cookie_source()
     if cookies_file is None and os.getenv("YOUTUBE_COOKIES_B64"):
         try:
             import base64
@@ -256,6 +300,11 @@ def download_video(job: Job, workdir: Path) -> Path:
         attempt = base[:-1] + extra + [base[-1]]
         result = run(attempt)
         if result.returncode == 0:
+            # V8: yt-dlp ha riscritto la copia cookie con i valori ruotati
+            # da YouTube: conservala, altrimenti il prossimo job riparte
+            # da valori gia morti.
+            if cookies_file is not None and "--cookies" in attempt:
+                _persist_cookies(cookies_file)
             break
         # Errori definitivi: inutile riprovare con altri client.
         lowered = result.stdout.lower()
@@ -1103,7 +1152,7 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "clipforge-cloud",
-                    "version": "v7-hook",
+                    "version": "v8-cookie-durata",
                     "pot_provider": POT_PROVIDER_OK,
                     "yt_dlp": shutil.which("yt-dlp") is not None,
                     "ffmpeg": shutil.which("ffmpeg") is not None,
