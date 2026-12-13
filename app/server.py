@@ -59,13 +59,27 @@ POT_PROVIDER_OK = False
 # YouTube con backoff. Limite onesto: se YouTube blocca l'IP
 # datacenter di Render, nessun trucco gratuito garantisce il
 # download; in quel caso resta l'upload file, che funziona sempre.
-VERSION = "v16-auto-download"
+VERSION = "v19-warp"
 YTDLP_AUTO_UPDATE = os.getenv("YTDLP_AUTO_UPDATE", "1") != "0"
 YTDLP_CMD: list[str] = ["yt-dlp"]
 YTDLP_PYTHONPATH = ""
 YTDLP_VERSION = ""
 YTDLP_UPDATE_DONE = threading.Event()
 YTDLP_UPDATE_LOCK = threading.Lock()
+# V19 esperimento WARP: egress Cloudflare WARP gratuito via
+# WireGuard in userspace (wgcf + wireproxy, niente TUN/NET_ADMIN).
+# Render/Cloady/Railway sono tutti bloccati da YouTube come IP
+# datacenter; WARP cambia l'IP di uscita del solo download yt-dlp
+# (proxy SOCKS5 locale). Registrazione una tantum salvata in
+# DATA_DIR/warp (su Cloady il disco persiste). Se WARP non parte o
+# YouTube blocca anche lui, fallback automatico alla rotazione V16:
+# mai peggio di prima. Disattivabile con WARP_ENABLED=0.
+WARP_ENABLED = os.getenv("WARP_ENABLED", "1") != "0"
+WARP_SOCKS_PORT = int(os.getenv("WARP_SOCKS_PORT", "25344"))
+WARP_LOCK = threading.Lock()
+WARP_PROC: subprocess.Popen | None = None
+WARP_OK = False
+WARP_LAST_FAIL = 0.0
 # V12 calendario. Pubblicazione automatica YouTube NON attiva: richiede
 # OAuth ufficiale Google (scope youtube.upload), consenso del proprietario
 # del canale e verifica/audit dell'app. Config predisposta ma vuota:
@@ -1172,6 +1186,16 @@ def download_video(job: Job, workdir: Path) -> Path:
             ("cookie salvati sul server", cookie_args + _ea("default,mweb")))
     ensure_ytdlp_fresh()
     ensure_pot_provider()
+    # V19: primo tentativo via WARP (IP di uscita diverso dal
+    # datacenter bloccato), poi la rotazione normale come fallback.
+    warp_proxy = ensure_warp()
+    if warp_proxy:
+        strategies = [
+            ("WARP + visionos/android_vr",
+             ["--proxy", warp_proxy] + _ea("visionos,android_vr")),
+            ("WARP + default/mweb + PO token",
+             ["--proxy", warp_proxy] + _ea("default,mweb")),
+        ] + strategies
     result = None
     success_extra: list[str] = []
     # V10: secondo giro completo solo per errori transitori (429/rete),
@@ -2709,8 +2733,9 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "service": "clipforge-cloud",
                     "version": VERSION,
-                    "features": ["facecam-tracker","karaoke","upload","zip-download","job-recovery","titles","smart-moments","posters","loudness","calendar","ics-export","csv-export","youtube-studio-checklist","credits","plans","owner-unlimited","waitlist","auto-ytdlp-update","pot-auto-restart","client-rotation"],
+                    "features": ["facecam-tracker","karaoke","upload","zip-download","job-recovery","titles","smart-moments","posters","loudness","calendar","ics-export","csv-export","youtube-studio-checklist","credits","plans","owner-unlimited","waitlist","auto-ytdlp-update","pot-auto-restart","client-rotation","warp-egress"],
                     "pot_provider": pot_provider_alive(),
+                    "warp": warp_status(),
                     "yt_dlp_version": YTDLP_VERSION or None,
                     "yt_dlp": shutil.which("yt-dlp") is not None,
                     "ffmpeg": shutil.which("ffmpeg") is not None,
@@ -3156,6 +3181,159 @@ class Handler(BaseHTTPRequestHandler):
         save_job(job)
         EXECUTOR.submit(process_job, job)
         self.json_response(202, {"ok": True, "job": job.public()})
+
+
+
+def warp_status() -> dict:
+    """Stato WARP per /health, senza esporre IP o chiavi."""
+    warp_dir = DATA_DIR / "warp"
+    return {
+        "enabled": WARP_ENABLED,
+        "binaries": bool(shutil.which("wgcf") and shutil.which("wireproxy")),
+        "registered": (warp_dir / "wgcf-account.toml").exists(),
+        "alive": bool(WARP_PROC is not None and WARP_PROC.poll() is None
+                      and WARP_OK),
+    }
+
+
+def _warp_proxy_url() -> str:
+    return f"socks5h://127.0.0.1:{WARP_SOCKS_PORT}"
+
+
+def _warp_port_open() -> bool:
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", WARP_SOCKS_PORT),
+                                      timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def _warp_egress_ok() -> bool:
+    """Verifica che l'uscita sia davvero WARP (trace Cloudflare)."""
+    curl = shutil.which("curl")
+    if not curl:
+        return _warp_port_open()
+    try:
+        out = subprocess.run(
+            [curl, "-fsS", "--max-time", "15",
+             "--proxy", _warp_proxy_url(),
+             "https://www.cloudflare.com/cdn-cgi/trace"],
+            capture_output=True, text=True, timeout=25)
+        return out.returncode == 0 and any(
+            line.startswith("warp=") and line.strip() != "warp=off"
+            for line in out.stdout.splitlines())
+    except Exception:
+        return False
+
+
+def ensure_warp() -> str | None:
+    """Avvia WARP userspace se possibile; None = fallback V16.
+
+    Registrazione wgcf una tantum in DATA_DIR/warp (account e
+    profilo WireGuard persistono tra i riavvii dove il disco e'
+    persistente, es. Cloady). wireproxy espone SOCKS5 solo su
+    127.0.0.1: nessun TUN, nessun privilegio, ~10-20MB RAM.
+    Qualsiasi errore -> None e cooldown 10 minuti, il download
+    continua con la rotazione normale.
+    """
+    global WARP_PROC, WARP_OK, WARP_LAST_FAIL
+    if not WARP_ENABLED:
+        return None
+    if WARP_OK and WARP_PROC is not None and WARP_PROC.poll() is None \
+            and _warp_port_open():
+        return _warp_proxy_url()
+    if time.time() - WARP_LAST_FAIL < 600:
+        return None
+    with WARP_LOCK:
+        if WARP_OK and WARP_PROC is not None and WARP_PROC.poll() is None \
+                and _warp_port_open():
+            return _warp_proxy_url()
+        if time.time() - WARP_LAST_FAIL < 600:
+            return None
+        try:
+            wgcf = shutil.which("wgcf")
+            wireproxy = shutil.which("wireproxy")
+            if not wgcf or not wireproxy:
+                print("WARP non disponibile (wgcf/wireproxy mancanti)",
+                      flush=True)
+                WARP_LAST_FAIL = time.time()
+                return None
+            warp_dir = DATA_DIR / "warp"
+            warp_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                warp_dir.chmod(0o700)
+            except OSError:
+                pass
+            account = warp_dir / "wgcf-account.toml"
+            profile = warp_dir / "wgcf-profile.conf"
+            if not account.exists():
+                reg = subprocess.run(
+                    [wgcf, "register", "--accept-tos"],
+                    cwd=str(warp_dir), capture_output=True, text=True,
+                    timeout=90)
+                if reg.returncode != 0 or not account.exists():
+                    print("WARP registrazione fallita, fallback normale",
+                          flush=True)
+                    WARP_LAST_FAIL = time.time()
+                    return None
+                print("WARP registrato (una tantum, salvato su disco)",
+                      flush=True)
+            if not profile.exists():
+                gen = subprocess.run(
+                    [wgcf, "generate"], cwd=str(warp_dir),
+                    capture_output=True, text=True, timeout=60)
+                if gen.returncode != 0 or not profile.exists():
+                    print("WARP profilo non generato, fallback normale",
+                          flush=True)
+                    WARP_LAST_FAIL = time.time()
+                    return None
+            for secret in (account, profile):
+                try:
+                    secret.chmod(0o600)
+                except OSError:
+                    pass
+            conf = profile.read_text()
+            if "PersistentKeepalive" not in conf:
+                conf = conf.rstrip() + "\nPersistentKeepalive = 25\n"
+            conf += (f"\n[Socks5]\nBindAddress = "
+                     f"127.0.0.1:{WARP_SOCKS_PORT}\n")
+            conf_path = warp_dir / "wireproxy.conf"
+            conf_path.write_text(conf)
+            try:
+                conf_path.chmod(0o600)
+            except OSError:
+                pass
+            if WARP_PROC is not None and WARP_PROC.poll() is None:
+                try:
+                    WARP_PROC.terminate()
+                    WARP_PROC.wait(timeout=5)
+                except Exception:
+                    try:
+                        WARP_PROC.kill()
+                    except Exception:
+                        pass
+            WARP_OK = False
+            WARP_PROC = subprocess.Popen(
+                [wireproxy, "-c", str(conf_path)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+            for _ in range(15):
+                if WARP_PROC.poll() is not None:
+                    break
+                if _warp_port_open() and _warp_egress_ok():
+                    WARP_OK = True
+                    print("WARP attivo: download via egress Cloudflare",
+                          flush=True)
+                    return _warp_proxy_url()
+                time.sleep(1)
+            print("WARP non risponde, fallback normale", flush=True)
+            WARP_LAST_FAIL = time.time()
+            return None
+        except Exception as exc:
+            print(f"WARP saltato ({exc}), fallback normale", flush=True)
+            WARP_LAST_FAIL = time.time()
+            return None
 
 
 POT_LOCK = threading.Lock()
