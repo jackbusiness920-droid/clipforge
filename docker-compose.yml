@@ -1,42 +1,32 @@
 services:
-  clipforge-api:
-    build: .
-    container_name: clipforge-api
+  clipforge:
+    build:
+      context: .
+      dockerfile: Dockerfile
     restart: unless-stopped
+    ports:
+      - "8080:8080"
     environment:
-      # Nessuna chiave nel browser: il sito e l'API stanno sulla stessa origine.
-      # Per un lancio pubblico a pagamento servono login utenti e quote.
-      CLIPFORGE_API_KEY: ""
-      ALLOWED_ORIGIN: "*"
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      DATA_DIR: "/data"
       MAX_DURATION_SECONDS: "0"
       MAX_CLIPS: "100"
       MIN_CLIP_SCORE: "45"
-      MAX_WORKERS: "2"
-      MAX_ACTIVE_JOBS: "4"
-      RATE_LIMIT_PER_HOUR: "20"
+      MAX_WORKERS: "1"
+      MAX_ACTIVE_JOBS: "1"
+      RATE_LIMIT_PER_HOUR: "6"
       JOB_TTL_SECONDS: "86400"
+      MAX_UPLOAD_MB: "700"
     volumes:
       - clipforge-data:/data
-    expose:
-      - "8080"
-
-  caddy:
-    image: caddy:2
-    container_name: clipforge-caddy
-    restart: unless-stopped
-    depends_on:
-      - clipforge-api
-    environment:
-      DOMAIN: "${DOMAIN:?Imposta DOMAIN, es. DOMAIN=clipforge.example}"
-    ports:
-      - "80:80"
-      - "443:443"
-    command: caddy reverse-proxy --from ${DOMAIN} --to clipforge-api:8080
-    volumes:
-      - caddy-data:/data
-      - caddy-config:/config
-
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 1G
+        reservations:
+          cpus: "0.5"
+          memory: 1G
 volumes:
   clipforge-data:
-  caddy-data:
-  caddy-config:
