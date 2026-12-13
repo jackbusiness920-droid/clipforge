@@ -410,16 +410,21 @@ function calAddDays(iso,n){const d=new Date(iso+"T12:00:00Z");d.setUTCDate(d.get
 function calSlots(){const per=parseInt($("cal-perday").value||"2",10);
 const t=[$("cal-time1").value||"18:30",$("cal-time2").value||"21:00","13:00"].filter(x=>/^\d{2}:\d{2}$/.test(x));
 const slots=t.slice(0,per);while(slots.length<per)slots.push(slots[slots.length-1]||"18:30");return slots.sort()}
-function calAuto(){const per=parseInt($("cal-perday").value||"2",10),slots=calSlots();
+function calAuto(saved){const per=Math.max(1,parseInt($("cal-perday").value||"2",10)),slots=calSlots();
 const start=$("cal-start").value||calTomorrow();
-const sorted=[...allClips].sort((a,b)=>(b.score||0)-(a.score||0));
-calPlan=sorted.map((c,i)=>({filename:c.filename,date:calAddDays(start,Math.floor(i/per)),
-time:slots[i%per],title:c.title||("Momento forte #"+(i+1)),hashtags:c.hashtags||"",
-score:c.score||0,published:false,poster_url:c.poster_url||null,download_url:c.download_url}));
+const old={};(saved||calPlan||[]).forEach(e=>old[e.filename]=e);
+const sorted=[...allClips].sort((a,b)=>((b.score_raw??b.score)||0)-((a.score_raw??a.score)||0)||(a.peak_time||0)-(b.peak_time||0));
+calPlan=sorted.map((c,i)=>{const e=old[c.filename]||{};return{filename:c.filename,
+date:calAddDays(start,Math.floor(i/per)),time:slots[i%per],
+title:e.title||c.title||("Momento forte #"+(i+1)),hashtags:e.hashtags??(c.hashtags||""),
+score:c.score||0,published:!!e.published,poster_url:c.poster_url||null,download_url:c.download_url}});
 calRender();calSave(true)}
 function calMerge(saved){const by={};(saved||[]).forEach(e=>by[e.filename]=e);
 const missing=allClips.filter(c=>!by[c.filename]);
-if(!saved||!saved.length||missing.length===allClips.length){calAuto();return}
+// V15: le clip arrivano una alla volta. Un piano salvato parziale non
+// deve assegnare a tutte le nuove la stessa data: ricalcola le date
+// secondo clip/giorno, conservando titoli/pubblicata gia' modificati.
+if(!saved||!saved.length||missing.length){calAuto(saved||[]);return}
 calPlan=allClips.map(c=>{const e=by[c.filename]||{};
 return{filename:c.filename,date:e.date||calTomorrow(),time:e.time||"18:30",
 title:e.title||c.title||"",hashtags:e.hashtags??(c.hashtags||""),score:c.score||0,
@@ -471,7 +476,8 @@ try{saved=JSON.parse(localStorage.getItem(calKey())||"null")}catch(e){}
 if(!saved){try{const r=await fetch("/api/jobs/"+calJob+"/schedule",{cache:"no-store"});
 const d=await r.json();if(r.ok&&d.ok)saved=d.schedule}catch(e){}}
 calMerge(saved)}
-$("cal-auto").onclick=calAuto;
+$("cal-auto").onclick=()=>calAuto();
+["cal-perday","cal-start","cal-time1","cal-time2"].forEach(id=>$(id).addEventListener("change",()=>{if(calPlan.length)calAuto()}));
 async function calExport(ext){await calSave(true);
 window.location.href="/api/jobs/"+calJob+"/schedule."+ext}
 $("cal-ics").onclick=()=>calExport("ics");
@@ -552,11 +558,11 @@ XMLHttpRequest.prototype.open=function(m,u){this._cfUrl=String(u);return origOpe
 XMLHttpRequest.prototype.send=function(b){if((this._cfUrl||"").startsWith("/api/")){
 try{this.setRequestHeader("X-ClipForge-Id",cid);const k=ownerKey();if(k)this.setRequestHeader("X-Owner-Key",k)}catch(e){}}
 return origSend.call(this,b)};
-function showUpsell(msg){$("upsell-text").textContent=msg||"Hai raggiunto un limite del piano Free.";
-$("upsell").classList.add("open")}
+function showUpsell(msg){const t=$("upsell-text"),m=$("upsell");if(!t||!m)return;
+t.textContent=msg||"Hai raggiunto un limite del piano Free.";m.classList.add("open")}
 window.showUpsell=showUpsell;
-$("upsell-close").onclick=()=>$("upsell").classList.remove("open");
-$("upsell-go").onclick=()=>$("upsell").classList.remove("open");
+if($("upsell-close"))$("upsell-close").onclick=()=>$("upsell").classList.remove("open");
+if($("upsell-go"))$("upsell-go").onclick=()=>$("upsell").classList.remove("open");
 // Barra crediti nello studio
 const bar=document.createElement("div");bar.className="credits";bar.id="credits";
 bar.innerHTML="⏳ Carico i tuoi crediti…";
@@ -565,7 +571,8 @@ const est=document.createElement("div");est.className="estimate";est.id="estimat
 $("go").after(est);
 async function loadAccount(){try{const r=await fetch("/api/account",{cache:"no-store"});
 const d=await r.json();const a=d.account;window._account=a;
-if(a.owner){bar.className="credits";bar.innerHTML="👑 <b>Proprietario: crediti illimitati</b><span>ZIP, calendario completo e priorità attivi.</span>"}
+if(a.owner){bar.className="credits";bar.innerHTML="👑 <b>Proprietario illimitato attivo</b><span>Crediti illimitati, ZIP, calendario completo e priorità attivi.</span>";
+const om=$("ownermsg");if(om)om.textContent="✓ Proprietario illimitato attivo"}
 else{const pct=a.credits_total?Math.round(100*a.credits_left/a.credits_total):0;
 bar.className="credits"+(pct<=20?" low":"");
 bar.innerHTML="<span>🪙 Piano <b>"+esc(a.plan_name)+"</b></span><span class='bar2'><i style='width:"+pct+"%'></i></span>"
@@ -587,7 +594,7 @@ if(piani){piani.innerHTML=`
 <p class="lead">1 credito = 1 minuto di video analizzato. Paghi la capacità di calcolo che usi davvero, non promesse. Nessun watermark sulle clip, nemmeno gratis: la prova deve essere vera.</p>
 <div class="plans3">
  <div class="plan"><h3>Free</h3><div class="price">€0</div><p class="note">Un assaggio vero, non un mese gratis.</p>
-  <ul><li><b>90 crediti una tantum</b> (non si rinnovano)</li><li><b>4 clip migliori</b> per video · max 10 clip totali</li><li>Vedi quante altre clip forti restano da sbloccare</li><li>Facecam automatica + karaoke</li><li>Calendario prime 3 clip</li><li>Clip disponibili 24 ore</li></ul>
+  <ul><li><b>90 crediti una tantum</b> (non si rinnovano)</li><li><b>4 clip migliori</b> per video · max 10 clip totali</li><li>Vedi quante altre clip forti restano da sbloccare</li><li>Facecam automatica + karaoke</li><li>Calendario prime 4 clip</li><li>Clip disponibili 24 ore</li></ul>
   <a class="btn" href="#studio">Inizia gratis</a></div>
  <div class="plan pro"><span class="tag">CONSIGLIATO</span><h3>Creator</h3><div class="price">€9<small>/mese</small></div>
   <p class="note">Per chi pubblica Short ogni giorno. Meno di un caffè a settimana.</p>
@@ -605,7 +612,7 @@ if(piani){piani.innerHTML=`
 <tr><td>Clip per video</td><td>4 migliori</td><td>30</td><td>100</td></tr>
 <tr><td>Clip totali</td><td>10 nella prova</td><td>60/mese</td><td>200/mese</td></tr>
 <tr><td>ZIP tutte le clip</td><td>—</td><td>✓</td><td>✓</td></tr>
-<tr><td>Calendario completo</td><td>3 clip</td><td>✓</td><td>✓</td></tr>
+<tr><td>Calendario completo</td><td>4 clip</td><td>✓</td><td>✓</td></tr>
 <tr><td>Titoli avanzati</td><td>—</td><td>✓</td><td>✓</td></tr>
 </table></div>
 <p class="lead" style="margin-top:22px">I pagamenti Premium non sono ancora attivi: verranno accesi con Stripe e un maggiorenne responsabile. Nessun addebito ora, nessuna carta chiesta. Lascia l'email e ti avvisiamo al lancio.</p>
@@ -634,15 +641,25 @@ faq.appendChild(extra)}
 // Accesso proprietario (chiave solo sul dispositivo, verificata dal server)
 const foot=document.querySelector("footer .foot");
 if(foot){const box=document.createElement("div");box.className="ownerbox";
-box.innerHTML="Proprietario? <input type='password' id='ownerkey' placeholder='Chiave proprietario' autocomplete='off'>"
-+"<button class='btn' type='button' id='ownersave'>Attiva illimitato</button> <span id='ownermsg'></span>";
+box.innerHTML="Proprietario? <input type='password' id='ownerkey' placeholder='Chiave proprietario' autocomplete='off' autocapitalize='none' autocorrect='off' spellcheck='false'>"
++"<button class='btn' type='button' id='ownersave'>Verifica e attiva illimitato</button> "
++"<button class='btn' type='button' id='ownerremove'>Rimuovi</button> <span id='ownermsg' role='status' aria-live='polite'></span>";
 foot.appendChild(box);
-$("ownersave").onclick=()=>{const k=$("ownerkey").value.trim();
-if(k){localStorage.setItem("clipforge_owner",k);
-document.cookie="cf_owner="+encodeURIComponent(k)+"; path=/; max-age=31536000; SameSite=Lax"}
-else{localStorage.removeItem("clipforge_owner");document.cookie="cf_owner=; path=/; max-age=0"}
-$("ownermsg").textContent="Verifico…";loadAccount().then(()=>{
-$("ownermsg").textContent=window._account&&window._account.owner?"✓ Proprietario attivo":"Chiave non riconosciuta dal server."})}}
+if(ownerKey())$("ownermsg").textContent="Chiave salvata su questo dispositivo: verifico…";
+$("ownerkey").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();$("ownersave").click()}});
+$("ownerremove").onclick=()=>{localStorage.removeItem("clipforge_owner");
+document.cookie="cf_owner=; path=/; max-age=0; SameSite=Lax";$("ownerkey").value="";
+$("ownermsg").textContent="Chiave rimossa da questo dispositivo.";loadAccount()};
+$("ownersave").onclick=async()=>{const k=$("ownerkey").value.trim()||ownerKey();
+if(!k){$("ownermsg").textContent="Inserisci la chiave proprietario.";return}
+localStorage.setItem("clipforge_owner",k);
+document.cookie="cf_owner="+encodeURIComponent(k)+"; path=/; max-age=31536000; SameSite=Lax";
+$("ownermsg").textContent="Verifico la chiave con il server…";
+try{const r=await fetch("/api/owner/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+const d=await r.json().catch(()=>({}));
+if(r.ok&&d.owner){await loadAccount();$("ownermsg").textContent="✓ Proprietario illimitato attivo"}
+else{$("ownermsg").textContent="✗ Chiave proprietario sbagliata: controlla di averla copiata identica a OWNER_KEY su Render."}}
+catch(e){$("ownermsg").textContent="✗ Verifica non riuscita: server non raggiungibile, riprova."}}}
 // ZIP: etichetta premium per Free
 setInterval(()=>{const z=$("zip");if(z&&window._account&&!window._account.owner&&window._account.plan==="free")
 z.textContent="🔒 ZIP tutte le clip (Creator)";},1200);
@@ -652,7 +669,7 @@ z.textContent="🔒 ZIP tutte le clip (Creator)";},1200);
 INDEX_HTML = (
     INDEX_HTML
     .replace("</style>", _V14_CSS + "</style>", 1)
-    .replace("</body>", _V14_HTML + "</body>", 1)
+    .replace("<script>", _V14_HTML + "<script>", 1)
     .replace("</script>", _V14_JS + "</script>", 1)
 )
 
@@ -681,6 +698,7 @@ class Job:
     moments_found: int = 0   # V14 momenti forti trovati in totale
     locked_clips: int = 0    # V14 trovate ma oltre il cap del piano
     duration_seconds: float = 0.0
+    facecam_diagnostics: dict[str, Any] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -704,6 +722,7 @@ class Job:
             "moments_found": self.moments_found,
             "locked_clips": self.locked_clips,
             "duration_seconds": self.duration_seconds,
+            "facecam_diagnostics": dict(self.facecam_diagnostics),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -773,6 +792,7 @@ def load_job_from_disk(job_id: str) -> Job | None:
             moments_found=int(data.get("moments_found", 0) or 0),
             locked_clips=int(data.get("locked_clips", 0) or 0),
             duration_seconds=float(data.get("duration_seconds", 0) or 0),
+            facecam_diagnostics=data.get("facecam_diagnostics", {}) if isinstance(data.get("facecam_diagnostics", {}), dict) else {},
             created_at=float(data.get("created_at", time.time())),
             updated_at=float(data.get("updated_at", time.time())),
         )
@@ -872,9 +892,13 @@ def default_schedule(job: "Job", per_day: int = 2,
                      start: datetime | None = None) -> list[dict[str, Any]]:
     """Piano automatico: clip migliori prima, 1-3 al giorno la sera."""
     per_day = max(1, min(3, int(per_day)))
-    slots = [t for t in times if _TIME_RE.fullmatch(str(t))][:per_day] or ["18:30"]
-    while len(slots) < per_day:
-        slots.append(slots[-1])
+    slots = list(dict.fromkeys(
+        t for t in times if _TIME_RE.fullmatch(str(t))))[:per_day] or ["18:30"]
+    for fallback in ("13:00", "16:00", "18:30", "21:00"):
+        if len(slots) >= per_day:
+            break
+        if fallback not in slots:
+            slots.append(fallback)
     day = (start or (datetime.now(timezone.utc) + timedelta(days=1))).date()
     clips = sorted(job.clips, key=lambda c: -int(c.get("score", 0) or 0))
     plan = []
@@ -1462,7 +1486,15 @@ def choose_moments(
     bucket = 0.5
     median = percentile(rms, 50)
     p90 = percentile(rms, 90) or max(rms) or 1.0
-    scale = max(0.01, p90 - median)
+    # V15: scala in dB con saturazione morbida. Prima p90-mediana era
+    # minuscola nell'audio compresso: picco+salto+contrasto+sostenuta
+    # saturavano insieme e quasi tutti i momenti uscivano a 95.
+    def db(v: float) -> float:
+        return 20.0 * math.log10(max(1e-6, v))
+    median_db = db(max(median, 1e-6))
+    scale_db = max(8.0, db(percentile(rms, 99) or p90) - median_db)
+    def soft(delta_db: float) -> float:
+        return max(0.0, delta_db) / (max(0.0, delta_db) + scale_db * 0.38)
 
     sorted_words = sorted(words or [], key=lambda w: w[0])
     word_starts = [w[0] for w in sorted_words]
@@ -1476,14 +1508,14 @@ def choose_moments(
         # non diventano falsi picchi solo perché "prima" è vuoto.
         before_mean = mean(before) if before else median
         around_mean = mean(around) if around else median
-        peak_score = max(0.0, min(1.0, (value - median) / scale))
-        jump_score = max(0.0, min(1.0, (value - before_mean) / scale))
-        contrast_score = max(0.0, min(1.0, (value - around_mean) / scale))
+        peak_score = soft(db(value) - median_db)
+        jump_score = soft(db(value) - db(max(before_mean, 1e-6)))
+        contrast_score = soft(db(value) - db(max(around_mean, 1e-6)))
         voice_score = max(0.0, min(1.0, (zcr[i] / 0.18))) * min(1.0, value / max(0.02, p90))
         # V11: reazione sostenuta. Un picco di mezzo secondo (un rumore)
         # vale meno di un momento che resta intenso per alcuni secondi.
         sustained = percentile(rms[i : i + 7], 50) if rms[i : i + 7] else value  # mediana: un singolo rumore non basta
-        sustained_score = max(0.0, min(1.0, (sustained - median) / scale))
+        sustained_score = soft(db(sustained) - median_db)
         # V11: parlato vicino al picco (dai sottotitoli, se ci sono):
         # densita' di parole + esclamazioni = reazione vera, non solo rumore.
         speech_score = 0.0
@@ -1508,31 +1540,36 @@ def choose_moments(
             - edge_penalty
         )
         reasons: list[str] = []
-        if peak_score > 0.55:
+        if peak_score > 0.42:
             reasons.append("picco di reazione")
-        if jump_score > 0.45:
+        if jump_score > 0.38:
             reasons.append("salto improvviso di energia")
-        if contrast_score > 0.4:
+        if contrast_score > 0.34:
             reasons.append("momento molto più intenso del contesto")
         if voice_score > 0.55:
             reasons.append("parlato/reazione densa")
-        if sustained_score > 0.55:
+        if sustained_score > 0.42:
             reasons.append("reazione sostenuta per alcuni secondi")
         if speech_score > 0.6:
             reasons.append("molto parlato/esclamazioni nel momento")
         if not reasons:
             reasons.append("energia sopra la media del video")
+        raw_clamped = max(0.0, min(1.0, raw))
+        # Calibrazione monotona: distingue i momenti forti senza
+        # schiacciarli tutti sul tetto; il ranking usa score_raw.
+        calibrated = int(round(100 * (raw_clamped ** 0.82)))
         scored.append(
             {
                 "peak_time": round(t, 2),
-                "score": int(round(max(0.0, min(1.0, raw)) * 100)),
+                "score": calibrated,
+                "score_raw": round(raw_clamped, 6),
                 "reasons": reasons,
             }
         )
 
     # Prendi i picchi migliori, evitando clip sovrapposte o troppo vicine.
     chosen: list[dict[str, Any]] = []
-    ranked = sorted(scored, key=lambda x: x["score"], reverse=True)
+    ranked = sorted(scored, key=lambda x: (x["score_raw"], x["score"]), reverse=True)
     for candidate in ranked:
         # Restituisci tutti i momenti sopra soglia qualità, senza tetto
         # artificiale basso; se nessuno supera la soglia, tieni solo il migliore.
@@ -1580,7 +1617,7 @@ def choose_moments(
         )
         if len(chosen) >= max_clips:
             break
-    return sorted(chosen, key=lambda x: x["score"], reverse=True)
+    return sorted(chosen, key=lambda x: (x["score_raw"], x["score"]), reverse=True)
 
 
 def parse_srt(path: Path) -> list[tuple[float, float, str]]:
@@ -1899,7 +1936,16 @@ def cluster_face_detections(
     clusters.sort(key=lambda c: (len(c["frames"]), len(c["boxes"])), reverse=True)
     winner = clusters[0]
     seen = len(winner["frames"])
-    if seen < 3 or seen < 0.2 * sampled_frames:
+    centers = [(b[0] + b[2] / 2, b[1] + b[3] / 2) for b in winner["boxes"]]
+    spread = max((math.hypot(cx - winner["cx"], cy - winner["cy"])
+                  for cx, cy in centers), default=0.0)
+    widths = [b[2] for b in winner["boxes"]]
+    size_ratio = (max(widths) / min(widths)) if widths and min(widths) > 0 else 99.0
+    stable = spread <= 0.035 and size_ratio <= 1.45 and 0.025 <= winner["w"] <= 0.38
+    # V15: una facecam reale ma intermittente (profilo, cuffie, buio)
+    # non va buttata via solo perche' sotto il vecchio 20%, se la
+    # posizione e' stabile. Senza stabilita' resta il vecchio criterio.
+    if seen < 3 or (seen < 0.2 * sampled_frames and not (stable and seen >= 4 and seen >= 0.12 * sampled_frames)):
         return None
     boxes = sorted(winner["boxes"])
     mid = boxes[len(boxes) // 2]
@@ -1935,62 +1981,191 @@ def cluster_face_detections(
         "frames_seen": seen,
         "frames_sampled": sampled_frames,
         "confidence": round(seen / sampled_frames, 3),
+        "method": "stable-cluster" if seen < 0.2 * sampled_frames else "cluster",
+        "spread": round(spread, 4),
     }
 
 
-def detect_facecam(source: Path, duration: float) -> dict[str, Any] | None:
-    """Campiona frame e cerca la facecam fissa con Haar cascade (OpenCV).
+def _dedupe_detections(
+    detections: list[tuple[int, float, float, float, float]],
+) -> list[tuple[int, float, float, float, float]]:
+    """Una detection per volto/frame anche con piu' cascade."""
+    out: list[tuple[int, float, float, float, float]] = []
+    for det in sorted(detections, key=lambda d: d[3] * d[4], reverse=True):
+        duplicate = False
+        for kept in out:
+            if kept[0] != det[0]:
+                continue
+            ix = max(0.0, min(det[1] + det[3], kept[1] + kept[3]) - max(det[1], kept[1]))
+            iy = max(0.0, min(det[2] + det[4], kept[2] + kept[4]) - max(det[2], kept[2]))
+            inter = ix * iy
+            union = det[3] * det[4] + kept[3] * kept[4] - inter
+            if union > 0 and inter / union > 0.35:
+                duplicate = True
+                break
+        if not duplicate:
+            out.append(det)
+    return out
 
-    Senza cv2 o senza volto stabile restituisce None: il chiamante usa
-    il layout blur invece di ritagliare gameplay a caso.
+
+def detect_facecam_with_diagnostics(
+    source: Path, duration: float,
+    moments: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Cerca la facecam fissa; diagnostica sempre il motivo del fallback.
+
+    V15: campiona anche intorno ai momenti scelti, seconda passata
+    multi-cascade/scala solo se la prima fallisce, un frame alla volta
+    (memoria Render free). Haar resta un euristico: se non e' stabile
+    si usa blur, mai un crop gameplay a caso.
     """
+    diag: dict[str, Any] = {"method": "none", "reason": "not_started",
+                            "frames_requested": 0, "frames_read": 0,
+                            "detections": 0, "passes": 0}
     try:
         import cv2
     except Exception:
-        return None
+        diag["reason"] = "opencv_unavailable"
+        return None, diag
+    capture = None
     try:
-        cascade_path = str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml")
-        cascade = cv2.CascadeClassifier(cascade_path)
-        if cascade.empty():
-            return None
+        cv2.setNumThreads(1)
+        cascade_dir = Path(cv2.data.haarcascades)
+        cascades = []
+        for name in ("haarcascade_frontalface_default.xml",
+                     "haarcascade_frontalface_alt2.xml",
+                     "haarcascade_profileface.xml"):
+            path = cascade_dir / name
+            if path.exists():
+                cascade = cv2.CascadeClassifier(str(path))
+                if not cascade.empty():
+                    cascades.append((name, cascade))
+        if not cascades:
+            diag["reason"] = "cascade_unavailable"
+            return None, diag
         capture = cv2.VideoCapture(str(source))
         if not capture.isOpened():
-            return None
-        interval = max(20.0, duration / 40.0) if duration > 0 else 20.0
-        times = []
-        t = min(5.0, duration / 2) if duration > 0 else 0.0
-        while t < duration and len(times) < 40:
-            times.append(t)
-            t += interval
+            diag["reason"] = "video_unreadable"
+            return None, diag
+        # Timestamp: uniformi + intorno ai momenti migliori.
+        times: list[float] = []
+        if duration > 0:
+            uniform = 24
+            times += [duration * (i + 0.5) / uniform for i in range(uniform)]
+            for moment in (moments or [])[:12]:
+                peak = float(moment.get("peak_time", 0) or 0)
+                times += [max(0.0, peak - 2), min(duration, peak + 3)]
+            times = sorted({round(t, 2) for t in times if 0 <= t < duration})[:56]
         if not times:
             times = [0.0]
-        detections: list[tuple[int, float, float, float, float]] = []
-        sampled = 0
-        for frame_idx, moment in enumerate(times):
-            capture.set(cv2.CAP_PROP_POS_MSEC, moment * 1000)
-            ok, frame = capture.read()
-            if not ok or frame is None:
-                continue
-            sampled += 1
-            height, width = frame.shape[:2]
-            scale = 640 / width if width > 640 else 1.0
-            small = cv2.resize(frame, (int(width * scale), int(height * scale))) if scale < 1 else frame
-            gray = cv2.equalizeHist(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
-            faces = cascade.detectMultiScale(
-                gray, scaleFactor=1.1, minNeighbors=5, minSize=(28, 28)
-            )
-            sh, sw = gray.shape[:2]
-            for fx, fy, fw, fh in faces:
-                detections.append(
-                    (frame_idx, fx / sw, fy / sh, fw / sw, fh / sh)
-                )
-        capture.release()
-        if sampled == 0:
-            return None
-        return cluster_face_detections(detections, sampled)
-    except Exception:
-        return None
+        diag["frames_requested"] = len(times)
 
+        def scan(pass_no: int) -> tuple[list[tuple[int, float, float, float, float]], int]:
+            found: list[tuple[int, float, float, float, float]] = []
+            read = 0
+            target_w = 640 if pass_no == 1 else 960
+            use_cascades = cascades[:1] if pass_no == 1 else cascades
+            for frame_idx, moment in enumerate(times):
+                capture.set(cv2.CAP_PROP_POS_MSEC, moment * 1000)
+                ok, frame = capture.read()
+                if not ok or frame is None:
+                    continue
+                read += 1
+                height, width = frame.shape[:2]
+                scale = target_w / width if width > target_w else 1.0
+                small = (cv2.resize(frame, (int(width * scale), int(height * scale)))
+                         if scale < 1 else frame)
+                del frame
+                gray0 = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                del small
+                variants = [cv2.equalizeHist(gray0)]
+                if pass_no > 1:
+                    variants.append(gray0)
+                    try:
+                        variants.append(cv2.createCLAHE(
+                            clipLimit=2.0, tileGridSize=(8, 8)).apply(gray0))
+                    except Exception:
+                        pass
+                sh, sw = gray0.shape[:2]
+                for name, cascade in use_cascades:
+                    for gray in variants:
+                        images = [gray]
+                        if "profile" in name:
+                            images.append(cv2.flip(gray, 1))
+                        for image in images:
+                            flipped = image is not gray
+                            faces = cascade.detectMultiScale(
+                                image,
+                                scaleFactor=1.1 if pass_no == 1 else 1.05,
+                                minNeighbors=5 if pass_no == 1 else 3,
+                                minSize=(28, 28) if pass_no == 1 else (20, 20),
+                            )
+                            for fx, fy, fw, fh in faces:
+                                x = (sw - fx - fw) / sw if flipped else fx / sw
+                                found.append((frame_idx, x, fy / sh, fw / sw, fh / sh))
+                # Angoli ingranditi solo in seconda passata e solo se
+                # il frame intero non ha dato nulla: facecam piccole.
+                if pass_no > 1 and not any(d[0] == frame_idx for d in found):
+                    for qx, qy in ((0, 0), (sw // 2, 0), (0, sh // 2), (sw // 2, sh // 2)):
+                        crop = variants[0][qy:qy + sh // 2, qx:qx + sw // 2]
+                        if crop.size == 0:
+                            continue
+                        big = cv2.resize(crop, None, fx=1.7, fy=1.7)
+                        faces = cascades[0][1].detectMultiScale(
+                            big, scaleFactor=1.05, minNeighbors=3, minSize=(24, 24))
+                        bh, bw = big.shape[:2]
+                        for fx, fy, fw, fh in faces:
+                            found.append((frame_idx,
+                                          (qx + fx / 1.7) / sw,
+                                          (qy + fy / 1.7) / sh,
+                                          (fw / 1.7) / sw,
+                                          (fh / 1.7) / sh))
+                del gray0, variants
+            return _dedupe_detections(found), read
+
+        detections, sampled = scan(1)
+        diag.update({"passes": 1, "frames_read": sampled,
+                     "detections": len(detections)})
+        result = cluster_face_detections(detections, sampled) if sampled else None
+        if result is None:
+            detections2, sampled2 = scan(2)
+            diag.update({"passes": 2, "frames_read": max(sampled, sampled2),
+                         "detections": len(detections2)})
+            sampled = max(sampled, sampled2)
+            detections = detections2
+            result = cluster_face_detections(detections, sampled) if sampled else None
+        if sampled == 0:
+            diag["reason"] = "no_frames_read"
+        elif not detections:
+            diag["reason"] = "no_detections"
+        elif result is None:
+            frames_seen: dict[tuple[int, int], set[int]] = {}
+            for fi, x, y, w, h in detections:
+                key = (round((x + w / 2) * 8), round((y + h / 2) * 8))
+                frames_seen.setdefault(key, set()).add(fi)
+            diag["best_cell_frames"] = max(
+                (len(v) for v in frames_seen.values()), default=0)
+            diag["reason"] = "cluster_too_weak_or_unstable"
+        else:
+            diag.update({"reason": "found", "method": result.get("method", "cluster"),
+                         "frames_seen": result.get("frames_seen"),
+                         "confidence": result.get("confidence")})
+        return result, diag
+    except Exception as exc:  # mai far fallire il job per la facecam
+        diag.update({"reason": "detector_error", "error": type(exc).__name__})
+        return None, diag
+    finally:
+        if capture is not None:
+            try:
+                capture.release()
+            except Exception:
+                pass
+
+
+def detect_facecam(source: Path, duration: float,
+                   moments: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    result, _diag = detect_facecam_with_diagnostics(source, duration, moments)
+    return result
 
 def layout_filter(
     layout: str, subtitle_path: Path | None, facecam: dict[str, Any] | None = None
@@ -2119,30 +2294,86 @@ def render_clip(
 
 
 
-def suggest_title(moment: dict[str, Any], words: list[tuple[float, float, str]], advanced: bool = True) -> tuple[str, str]:
-    """Titolo hook + hashtag dalla frase detta vicino al picco."""
+def suggest_title(moment: dict[str, Any], words: list[tuple[float, float, str]],
+                  advanced: bool = True, used_titles: set[str] | None = None,
+                  index: int = 0) -> tuple[str, str]:
+    """Titolo hook + hashtag, mai duplicato nello stesso job."""
+    used = used_titles if used_titles is not None else set()
     peak = float(moment.get("peak_time", 0))
-    near = [w for w in words if peak - 4 <= w[0] <= peak + 7]
-    phrase = " ".join(w[2] for w in near).strip(" .!?")
-    phrase = re.sub(r"\s+", " ", phrase)
-    if len(phrase) > 64:
-        phrase = phrase[:64].rsplit(" ", 1)[0] + "…"
+    start = float(moment.get("start", peak - 10))
+    end = float(moment.get("end", peak + 15))
+    candidates: list[str] = []
+    # Frase migliore intorno al picco (esclamazioni/domande prima).
+    near = [w for w in words if start <= w[0] <= end]
+    if near:
+        chunks: list[list[tuple[float, float, str]]] = []
+        current: list[tuple[float, float, str]] = []
+        for word in near:
+            current.append(word)
+            if word[2].rstrip().endswith((".", "!", "?")) or len(current) >= 9:
+                chunks.append(current)
+                current = []
+        if current:
+            chunks.append(current)
+        def chunk_score(chunk: list[tuple[float, float, str]]) -> float:
+            text = " ".join(w[2] for w in chunk)
+            center = sum(w[0] for w in chunk) / len(chunk)
+            return ((3 if "!" in text else 0) + (2 if "?" in text else 0)
+                    + min(3, len(chunk) / 3) - abs(center - peak) / 12)
+        for chunk in sorted(chunks, key=chunk_score, reverse=True):
+            phrase = re.sub(r"\s+", " ", " ".join(w[2] for w in chunk)).strip(" .!?")
+            if len(phrase.split()) >= 3:
+                if len(phrase) > 64:
+                    phrase = phrase[:64].rsplit(" ", 1)[0] + "…"
+                candidates.append(f'"{phrase[0].upper() + phrase[1:]}" 😱')
     reasons = " ".join(moment.get("reasons", []))
-    if advanced and phrase and len(phrase.split()) >= 3:
-        title = f'"{phrase[0].upper() + phrase[1:]}" 😱'
+    if "salto" in reasons:
+        lead = ["Il salto che nessuno si aspettava ⚡", "In un secondo cambia tutto 😱",
+                "Qui esplode tutto all'improvviso 🔥"]
+    elif "sostenuta" in reasons:
+        lead = ["La reazione dura più del previsto 🔥", "Non riesce più a fermarsi 😂",
+                "Questa reazione va avanti tantissimo 👀"]
+    elif "parlato" in reasons or "esclamazioni" in reasons:
+        lead = ["Ascolta cosa dice in questo momento 🎧", "La frase che fa esplodere la clip 😱",
+                "Qui dice la cosa più forte del video 🔥"]
     else:
-        # V11: titoli variati anche senza sottotitoli (nel test reale V10
-        # tutte le clip avevano lo stesso titolo generico).
-        variants = [
-            "Non si aspettava questo momento 😱",
-            "La reazione più forte del video 🔥",
-            "Questo momento andava clippato 🔥",
-            "Guarda cosa succede qui 👀",
-            "Il momento che ha cambiato tutto ⚡",
-        ]
-        title = variants[int(peak) % len(variants)]
-    return title, "#shorts #clip #streaming #gaming #viral"
-
+        lead = ["Il momento più intenso del video ⚡", "Questa clip andava fatta 🔥",
+                "Guarda bene questo momento 👀"]
+    pool = lead + [
+        "Non si aspettava questo momento 😱", "La reazione più forte del video 🔥",
+        "Questo momento andava clippato 🔥", "Guarda cosa succede qui 👀",
+        "Il momento che ha cambiato tutto ⚡", "Aspetta la fine di questa clip 😱",
+        "Qui succede l'impossibile 🔥", "La clip che tutti rivedono 👀",
+        "Questo è il picco del video ⚡", "Reazione vera, zero filtri 😂",
+        "Il momento da non perdere 🔥", "Succede tutto in pochi secondi 😱",
+        "Questa è la parte migliore 👀", "L'istante che vale il video ⚡",
+        "Guarda la sua faccia qui 😂", "Il momento più assurdo 🔥",
+        "Qui perde completamente il controllo 😱", "La scena che resta in testa 👀",
+        "Questo picco è incredibile ⚡", "La reazione che cercavi 🔥",
+        "Un momento da Short perfetto 📱", "Qui il video decolla 🚀",
+        "La parte che tutti commentano 💬", "Momento forte da rivedere 🔁",
+    ]
+    # Rotazione deterministica per indice clip: niente modulo sul
+    # secondo del picco, che produceva duplicati a raffica.
+    offset = (index * 7 + int(peak) // 17) % len(pool)
+    candidates += [pool[(offset + i) % len(pool)] for i in range(len(pool))]
+    title = ""
+    for candidate in candidates:
+        key = re.sub(r"[^a-z0-9àèéìòù]+", " ", candidate.lower()).strip()
+        if key not in used:
+            title = candidate
+            used.add(key)
+            break
+    if not title:  # pool esaurito: differenzia con il minuto reale
+        minute = int(peak // 60)
+        second = int(peak % 60)
+        title = f"Momento forte al minuto {minute}:{second:02d} ⚡"
+        used.add(title.lower())
+    tags = ["#shorts", "#clip", "#streaming", "#gaming", "#viral",
+            "#reazione", "#momentoforte", "#live", "#streamer", "#short"]
+    tag_offset = index % 5
+    hashtags = " ".join(tags[tag_offset:tag_offset + 5])
+    return title, hashtags
 
 def process_job(job: Job) -> None:
     workdir = DATA_DIR / "jobs" / job.id
@@ -2214,13 +2445,18 @@ def process_job(job: Job) -> None:
         facecam = None
         if job.layout == "split":
             set_job(job, "analyzing", 58, "Cerco la facecam dello streamer nel video")
-            facecam = detect_facecam(source, duration)
+            facecam, face_diag = detect_facecam_with_diagnostics(
+                source, duration, moments)
+            with JOBS_LOCK:
+                job.facecam_diagnostics = face_diag
+            save_job(job)
 
         note = ""
         if job.layout == "split" and not facecam:
             note = " (facecam non trovata: uso layout sfocato)"
         set_job(job, "rendering", 65, f"Creo {len(moments)} clip verticali{note}")
         clips: list[dict[str, Any]] = []
+        used_titles: set[str] = set()
         render_started = time.time()
         for index, moment in enumerate(moments, start=1):
             filename = f"clip-{index}-score-{moment['score']}.mp4"
@@ -2232,7 +2468,10 @@ def process_job(job: Job) -> None:
             poster_name = f"clip-{index}-poster.jpg"
             poster_at = min(2.0, max(0.0, moment["peak_time"] - moment["start"]))
             has_poster = make_poster(out_path, workdir / poster_name, poster_at)
-            title, hashtags = suggest_title(moment, subtitle_words, advanced=PLANS.get(job.plan, PLANS['free'])['advanced_titles'])
+            title, hashtags = suggest_title(
+                moment, subtitle_words,
+                advanced=PLANS.get(job.plan, PLANS['free'])['advanced_titles'],
+                used_titles=used_titles, index=index - 1)
             clips.append(
                 {
                     **moment,
@@ -2253,6 +2492,7 @@ def process_job(job: Job) -> None:
                         if facecam
                         else None
                     ),
+                    "facecam_diagnostics": dict(job.facecam_diagnostics),
                 }
             )
             with JOBS_LOCK:
@@ -2363,14 +2603,29 @@ class Handler(BaseHTTPRequestHandler):
         # Fallback stabile per IP: niente crediti infiniti senza id.
         return "ip-" + hashlib.sha256(self.client_address[0].encode()).hexdigest()[:32]
 
-    def is_owner(self) -> bool:
-        if not OWNER_KEY:
-            return False
+    def supplied_owner_key(self) -> str:
         supplied = self.headers.get("X-Owner-Key", "").strip()
         if not supplied:
             m = re.search(r"(?:^|;\s*)cf_owner=([^;]+)", self.headers.get("Cookie", ""))
             supplied = unquote(m.group(1)).strip() if m else ""
-        return bool(supplied) and secrets.compare_digest(supplied, OWNER_KEY)
+        return supplied
+
+    def is_owner(self) -> bool:
+        if not OWNER_KEY:
+            return False
+        supplied = self.supplied_owner_key()
+        return bool(supplied) and secrets.compare_digest(
+            supplied.encode(), OWNER_KEY.encode())
+
+    def owner_key_gate(self) -> bool:
+        """Chiave presente ma sbagliata: errore esplicito, mai Free silenzioso."""
+        if self.supplied_owner_key() and not self.is_owner():
+            self.json_response(401, {"ok": False, "owner": False,
+                "code": "owner_key_invalid",
+                "error": "Chiave proprietario sbagliata: il lavoro non e' partito. "
+                         "Correggila in fondo alla pagina e riprova."})
+            return False
+        return True
 
     def plan_for(self) -> str:
         if self.is_owner():
@@ -2428,7 +2683,7 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "clipforge-cloud",
-                    "version": "v14-piani",
+                    "version": "v15-rifinitura",
                     "features": ["facecam-tracker","karaoke","upload","zip-download","job-recovery","titles","smart-moments","posters","loudness","calendar","ics-export","csv-export","youtube-studio-checklist","credits","plans","owner-unlimited","waitlist"],
                     "pot_provider": POT_PROVIDER_OK,
                     "yt_dlp": shutil.which("yt-dlp") is not None,
@@ -2617,6 +2872,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.rate_limited():
             self.json_response(429, {"ok": False, "error": "Troppi lavori nell'ultima ora."})
             return
+        if not self.owner_key_gate():
+            return
         if not self.credits_gate():
             return
         query = parse_qs(parsed.query)
@@ -2701,6 +2958,21 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_upload(parsed)
             return
 
+        if parsed.path == "/api/owner/verify":
+            # Verifica esplicita: la pagina deve poter dire subito se la
+            # chiave e' giusta, senza aspettare un job bloccato dal piano.
+            self.read_json()
+            if self.is_owner():
+                self.json_response(200, {"ok": True, "owner": True,
+                    "message": "Proprietario illimitato attivo",
+                    "account": account_public(self.identity(),
+                        self.client_address[0], owner=True)})
+            else:
+                self.json_response(401, {"ok": False, "owner": False,
+                    "code": "owner_key_invalid",
+                    "error": "Chiave proprietario sbagliata."})
+            return
+
         if parsed.path in {"/api/waitlist", "/api/billing/checkout"}:
             payload = self.read_json()
             if payload is None:
@@ -2782,6 +3054,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.rate_limited():
             self.json_response(429, {"ok": False, "error": "Troppi lavori nell'ultima ora."})
+            return
+        if not self.owner_key_gate():
             return
         if not self.credits_gate():
             return
