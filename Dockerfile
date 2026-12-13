@@ -27,7 +27,6 @@ RUN useradd --create-home clipforge \
     && chown -R clipforge:clipforge /data /app /opt/bgutil
 USER clipforge
 
-VOLUME ["/data"]
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
