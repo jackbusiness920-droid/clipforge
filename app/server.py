@@ -81,7 +81,7 @@ def extract_video_id(raw_url: str) -> str | None:
     return candidate if VIDEO_ID_RE.fullmatch(candidate or "") else None
 
 
-INDEX_HTML = '<!doctype html><html lang="it"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1">\n<title>ClipForge — clip automatiche da YouTube</title><style>\n*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0b12;color:#f4f4f8}\n.wrap{max-width:980px;margin:auto;padding:24px 16px 64px}h1{font-size:42px;margin:8px 0 4px}h1 span{color:#8b5cf6}\n.sub{color:#b9b9c9;font-size:17px;line-height:1.45}.card{background:#151522;border:1px solid #26263a;border-radius:18px;padding:20px;margin:16px 0}\nlabel{display:block;font-weight:650;margin:14px 0 6px}input[type=url],select{width:100%;padding:14px;border-radius:12px;border:1px solid #34344d;background:#0e0e18;color:#fff;font-size:16px}\n.check{display:flex;gap:10px;align-items:flex-start;margin:16px 0;color:#d8d8e6;line-height:1.4}.check input{width:20px;height:20px;flex:none}\nbutton{width:100%;padding:16px;border:0;border-radius:14px;background:#7c3aed;color:#fff;font-size:18px;font-weight:750}button:disabled{opacity:.55}\n.status{margin-top:14px;padding:13px;border-radius:12px;background:#0e0e18;border:1px solid #2a2a42;line-height:1.45;white-space:pre-wrap;word-break:break-word}\n.ok{border-color:#14532d;color:#bbf7d0}.err{border-color:#7f1d1d;color:#fecaca}\n.bar{height:10px;background:#23233a;border-radius:99px;overflow:hidden;margin-top:10px;display:none}.bar i{display:block;height:100%;width:0;background:#8b5cf6;transition:width .4s}\n.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}.clip{background:#151522;border:1px solid #26263a;border-radius:16px;padding:12px}\n.clip video{width:100%;aspect-ratio:9/16;background:#000;border-radius:12px}.score{font-weight:800;font-size:18px;margin:10px 0 4px}\n.meta{color:#b9b9c9;font-size:14px;line-height:1.45}a.dl{display:block;text-align:center;margin-top:10px;padding:12px;border-radius:12px;background:#23233a;color:#fff;text-decoration:none;font-weight:700}\n.pill{display:inline-block;padding:5px 10px;border:1px solid #34344d;border-radius:99px;color:#d8d8e6;font-size:13px;margin:2px}\n</style></head><body><div class="wrap">\n<h1>Clip<span>Forge</span></h1>\n<p class="sub">Incolla un link YouTube: il server scarica il video, trova i momenti forti e crea <b>tutte le clip verticali</b> che trova. <b>Nessun limite di durata.</b> Video più lunghi richiedono più tempo.</p>\n<span class="pill">Durata illimitata</span><span class="pill">Tutte le clip trovate</span><span class="pill">Verticale 9:16</span><span class="pill">Sottotitoli karaoke parola per parola</span>\n<div class="card"><div id="server" class="status">Controllo server…</div>\n<label>Link YouTube</label><input id="url" type="url" inputmode="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off">\n<label>Oppure carica il file video (funziona sempre, senza YouTube)</label><input id="file" type="file" accept="video/mp4,video/webm,video/x-matroska,video/quicktime,.mkv,.mov,.m4v" style="width:100%;padding:12px;border-radius:12px;border:1px dashed #4c4c6e;background:#0e0e18;color:#fff"><div class="meta" style="margin-top:6px">Se scegli un file, viene usato quello e il link viene ignorato. Nota: con il file caricato non ci sono sottotitoli karaoke (mancano i sottotitoli YouTube).</div><label>Layout clip</label><select id="layout">\n<option value="blur" selected>Video intero con sfondo sfocato (consigliato)</option>\n<option value="split">Streamer sopra (facecam automatica) / gameplay sotto</option>\n<option value="crop">Riempimento verticale</option></select>\n<label>Lingua sottotitoli karaoke</label><select id="sublang">\n<option value="it" selected>Italiano (tradotti dall’inglese)</option>\n<option value="en">Inglese (originali)</option>\n<option value="auto">Automatico (originale se disponibile)</option></select>\n<label class="check"><input id="rights" type="checkbox"><span>Confermo che il video è mio oppure ho il permesso di usarlo.</span></label>\n<button id="go">Crea le clip</button>\n<div class="bar" id="barwrap"><i id="bar"></i></div>\n<div id="status" class="status" style="display:none"></div></div>\n<h2 id="rt" style="display:none"></h2><div id="results" class="grid"></div></div>\n<script>\nconst $=i=>document.getElementById(i);\nconst fmt=s=>{s=Math.max(0,Math.round(s||0));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+":":"")+String(m).padStart(2,"0")+":"+String(x).padStart(2,"0")};\nasync function check(){try{const r=await fetch("/health",{cache:"no-store"}),d=await r.json();if(!r.ok||!d.ok)throw Error("HTTP "+r.status);\n$("server").className="status ok";$("server").textContent="✅ Server collegato e pronto. Nessun limite di durata, tutte le clip dei momenti forti trovati."}\ncatch(e){$("server").className="status err";$("server").textContent="❌ Server non raggiungibile. Riprova tra poco o avvisa Muse in chat. ("+e.message+")"}}\ncheck();\nlet timer=null,started=0,shownClips=0;\nfunction st(t,c){const e=$("status");e.style.display="block";e.className="status "+(c||"");e.textContent=t}\nfunction prog(p){$("barwrap").style.display="block";$("bar").style.width=Math.max(0,Math.min(100,p||0))+"%"}\nfunction doneBtn(){$("go").disabled=false;$("go").textContent="Crea le clip"}\nasync function poll(id){try{const r=await fetch("/api/jobs/"+id,{cache:"no-store"}),d=await r.json();\nif(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status));const j=d.job,el=Math.round((Date.now()-started)/1000);prog(j.progress);\nif(j.status==="done"){clearInterval(timer);doneBtn();st("✅ Fatto in "+fmt(el)+": "+j.clips.length+" clip trovate.","ok");show(j.clips);return}\nif(j.status==="error"){clearInterval(timer);doneBtn();st("❌ "+(j.error||j.message),"err");return}\nif(j.clips&&j.clips.length>shownClips)show(j.clips,true);st("⏳ "+j.message+" · "+j.progress+"% · tempo trascorso "+fmt(el)+"\\nLascia questa pagina aperta. Le clip già pronte compaiono qui sotto: puoi guardarle e scaricarle subito, senza aspettare il 100%.")}\ncatch(e){st("⚠️ Connessione momentaneamente persa ("+e.message+"). Riprovo automaticamente…")}}\nfunction show(clips,partial){$("rt").style.display="block";$("rt").textContent=partial?clips.length+" clip già pronte (altre in arrivo…)":clips.length+" clip trovate";\nclips.slice(shownClips).forEach((c,off)=>{const i=shownClips+off;const d=document.createElement("div");d.className="clip";\nconst rs=Array.isArray(c.reasons)?c.reasons.join(" · "):"";\nd.innerHTML=\'<video controls preload="none" playsinline src="\'+c.download_url+\'?inline=1"></video><div class="score">#\'+(i+1)+" · Score "+c.score+\'</div><div class="meta">Momento forte a \'+fmt(c.peak_time)+" · clip "+fmt(c.start)+"–"+fmt(c.end)+(c.subtitles_burned?"<br>Sottotitoli karaoke inclusi":"")+(c.facecam_detected?"<br>Facecam trovata automaticamente":(c.layout_used==="blur"&&c.facecam_detected===false?"<br>Facecam non trovata: layout sfocato":""))+(rs?"<br>"+rs:"")+\'</div><a class="dl" href="\'+c.download_url+\'" download>Scarica MP4</a>\';\n$("results").appendChild(d)});shownClips=clips.length;if(!partial)$("rt").scrollIntoView({behavior:"smooth"})}\n$("go").onclick=async()=>{const url=$("url").value.trim();const file=$("file").files[0];\nif(!url&&!file)return st("Incolla un link YouTube oppure scegli un file video.","err");\nif(!$("rights").checked)return st("Conferma che il video è tuo o che hai il permesso di usarlo.","err");\n$("go").disabled=true;$("go").textContent="Lavoro in corso…";$("results").innerHTML="";$("rt").style.display="none";\nshownClips=0;prog(2);st("Invio il link al server…");\ntry{let d;\nif(file){st("Carico il file sul server… 0%");d=await new Promise((res,rej)=>{const x=new XMLHttpRequest();\nx.open("POST","/api/jobs/upload?layout="+encodeURIComponent($("layout").value)+"&sublang="+encodeURIComponent($("sublang").value)+"&rights=1&filename="+encodeURIComponent(file.name));\nx.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(100*e.loaded/e.total);prog(Math.max(2,p/3));st("Carico il file sul server… "+p+"%")}};\nx.onload=()=>{try{const j=JSON.parse(x.responseText);if(x.status>=200&&x.status<300&&j.ok)res(j);else rej(Error(j.error||("HTTP "+x.status)))}catch(e){rej(Error("HTTP "+x.status))}};\nx.onerror=()=>rej(Error("connessione persa durante il caricamento"));x.send(file)})}\nelse{const r=await fetch("/api/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:url,rights_confirmed:true,layout:$("layout").value,sub_lang:$("sublang").value})});\nd=await r.json();if(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status))}\nstarted=Date.now();st("⏳ Lavoro avviato. Scarico e analizzo il video…");\nclearInterval(timer);timer=setInterval(()=>poll(d.job.id),3000);poll(d.job.id)}\ncatch(e){doneBtn();st("❌ "+e.message,"err")}};\n</script></body></html>'
+INDEX_HTML = '<!doctype html><html lang="it"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1">\n<title>ClipForge — clip automatiche da YouTube</title><style>\n*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b0b12;color:#f4f4f8}\n.wrap{max-width:980px;margin:auto;padding:24px 16px 64px}h1{font-size:42px;margin:8px 0 4px}h1 span{color:#8b5cf6}\n.sub{color:#b9b9c9;font-size:17px;line-height:1.45}.card{background:#151522;border:1px solid #26263a;border-radius:18px;padding:20px;margin:16px 0}\nlabel{display:block;font-weight:650;margin:14px 0 6px}input[type=url],select{width:100%;padding:14px;border-radius:12px;border:1px solid #34344d;background:#0e0e18;color:#fff;font-size:16px}\n.check{display:flex;gap:10px;align-items:flex-start;margin:16px 0;color:#d8d8e6;line-height:1.4}.check input{width:20px;height:20px;flex:none}\nbutton{width:100%;padding:16px;border:0;border-radius:14px;background:#7c3aed;color:#fff;font-size:18px;font-weight:750}button:disabled{opacity:.55}\n.status{margin-top:14px;padding:13px;border-radius:12px;background:#0e0e18;border:1px solid #2a2a42;line-height:1.45;white-space:pre-wrap;word-break:break-word}\n.ok{border-color:#14532d;color:#bbf7d0}.err{border-color:#7f1d1d;color:#fecaca}\n.bar{height:10px;background:#23233a;border-radius:99px;overflow:hidden;margin-top:10px;display:none}.bar i{display:block;height:100%;width:0;background:#8b5cf6;transition:width .4s}\n.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}.clip{background:#151522;border:1px solid #26263a;border-radius:16px;padding:12px}\n.clip video{width:100%;aspect-ratio:9/16;background:#000;border-radius:12px}.score{font-weight:800;font-size:18px;margin:10px 0 4px}\n.meta{color:#b9b9c9;font-size:14px;line-height:1.45}a.dl{display:block;text-align:center;margin-top:10px;padding:12px;border-radius:12px;background:#23233a;color:#fff;text-decoration:none;font-weight:700}\n.pill{display:inline-block;padding:5px 10px;border:1px solid #34344d;border-radius:99px;color:#d8d8e6;font-size:13px;margin:2px}\n</style></head><body><div class="wrap">\n<h1>Clip<span>Forge</span></h1>\n<p class="sub">Incolla un link YouTube: il server scarica il video, trova i momenti forti e crea <b>tutte le clip verticali</b> che trova. <b>Nessun limite di durata.</b> Video più lunghi richiedono più tempo.</p>\n<span class="pill">Durata illimitata</span><span class="pill">Tutte le clip trovate</span><span class="pill">Verticale 9:16</span><span class="pill">Sottotitoli karaoke parola per parola</span>\n<div class="card"><div id="server" class="status">Controllo server…</div>\n<label>Link YouTube</label><input id="url" type="url" inputmode="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off">\n<label>Oppure carica il file video (funziona sempre, senza YouTube)</label><input id="file" type="file" accept="video/mp4,video/webm,video/x-matroska,video/quicktime,.mkv,.mov,.m4v" style="width:100%;padding:12px;border-radius:12px;border:1px dashed #4c4c6e;background:#0e0e18;color:#fff"><div class="meta" style="margin-top:6px">Se scegli un file, viene usato quello e il link viene ignorato. Nota: con il file caricato non ci sono sottotitoli karaoke (mancano i sottotitoli YouTube).</div><label>Layout clip</label><select id="layout">\n<option value="blur" selected>Video intero con sfondo sfocato (consigliato)</option>\n<option value="split">Streamer sopra (facecam automatica) / gameplay sotto</option>\n<option value="crop">Riempimento verticale</option></select>\n<label>Lingua sottotitoli karaoke</label><select id="sublang">\n<option value="it" selected>Italiano (tradotti dall’inglese)</option>\n<option value="en">Inglese (originali)</option>\n<option value="auto">Automatico (originale se disponibile)</option></select>\n<label class="check"><input id="rights" type="checkbox"><span>Confermo che il video è mio oppure ho il permesso di usarlo.</span></label>\n<button id="go">Crea le clip</button>\n<div class="bar" id="barwrap"><i id="bar"></i></div>\n<div id="status" class="status" style="display:none"></div></div>\n<h2 id="rt" style="display:none"></h2><div id="results" class="grid"></div></div>\n<script>\nconst $=i=>document.getElementById(i);\nconst fmt=s=>{s=Math.max(0,Math.round(s||0));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+":":"")+String(m).padStart(2,"0")+":"+String(x).padStart(2,"0")};\nasync function check(){try{const r=await fetch("/health",{cache:"no-store"}),d=await r.json();if(!r.ok||!d.ok)throw Error("HTTP "+r.status);\n$("server").className="status ok";$("server").textContent="✅ Server collegato e pronto. Nessun limite di durata, tutte le clip dei momenti forti trovati."}\ncatch(e){$("server").className="status err";$("server").textContent="❌ Server non raggiungibile. Riprova tra poco o avvisa Muse in chat. ("+e.message+")"}}\ncheck();\nlet timer=null,started=0,shownClips=0;\nfunction st(t,c){const e=$("status");e.style.display="block";e.className="status "+(c||"");e.textContent=t}\nfunction prog(p){$("barwrap").style.display="block";$("bar").style.width=Math.max(0,Math.min(100,p||0))+"%"}\nfunction doneBtn(){$("go").disabled=false;$("go").textContent="Crea le clip"}\nasync function poll(id){try{const r=await fetch("/api/jobs/"+id,{cache:"no-store"}),d=await r.json();\nif(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status));const j=d.job,el=Math.round((Date.now()-started)/1000);prog(j.progress);\nif(j.status==="done"){clearInterval(timer);doneBtn();st("✅ Fatto in "+fmt(el)+": "+j.clips.length+" clip trovate.","ok");show(j.clips);return}\nif(j.status==="error"){clearInterval(timer);doneBtn();st("❌ "+(j.error||j.message),"err");return}\nif(j.clips&&j.clips.length>shownClips)show(j.clips,true);st("⏳ "+j.message+" · "+j.progress+"% · tempo trascorso "+fmt(el)+"\\nLascia questa pagina aperta. Le clip già pronte compaiono qui sotto: puoi guardarle e scaricarle subito, senza aspettare il 100%.")}\ncatch(e){st("⚠️ Connessione momentaneamente persa ("+e.message+"). Riprovo automaticamente…")}}\nfunction show(clips,partial){$("rt").style.display="block";$("rt").textContent=partial?clips.length+" clip già pronte (altre in arrivo…)":clips.length+" clip trovate";\nclips.slice(shownClips).forEach((c,off)=>{const i=shownClips+off;const d=document.createElement("div");d.className="clip";\nconst rs=Array.isArray(c.reasons)?c.reasons.join(" · "):"";\nd.innerHTML=\'<video controls preload="none" playsinline src="\'+c.download_url+\'?inline=1"></video><div class="score">#\'+(i+1)+" · Score "+c.score+\'</div><div class="meta">Momento forte a \'+fmt(c.peak_time)+" · clip "+fmt(c.start)+"–"+fmt(c.end)+(c.subtitles_burned?"<br>Sottotitoli karaoke inclusi"+(c.subtitles_lang?" ("+c.subtitles_lang.toUpperCase()+")":"")+(c.subtitles_fallback?" — lingua di riserva":""):"")+(c.facecam_detected?"<br>Facecam trovata automaticamente":(c.layout_used==="blur"&&c.facecam_detected===false?"<br>Facecam non trovata: layout sfocato":""))+(rs?"<br>"+rs:"")+\'</div><a class="dl" href="\'+c.download_url+\'" download>Scarica MP4</a>\';\n$("results").appendChild(d)});shownClips=clips.length;if(!partial)$("rt").scrollIntoView({behavior:"smooth"})}\n$("go").onclick=async()=>{const url=$("url").value.trim();const file=$("file").files[0];\nif(!url&&!file)return st("Incolla un link YouTube oppure scegli un file video.","err");\nif(!$("rights").checked)return st("Conferma che il video è tuo o che hai il permesso di usarlo.","err");\n$("go").disabled=true;$("go").textContent="Lavoro in corso…";$("results").innerHTML="";$("rt").style.display="none";\nshownClips=0;prog(2);st("Invio il link al server…");\ntry{let d;\nif(file){st("Carico il file sul server… 0%");d=await new Promise((res,rej)=>{const x=new XMLHttpRequest();\nx.open("POST","/api/jobs/upload?layout="+encodeURIComponent($("layout").value)+"&sublang="+encodeURIComponent($("sublang").value)+"&rights=1&filename="+encodeURIComponent(file.name));\nx.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(100*e.loaded/e.total);prog(Math.max(2,p/3));st("Carico il file sul server… "+p+"%")}};\nx.onload=()=>{try{const j=JSON.parse(x.responseText);if(x.status>=200&&x.status<300&&j.ok)res(j);else rej(Error(j.error||("HTTP "+x.status)))}catch(e){rej(Error("HTTP "+x.status))}};\nx.onerror=()=>rej(Error("connessione persa durante il caricamento"));x.send(file)})}\nelse{const r=await fetch("/api/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:url,rights_confirmed:true,layout:$("layout").value,sub_lang:$("sublang").value})});\nd=await r.json();if(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status))}\nstarted=Date.now();st("⏳ Lavoro avviato. Scarico e analizzo il video…");\nclearInterval(timer);timer=setInterval(()=>poll(d.job.id),3000);poll(d.job.id)}\ncatch(e){doneBtn();st("❌ "+e.message,"err")}};\n</script></body></html>'
 
 
 @dataclass
@@ -91,6 +91,8 @@ class Job:
     url: str
     layout: str = "blur"
     sub_lang: str = "it"  # it=tradotti IT, en=originali EN, auto=originale se c'è
+    sub_lang_used: str | None = None  # lingua sottotitoli effettivamente usata (V9)
+    sub_fallback: bool = False  # True se la lingua scelta è fallita e si è ripiegati
     source_type: str = "youtube"  # youtube|upload
     status: str = "queued"  # queued|downloading|analyzing|rendering|done|error
     progress: int = 0
@@ -111,6 +113,8 @@ class Job:
             "clips": self.clips,
             "layout": self.layout,
             "sub_lang": self.sub_lang,
+            "sub_lang_used": self.sub_lang_used,
+            "sub_fallback": self.sub_fallback,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -210,16 +214,11 @@ def download_video(job: Job, workdir: Path) -> Path:
         "bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/best[height<=720]/best",
         "--merge-output-format",
         "mp4",
-        "--write-subs",
-        "--write-auto-subs",
-        "--sub-langs",
-        # it: traccia italiana (anche tradotta automaticamente da en,
-        # es. it-en); en/auto: originale inglese prima, italiano riserva.
-        "it.*,en.*" if job.sub_lang == "it" else "en.*,it.*",
-        # json3 contiene i tempi di ogni parola (serve per il karaoke);
-        # se non c'è, yt-dlp ripiega su srt e distribuiamo noi le parole.
-        "--sub-format",
-        "json3/srt/best",
+        # V9: NIENTE sottotitoli in questo comando. Il 13 dic 2026 la
+        # traccia italiana tradotta ha dato HTTP 429 e ha ucciso tutto
+        # il download anche se en/en-orig erano già scaricati. I
+        # sottotitoli si scaricano dopo, separati e best-effort:
+        # download_subtitles_best_effort().
         "--output",
         output,
         job.url,
@@ -228,11 +227,13 @@ def download_video(job: Job, workdir: Path) -> Path:
         command[1:1] = ["--match-filter", f"duration <= {MAX_DURATION}"]
     # Le versioni recenti di yt-dlp usano un runtime JS per alcuni formati YouTube.
     # Su Debian il binario può chiamarsi "nodejs" invece di "node".
+    js_args: list[str] = []
     for runtime in ("deno", "node", "nodejs"):
         path = shutil.which(runtime)
         if path:
             name = "deno" if runtime == "deno" else "node"
-            command[1:1] = ["--js-runtimes", f"{name}:{path}"]
+            js_args = ["--js-runtimes", f"{name}:{path}"]
+            command[1:1] = js_args
             break
     # Cookie YouTube opzionali (account del proprietario): su Render si
     # caricano come Secret File "cookies.txt" oppure variabile
@@ -287,6 +288,7 @@ def download_video(job: Job, workdir: Path) -> Path:
             cookie_args,
         ]
     result = None
+    success_extra: list[str] = []
     for index, extra in enumerate(strategies):
         if index:
             set_job(
@@ -300,6 +302,7 @@ def download_video(job: Job, workdir: Path) -> Path:
         attempt = base[:-1] + extra + [base[-1]]
         result = run(attempt)
         if result.returncode == 0:
+            success_extra = extra
             # V8: yt-dlp ha riscritto la copia cookie con i valori ruotati
             # da YouTube: conservala, altrimenti il prossimo job riparte
             # da valori gia morti.
@@ -333,7 +336,138 @@ def download_video(job: Job, workdir: Path) -> Path:
     ]
     if not videos:
         raise RuntimeError("Download completato ma file video non trovato.")
-    return max(videos, key=lambda p: p.stat().st_size)
+    video = max(videos, key=lambda p: p.stat().st_size)
+    # V9: sottotitoli separati e best-effort. Qualsiasi errore qui
+    # (429, traccia assente, timeout) NON deve mai uccidere il job:
+    # al massimo le clip escono senza karaoke o con la lingua di riserva.
+    try:
+        download_subtitles_best_effort(job, workdir, success_extra, js_args, cookies_file)
+    except Exception:
+        pass
+    return video
+
+
+def _sub_lang_order(sub_lang: str) -> list[str]:
+    """Ordine lingue sottotitoli: scelta prima, altra come riserva."""
+    return ["it", "en"] if sub_lang == "it" else ["en", "it"]
+
+
+def _sub_patterns(lang: str) -> list[str]:
+    """Pattern yt-dlp stretti, una traccia alla volta (meno richieste).
+
+    Prima si scaricavano en-orig+en+it tutte insieme: tre richieste
+    sottotitoli anche quando ne serviva una, e il 429 su una uccideva
+    tutto. Ora: it.* copre it e it-en (tradotta); per en si prova
+    prima "en" esatto e solo se manca "en-orig".
+    """
+    return ["it.*"] if lang == "it" else ["en", "en-orig"]
+
+
+def _sub_file_lang(path: Path) -> str:
+    parts = path.name.lower().split(".")
+    return parts[1].split("-")[0] if len(parts) > 2 else ""
+
+
+def _words_for_lang(workdir: Path, lang: str) -> list[tuple[float, float, str]]:
+    """Parole da una traccia già su disco per la lingua data (json3 > srt)."""
+    for pattern in ("source*.json3", "source*.srt"):
+        for path in sorted(workdir.glob(pattern)):
+            if _sub_file_lang(path) != lang:
+                continue
+            try:
+                words = (
+                    parse_json3(path)
+                    if pattern.endswith("json3")
+                    else srt_to_words(parse_srt(path))
+                )
+            except Exception:
+                words = []
+            if words:
+                return words
+    return []
+
+
+def download_subtitles_best_effort(
+    job: Job,
+    workdir: Path,
+    auth_extra: list[str],
+    js_args: list[str],
+    cookies_file: Path | None,
+) -> None:
+    """Scarica i sottotitoli DOPO il video, senza mai far fallire il job.
+
+    V9 (errore reale 13 dic 2026): la traccia it tradotta ha dato
+    HTTP 429 mentre en/en-orig erano già ok, e il download intero è
+    morto. Ora: comando separato con --skip-download e --ignore-errors,
+    solo la lingua scelta (meno richieste, meno 429); se fallisce,
+    un retry con pausa solo per la lingua scelta in caso di 429, poi
+    ripiego automatico sull'altra lingua. Esito registrato nel job
+    (sub_lang_used / sub_fallback).
+    """
+    order = _sub_lang_order(job.sub_lang)
+    set_job(job, "downloading", 18, "Video scaricato: cerco i sottotitoli karaoke")
+    for lang_index, lang in enumerate(order):
+        if _words_for_lang(workdir, lang):
+            _record_sub_lang(job, lang, order)
+            return
+        for pattern in _sub_patterns(lang):
+            attempts = 2 if lang_index == 0 else 1  # retry solo lingua scelta
+            for attempt in range(attempts):
+                command = [
+                    "yt-dlp",
+                    *js_args,
+                    "--no-playlist",
+                    "--no-progress",
+                    "--socket-timeout",
+                    "30",
+                    "--retries",
+                    "2",
+                    "--skip-download",
+                    "--ignore-errors",
+                    "--write-subs",
+                    "--write-auto-subs",
+                    "--sub-langs",
+                    pattern,
+                    # json3 = tempi parola per parola per il karaoke.
+                    "--sub-format",
+                    "json3/srt/best",
+                    "--output",
+                    str(workdir / "source.%(ext)s"),
+                    *auth_extra,
+                    job.url,
+                ]
+                try:
+                    result = run(command, timeout=300)
+                    output = result.stdout or ""
+                except Exception:
+                    output = ""
+                if cookies_file is not None and "--cookies" in auth_extra:
+                    _persist_cookies(cookies_file)
+                if _words_for_lang(workdir, lang):
+                    _record_sub_lang(job, lang, order)
+                    return
+                # Retry con pausa solo se è un 429 sulla lingua scelta:
+                # per altri errori (traccia assente) riprovare è inutile.
+                if attempt + 1 < attempts and "429" in output:
+                    set_job(
+                        job,
+                        "downloading",
+                        18,
+                        "YouTube limita i sottotitoli: riprovo tra poco",
+                    )
+                    time.sleep(6)
+                    continue
+                break
+    # Nessuna traccia utilizzabile: clip senza karaoke, job salvo.
+    with JOBS_LOCK:
+        job.sub_lang_used = None
+        job.sub_fallback = False
+
+
+def _record_sub_lang(job: Job, lang: str, order: list[str]) -> None:
+    with JOBS_LOCK:
+        job.sub_lang_used = lang
+        job.sub_fallback = lang != order[0]
 
 
 def probe_duration(path: Path) -> float:
@@ -666,31 +800,41 @@ def srt_to_words(
     return words
 
 
+def load_subtitle_words_with_lang(
+    workdir: Path, sub_lang: str = "it"
+) -> tuple[list[tuple[float, float, str]], str | None]:
+    """Parole + lingua usata, con ripiego automatico sull'altra traccia.
+
+    V9: prova ogni file in ordine di preferenza (lingua scelta prima,
+    json3 prima di srt) e usa il primo che contiene davvero parole:
+    una traccia vuota/corrotta o un 429 sulla lingua scelta non devono
+    lasciare le clip senza karaoke se l'altra lingua è già su disco.
+    """
+    order = _sub_lang_order(sub_lang)
+    for lang in order:
+        words = _words_for_lang(workdir, lang)
+        if words:
+            return words, lang
+    # Ultima risorsa: qualsiasi altra traccia presente su disco.
+    for pattern in ("source*.json3", "source*.srt"):
+        for path in sorted(workdir.glob(pattern)):
+            try:
+                words = (
+                    parse_json3(path)
+                    if pattern.endswith("json3")
+                    else srt_to_words(parse_srt(path))
+                )
+            except Exception:
+                words = []
+            if words:
+                return words, _sub_file_lang(path) or None
+    return [], None
+
+
 def load_subtitle_words(
     workdir: Path, sub_lang: str = "it"
 ) -> list[tuple[float, float, str]]:
-    """Preferisce json3 nella lingua scelta, altrimenti SRT distribuito.
-
-    it = italiano (anche tradotto, file tipo source.it-en.json3);
-    en/auto = inglese originale prima, italiano come riserva.
-    """
-    preferred = "it" if sub_lang == "it" else "en"
-
-    def lang_rank(path: Path) -> int:
-        parts = path.name.lower().split(".")
-        # source.<lang>[-<src>].json3 -> lingua primaria = prima parte
-        primary = parts[1].split("-")[0] if len(parts) > 2 else ""
-        return 0 if primary == preferred else 1
-
-    json3_files = sorted(workdir.glob("source*.json3"), key=lang_rank)
-    if json3_files:
-        words = parse_json3(json3_files[0])
-        if words:
-            return words
-    srt_files = sorted(workdir.glob("source*.srt"), key=lang_rank)
-    if srt_files:
-        return srt_to_words(parse_srt(srt_files[0]))
-    return []
+    return load_subtitle_words_with_lang(workdir, sub_lang)[0]
 
 
 def group_words(
@@ -1025,7 +1169,13 @@ def process_job(job: Job) -> None:
         if not moments:
             raise RuntimeError("Nessun momento utilizzabile trovato nel video.")
 
-        subtitle_words = load_subtitle_words(workdir, job.sub_lang)
+        subtitle_words, used_lang = load_subtitle_words_with_lang(workdir, job.sub_lang)
+        with JOBS_LOCK:
+            if job.sub_lang_used is None:
+                job.sub_lang_used = used_lang
+                job.sub_fallback = bool(
+                    used_lang and used_lang != _sub_lang_order(job.sub_lang)[0]
+                )
 
         facecam = None
         if job.layout == "split":
@@ -1051,6 +1201,8 @@ def process_job(job: Job) -> None:
                     "size_bytes": out_path.stat().st_size,
                     "subtitles_burned": subtitles_burned,
                     "subtitles_karaoke": subtitles_burned,
+                    "subtitles_lang": job.sub_lang_used if subtitles_burned else None,
+                    "subtitles_fallback": bool(job.sub_fallback and subtitles_burned),
                     "layout_used": layout_used,
                     "facecam_detected": bool(facecam) if job.layout == "split" else None,
                     "facecam_box": (
@@ -1152,7 +1304,7 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "clipforge-cloud",
-                    "version": "v8-cookie-durata",
+                    "version": "v9-subs-fallback",
                     "pot_provider": POT_PROVIDER_OK,
                     "yt_dlp": shutil.which("yt-dlp") is not None,
                     "ffmpeg": shutil.which("ffmpeg") is not None,
