@@ -53,6 +53,19 @@ MAX_ACTIVE_JOBS = int(os.getenv("MAX_ACTIVE_JOBS", "4"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "1500")) * 1024 * 1024
 BGUTIL_HOME = Path(os.getenv("BGUTIL_HOME", "/opt/bgutil/server"))
 POT_PROVIDER_OK = False
+# V16 auto-download: Jack non deve riesportare cookie a mano.
+# Il server si aggiorna yt-dlp da solo (in DATA_DIR, senza toccare
+# l'immagine), tiene vivo il PO-token provider e ruota i client
+# YouTube con backoff. Limite onesto: se YouTube blocca l'IP
+# datacenter di Render, nessun trucco gratuito garantisce il
+# download; in quel caso resta l'upload file, che funziona sempre.
+VERSION = "v16-auto-download"
+YTDLP_AUTO_UPDATE = os.getenv("YTDLP_AUTO_UPDATE", "1") != "0"
+YTDLP_CMD: list[str] = ["yt-dlp"]
+YTDLP_PYTHONPATH = ""
+YTDLP_VERSION = ""
+YTDLP_UPDATE_DONE = threading.Event()
+YTDLP_UPDATE_LOCK = threading.Lock()
 # V12 calendario. Pubblicazione automatica YouTube NON attiva: richiede
 # OAuth ufficiale Google (scope youtube.upload), consenso del proprietario
 # del canale e verifica/audit dell'app. Config predisposta ma vuota:
@@ -988,6 +1001,14 @@ def restore_jobs() -> None:
 
 
 def run(command: list[str], timeout: int = 3600) -> subprocess.CompletedProcess[str]:
+    env = None
+    if command and command[0] == "yt-dlp":
+        command = YTDLP_CMD + command[1:]
+        if YTDLP_PYTHONPATH:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = YTDLP_PYTHONPATH + (
+                os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+            )
     try:
         return subprocess.run(
             command,
@@ -996,6 +1017,7 @@ def run(command: list[str], timeout: int = 3600) -> subprocess.CompletedProcess[
             text=True,
             timeout=timeout,
             check=False,
+            env=env,
         )
     except subprocess.TimeoutExpired as exc:
         # Timeout = esito gestito (124), non eccezione: un poster o una
@@ -1120,90 +1142,93 @@ def download_video(job: Job, workdir: Path) -> Path:
             pass
         command[1:1] = ["--cookies", str(cookies_file)]
 
-    # V6 no-cookie: prima tentativi SENZA cookie con PO token provider
-    # locale (bgutil su 127.0.0.1:4416, client mweb) e client default.
-    # I cookie (se presenti) sono l'ultima risorsa: così quelli scaduti
-    # non avvelenano i primi tentativi e quelli validi durano di più.
-    # Nota onesta: il PO token NON garantisce di superare il muro IP
-    # datacenter ("Sign in to confirm you're not a bot"); in quel caso
-    # resta il caricamento diretto del file dal sito.
     base = [part for part in command]
     if cookies_file is not None:
         cookie_args = ["--cookies", str(cookies_file)]
         base = [part for part in base if part not in cookie_args]
-        # rimuove anche il valore rimasto se l'ordine differiva
         base = [part for part in base if part != str(cookies_file)]
     else:
         cookie_args = []
-    # V11: un tentativo senza cookie, poi subito i cookie se presenti.
-    # Nel test reale V10 tre tentativi senza cookie sono falliti prima
-    # che i cookie sbloccassero tutto: tempo perso e piu' richieste a
-    # YouTube (rischio 429). L'ordine nuovo bilancia durata cookie e velocita'.
-    strategies: list[list[str]] = [
-        ["--extractor-args", "youtube:player_client=default,mweb"],
+    # V16: rotazione automatica client, PO token sempre richiesto
+    # (fetch_pot=always) e cookie esistenti SOLO come ultima risorsa:
+    # se sono scaduti non devono avvelenare i tentativi puliti, e
+    # Jack non deve riesportarli. Ordine dai test 13 dic 2026 con
+    # yt-dlp 2026.12.12: visionos/android_vr danno formati pieni,
+    # tv_simply e mweb richiedono il GVS PO token (bgutil lo genera).
+    def _ea(clients: str) -> list[str]:
+        return ["--extractor-args",
+                f"youtube:player_client={clients};fetch_pot=always"]
+
+    strategies: list[tuple[str, list[str]]] = [
+        ("visionos/android_vr", _ea("visionos,android_vr")),
+        ("default/mweb + PO token", _ea("default,mweb")),
+        ("tv_simply + PO token", _ea("tv_simply")),
+        ("tv_samsung/visionos/web_embedded",
+         _ea("tv_samsung,visionos,web_embedded")),
+        ("android_vr + PO token", _ea("android_vr")),
     ]
     if cookie_args:
-        strategies += [
-            cookie_args + ["--extractor-args", "youtube:player_client=default,mweb"],
-            cookie_args,
-        ]
-    strategies += [
-        [],
-        ["--extractor-args", "youtube:player_client=tv_samsung,visionos,web_embedded"],
-    ]
+        strategies.append(
+            ("cookie salvati sul server", cookie_args + _ea("default,mweb")))
+    ensure_ytdlp_fresh()
     ensure_pot_provider()
     result = None
     success_extra: list[str] = []
     # V10: secondo giro completo solo per errori transitori (429/rete),
     # con pausa: YouTube limita a ondate e spesso il retry passa.
+    # V16: due giri al massimo. Secondo giro solo per blocchi
+    # transitori (bot/429/403/rete), con backoff lungo e solo i
+    # primi tre metodi: martellare YouTube peggiora il blocco IP.
     for pass_index in range(2):
-     for index, extra in enumerate(strategies):
-         if index:
-             set_job(
-                 job,
-                 "downloading",
-                 10 + index * 2,
-                 "YouTube sta limitando il server: riprovo con un altro metodo",
-             )
-             for old in workdir.glob("source.*"):
-                 old.unlink(missing_ok=True)
-         attempt = base[:-1] + extra + [base[-1]]
-         result = run(attempt)
-         if result.returncode == 0:
-             success_extra = extra
-             # V8: yt-dlp ha riscritto la copia cookie con i valori ruotati
-             # da YouTube: conservala, altrimenti il prossimo job riparte
-             # da valori gia morti.
-             if cookies_file is not None and "--cookies" in attempt:
-                 _persist_cookies(cookies_file)
-             break
-         if result.returncode == 124:
-             break
-         # Errori definitivi: inutile riprovare con altri client.
-         lowered = result.stdout.lower()
-         if any(
-             marker in lowered
-             for marker in (
-                 "private video",
-                 "video unavailable",
-                 "this video is not available",
-                 "removed by the uploader",
-             )
-         ):
-             break
-     if result is not None and result.returncode == 0:
-        break
-     lowered = (result.stdout if result else '').lower()
-     if pass_index == 0 and result.returncode != 124 and not any(m in lowered for m in ('private video','video unavailable','removed by the uploader')):
-        set_job(job, 'downloading', 16, 'YouTube sta limitando il server: aspetto e riprovo')
-        time.sleep(8)
+        active = strategies if pass_index == 0 else strategies[:3]
+        for index, (label, extra) in enumerate(active):
+            if index or pass_index:
+                set_job(
+                    job, "downloading", 10 + index * 2 + pass_index * 3,
+                    f"YouTube sta limitando il server: provo {label}",
+                )
+                for old in workdir.glob("source.*"):
+                    if old.suffix.lower() in {".mp4", ".webm", ".mkv", ".mov"}:
+                        old.unlink(missing_ok=True)
+            attempt = base[:-1] + extra + [base[-1]]
+            result = run(attempt)
+            if result.returncode == 0:
+                success_extra = extra
+                if cookies_file is not None and "--cookies" in attempt:
+                    _persist_cookies(cookies_file)
+                break
+            if result.returncode == 124:
+                break
+            lowered = result.stdout.lower()
+            if any(m in lowered for m in (
+                "private video", "video unavailable",
+                "this video is not available", "removed by the uploader",
+                "sign in to confirm your age",
+            )):
+                break
+        if result is not None and result.returncode == 0:
+            break
+        lowered = (result.stdout if result else "").lower()
+        transient = any(m in lowered for m in (
+            "sign in to confirm you're not a bot", "429", "403",
+            "too many requests", "timed out", "connection",
+        ))
+        if pass_index == 0 and transient and result.returncode != 124:
+            set_job(job, "downloading", 16,
+                    "YouTube blocca il server: aspetto e riprovo da solo")
+            time.sleep(20)
+            ensure_pot_provider()  # riavvia bgutil se e' morto
+        else:
+            break
     if result is None or result.returncode != 0:
         tail = "\n".join((result.stdout if result else "").strip().splitlines()[-10:])
         raise RuntimeError(
             "Download non riuscito. Possibili cause: video privato, restrizioni "
             "di età/regione, live in corso, video troppo lungo oppure YouTube "
-            f"sta bloccando l'IP del server. In quel caso carica il file video "
-            f"direttamente dal sito (funziona sempre).\nDettagli tecnici: {tail[-700:]}"
+            f"sta bloccando l'IP del server nonostante metodi automatici, "
+            f"PO token e yt-dlp aggiornato. Non serve riesportare cookie: "
+            f"riprova piu' tardi oppure carica il file video direttamente "
+            f"dal sito (funziona sempre).\nDettagli tecnici: {tail[-700:]}"
         )
     videos = [
         p
@@ -2683,9 +2708,10 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "service": "clipforge-cloud",
-                    "version": "v15-rifinitura",
-                    "features": ["facecam-tracker","karaoke","upload","zip-download","job-recovery","titles","smart-moments","posters","loudness","calendar","ics-export","csv-export","youtube-studio-checklist","credits","plans","owner-unlimited","waitlist"],
-                    "pot_provider": POT_PROVIDER_OK,
+                    "version": VERSION,
+                    "features": ["facecam-tracker","karaoke","upload","zip-download","job-recovery","titles","smart-moments","posters","loudness","calendar","ics-export","csv-export","youtube-studio-checklist","credits","plans","owner-unlimited","waitlist","auto-ytdlp-update","pot-auto-restart","client-rotation"],
+                    "pot_provider": pot_provider_alive(),
+                    "yt_dlp_version": YTDLP_VERSION or None,
                     "yt_dlp": shutil.which("yt-dlp") is not None,
                     "ffmpeg": shutil.which("ffmpeg") is not None,
                     "auth_required": bool(API_KEY),
@@ -3133,37 +3159,70 @@ class Handler(BaseHTTPRequestHandler):
 
 
 POT_LOCK = threading.Lock()
-POT_TRIED = False
+POT_PROC: subprocess.Popen | None = None
+_POT_PING_CACHE = (0.0, False)
+
+
+def pot_provider_alive() -> bool:
+    """Ping bgutil con cache 10s (health viene chiamato spesso)."""
+    global _POT_PING_CACHE, POT_PROVIDER_OK
+    now = time.time()
+    if now - _POT_PING_CACHE[0] < 10:
+        return _POT_PING_CACHE[1]
+    ok = False
+    try:
+        import urllib.request
+        with urllib.request.urlopen(
+                "http://127.0.0.1:4416/ping", timeout=1) as resp:
+            ok = resp.status == 200
+    except Exception:
+        ok = False
+    _POT_PING_CACHE = (now, ok)
+    POT_PROVIDER_OK = ok
+    return ok
 
 
 def ensure_pot_provider() -> None:
-    """V10: avvia bgutil solo al primo download YouTube.
+    """V16: bgutil deve essere vivo PRIMA del download.
 
-    bgutil occupa ~140MB di RAM idle: sul piano Render gratuito
-    (512MB) non deve girare mentre si carica un file o si renderizza.
+    V15 lo avviava una volta sola: se moriva o non partiva, restava
+    morto per sempre e i client mweb/tv_simply perdevano il PO token.
+    Ora: ping a ogni download, riavvio automatico se non risponde.
+    Resta lazy (parte solo per i link YouTube): ~140MB RAM idle sono
+    troppi da tenere sempre su Render free da 512MB.
     """
-    global POT_TRIED
+    global _POT_PING_CACHE
+    if pot_provider_alive():
+        return
     with POT_LOCK:
-        if POT_TRIED:
+        _POT_PING_CACHE = (0.0, False)
+        if pot_provider_alive():
             return
-        POT_TRIED = True
-    start_pot_provider()
+        start_pot_provider()
+        _POT_PING_CACHE = (0.0, POT_PROVIDER_OK)
 
 
 def start_pot_provider() -> None:
-    """Avvia bgutil PO-token provider in locale (127.0.0.1:4416).
-
-    Se manca o muore, il server continua senza: download con client
-    default, cookie opzionali e upload file restano disponibili.
-    """
-    global POT_PROVIDER_OK
+    """Avvia (o riavvia) bgutil PO-token provider su 127.0.0.1:4416."""
+    global POT_PROVIDER_OK, POT_PROC
+    if POT_PROC is not None and POT_PROC.poll() is None:
+        try:
+            POT_PROC.terminate()
+            POT_PROC.wait(timeout=5)
+        except Exception:
+            try:
+                POT_PROC.kill()
+            except Exception:
+                pass
+    POT_PROVIDER_OK = False
     deno = shutil.which("deno")
     entry = BGUTIL_HOME / "src" / "main.ts"
     if not deno or not entry.exists():
-        print("PO token provider non disponibile (deno o bgutil mancanti)", flush=True)
+        print("PO token provider non disponibile (deno o bgutil mancanti)",
+              flush=True)
         return
     try:
-        proc = subprocess.Popen(
+        POT_PROC = subprocess.Popen(
             [deno, "run", "--allow-env", "--allow-net",
              f"--allow-ffi={BGUTIL_HOME}", f"--allow-read={BGUTIL_HOME}",
              str(entry)],
@@ -3173,19 +3232,74 @@ def start_pot_provider() -> None:
     except Exception as exc:
         print(f"PO token provider non avviato: {exc}", flush=True)
         return
-    import urllib.request
-    for _ in range(30):
-        if proc.poll() is not None:
+    for _ in range(20):
+        if POT_PROC.poll() is not None:
             break
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:4416/ping", timeout=2) as resp:
-                if resp.status == 200:
-                    POT_PROVIDER_OK = True
-                    print("PO token provider attivo su 127.0.0.1:4416", flush=True)
-                    return
-        except Exception:
-            time.sleep(1)
+        if pot_provider_alive():
+            print("PO token provider attivo su 127.0.0.1:4416", flush=True)
+            return
+        time.sleep(1)
     print("PO token provider non risponde: continuo senza", flush=True)
+
+
+def _ytdlp_version(cmd: list[str], pythonpath: str = "") -> str:
+    try:
+        env = dict(os.environ)
+        if pythonpath:
+            env["PYTHONPATH"] = pythonpath
+        out = subprocess.run(cmd + ["--version"], capture_output=True,
+                             text=True, timeout=30, env=env)
+        return out.stdout.strip().splitlines()[0] if out.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def auto_update_ytdlp() -> None:
+    """V16: aggiorna yt-dlp da solo, senza rebuild ne' lavoro di Jack.
+
+    YouTube cambia client/protezioni di continuo e una versione
+    vecchia e' la causa piu' comune di rottura improvvisa. Installa
+    l'ultima yt-dlp[default] in DATA_DIR/pylibs (l'immagine Render e'
+    in sola lettura per l'utente clipforge) e la usa solo se parte
+    davvero; altrimenti resta quella dell'immagine. Il plugin bgutil
+    resta visibile dai site-packages di sistema.
+    """
+    global YTDLP_CMD, YTDLP_PYTHONPATH, YTDLP_VERSION
+    try:
+        YTDLP_VERSION = _ytdlp_version(["yt-dlp"])
+        if not YTDLP_AUTO_UPDATE:
+            return
+        target = DATA_DIR / "pylibs"
+        target.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run(
+            [__import__("sys").executable, "-m", "pip", "install",
+             "--quiet", "--upgrade", "--target", str(target),
+             "--cache-dir", str(DATA_DIR / "pip-cache"),
+             "yt-dlp[default]"],
+            capture_output=True, text=True, timeout=240,
+        )
+        if result.returncode != 0:
+            print("Auto-update yt-dlp fallito, uso versione immagine",
+                  flush=True)
+            return
+        cmd = [__import__("sys").executable, "-m", "yt_dlp"]
+        version = _ytdlp_version(cmd, str(target))
+        if version:
+            with YTDLP_UPDATE_LOCK:
+                YTDLP_CMD = cmd
+                YTDLP_PYTHONPATH = str(target)
+                YTDLP_VERSION = version
+            print(f"yt-dlp aggiornato automaticamente: {version}", flush=True)
+    except Exception as exc:
+        print(f"Auto-update yt-dlp saltato: {exc}", flush=True)
+    finally:
+        YTDLP_UPDATE_DONE.set()
+
+
+def ensure_ytdlp_fresh(wait_seconds: int = 120) -> None:
+    """Al primo download aspetta l'auto-update (max 2 minuti)."""
+    if YTDLP_AUTO_UPDATE and not YTDLP_UPDATE_DONE.is_set():
+        YTDLP_UPDATE_DONE.wait(timeout=wait_seconds)
 
 
 class ClipForgeServer(ThreadingHTTPServer):
@@ -3203,6 +3317,7 @@ def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     restore_jobs()  # V10: recupera job/clip gia su disco
     threading.Thread(target=cleanup_old_jobs, daemon=True).start()
+    threading.Thread(target=auto_update_ytdlp, daemon=True).start()
     print(f"ClipForge Cloud in ascolto su {HOST}:{PORT}, dati in {DATA_DIR}", flush=True)
     ClipForgeServer((HOST, PORT), Handler).serve_forever()
 
