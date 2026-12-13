@@ -18,6 +18,7 @@ services:
       RATE_LIMIT_PER_HOUR: "6"
       JOB_TTL_SECONDS: "86400"
       MAX_UPLOAD_MB: "700"
+      OWNER_KEY: "${OWNER_KEY:-}"
     volumes:
       - clipforge-data:/data
     deploy:
