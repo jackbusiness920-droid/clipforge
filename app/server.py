@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-ClipForge Cloud Backend
+ClipForge Cloud Backend (V21 upload-only + karaoke)
 
-API pensata per essere messa online (VPS/Docker) e usata dal sito:
-l'utente incolla un link YouTube, il server scarica il video, analizza
-l'audio, sceglie i momenti migliori e renderizza clip verticali MP4.
+L'utente carica il file video: il server analizza l'audio, sceglie i
+momenti migliori, trascrive la voce delle clip con Whisper locale
+(faster-whisper, parola per parola) e renderizza clip verticali MP4
+con sottotitoli karaoke. Niente download da link: YouTube blocca gli
+IP dei server gratuiti (provati Render/Cloady/Railway/WARP, V16-V19).
 
 Usare solo per video propri, Creative Commons o con permesso del
 proprietario. Prima di un lancio commerciale servono termini d'uso,
-privacy, gestione diritti/copyright e verifica delle regole YouTube.
+privacy, gestione diritti/copyright.
 """
 
 from __future__ import annotations
@@ -51,35 +53,21 @@ JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_SECONDS", str(24 * 60 * 60)))
 RATE_LIMIT_PER_HOUR = int(os.getenv("RATE_LIMIT_PER_HOUR", "20"))
 MAX_ACTIVE_JOBS = int(os.getenv("MAX_ACTIVE_JOBS", "4"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "1500")) * 1024 * 1024
-BGUTIL_HOME = Path(os.getenv("BGUTIL_HOME", "/opt/bgutil/server"))
-POT_PROVIDER_OK = False
-# V16 auto-download: Jack non deve riesportare cookie a mano.
-# Il server si aggiorna yt-dlp da solo (in DATA_DIR, senza toccare
-# l'immagine), tiene vivo il PO-token provider e ruota i client
-# YouTube con backoff. Limite onesto: se YouTube blocca l'IP
-# datacenter di Render, nessun trucco gratuito garantisce il
-# download; in quel caso resta l'upload file, che funziona sempre.
-VERSION = "v19-warp"
-YTDLP_AUTO_UPDATE = os.getenv("YTDLP_AUTO_UPDATE", "1") != "0"
-YTDLP_CMD: list[str] = ["yt-dlp"]
-YTDLP_PYTHONPATH = ""
-YTDLP_VERSION = ""
-YTDLP_UPDATE_DONE = threading.Event()
-YTDLP_UPDATE_LOCK = threading.Lock()
-# V19 esperimento WARP: egress Cloudflare WARP gratuito via
-# WireGuard in userspace (wgcf + wireproxy, niente TUN/NET_ADMIN).
-# Render/Cloady/Railway sono tutti bloccati da YouTube come IP
-# datacenter; WARP cambia l'IP di uscita del solo download yt-dlp
-# (proxy SOCKS5 locale). Registrazione una tantum salvata in
-# DATA_DIR/warp (su Cloady il disco persiste). Se WARP non parte o
-# YouTube blocca anche lui, fallback automatico alla rotazione V16:
-# mai peggio di prima. Disattivabile con WARP_ENABLED=0.
-WARP_ENABLED = os.getenv("WARP_ENABLED", "1") != "0"
-WARP_SOCKS_PORT = int(os.getenv("WARP_SOCKS_PORT", "25344"))
-WARP_LOCK = threading.Lock()
-WARP_PROC: subprocess.Popen | None = None
-WARP_OK = False
-WARP_LAST_FAIL = 0.0
+# V21 karaoke da trascrizione locale (faster-whisper/ctranslate2 int8).
+# Modello "base" (~142MB su disco, ~340MB RAM misurati): incorporato
+# nell'immagine Docker in /opt/whisper-models, cosi' il primo lavoro
+# non aspetta il download e il disco /data di Cloady resta libero.
+# Se l'immagine non lo contiene (dev locale), scarica in DATA_DIR.
+# Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
+# su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
+# trascrizione fallisce, la clip esce comunque senza karaoke.
+VERSION = "v21-upload-karaoke"
+WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base").strip() or "base"
+WHISPER_THREADS = max(1, int(os.getenv("WHISPER_THREADS", "2")))
+WHISPER_LOCK = threading.Lock()
+WHISPER_OBJ = None
+WHISPER_ERROR = ""
 # V12 calendario. Pubblicazione automatica YouTube NON attiva: richiede
 # OAuth ufficiale Google (scope youtube.upload), consenso del proprietario
 # del canale e verifica/audit dell'app. Config predisposta ma vuota:
@@ -329,7 +317,6 @@ def refund_credits(identity: str, ip: str, cost: int) -> None:
         _save_accounts(data)
 
 
-VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 # V11 fix sicurezza: dalla cartella job si servono SOLO clip e poster.
 # Prima qualsiasi nome sicuro era servito, inclusi cookies.txt (cookie
@@ -338,367 +325,9 @@ SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 CLIP_FILE_RE = re.compile(r"^clip-\d+-score-\d+\.mp4$|^clip-\d+-poster\.jpg$")
 
 
-def extract_video_id(raw_url: str) -> str | None:
-    try:
-        parsed = urlparse(raw_url.strip())
-    except ValueError:
-        return None
-    host = (parsed.hostname or "").lower()
-    if host not in {
-        "youtube.com",
-        "www.youtube.com",
-        "m.youtube.com",
-        "music.youtube.com",
-        "youtu.be",
-        "www.youtu.be",
-        "youtube-nocookie.com",
-        "www.youtube-nocookie.com",
-    }:
-        return None
-    candidate = ""
-    if host.endswith("youtu.be"):
-        candidate = parsed.path.strip("/").split("/")[0]
-    elif parsed.path == "/watch":
-        candidate = parse_qs(parsed.query).get("v", [""])[0]
-    else:
-        parts = [p for p in parsed.path.split("/") if p]
-        if len(parts) >= 2 and parts[0] in {"shorts", "live", "embed", "v"}:
-            candidate = parts[1]
-    return candidate if VIDEO_ID_RE.fullmatch(candidate or "") else None
 
 
-INDEX_HTML = '<!doctype html>\n<html lang="it">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1">\n<title>ClipForge — Da un video lungo a Short pronti da pubblicare</title>\n<meta name="description" content="Incolla un link YouTube o carica un file: ClipForge trova i momenti forti e crea clip verticali 9:16 con facecam automatica e sottotitoli karaoke.">\n<style>\n:root{--bg:#07070d;--panel:#11111d;--panel2:#171728;--line:#262640;--text:#f6f6fb;--muted:#bcbcd2;--violet:#7c3aed;--violet2:#a855f7;--cyan:#22d3ee;--green:#34d399;--red:#fb7185;--yellow:#facc15;--radius:22px}\n*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);overflow-x:hidden}\nbody:before{content:"";position:fixed;inset:0;background:radial-gradient(900px 500px at 15% -5%,rgba(124,58,237,.35),transparent 60%),radial-gradient(800px 450px at 90% 0%,rgba(34,211,238,.18),transparent 60%),radial-gradient(700px 500px at 50% 110%,rgba(168,85,247,.16),transparent 60%);pointer-events:none;z-index:-1}\na{color:inherit}.wrap{max-width:1180px;margin:auto;padding:0 20px}\nnav{display:flex;align-items:center;justify-content:space-between;padding:20px 0;gap:16px}\n.logo{font-size:26px;font-weight:900;letter-spacing:-.5px}.logo span{background:linear-gradient(90deg,var(--violet2),var(--cyan));-webkit-background-clip:text;background-clip:text;color:transparent}\n.logo small{display:block;font-size:11px;letter-spacing:.22em;color:var(--muted);font-weight:700}\n.navlinks{display:flex;gap:22px;color:var(--muted);font-size:15px}.navlinks a{text-decoration:none}.navlinks a:hover{color:#fff}\n.badge{display:inline-flex;align-items:center;gap:8px;padding:7px 13px;border:1px solid var(--line);border-radius:99px;background:rgba(255,255,255,.04);font-size:13px;color:#d9d9ea}\n.dot{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 12px var(--green);animation:pulse 1.8s infinite}\n@keyframes pulse{50%{opacity:.45}}\n.hero{text-align:center;padding:54px 0 34px;animation:rise .7s ease both}\n@keyframes rise{from{opacity:0;transform:translateY(18px)}}\n.hero h1{font-size:clamp(38px,6.4vw,72px);line-height:1.02;letter-spacing:-2px;margin:20px auto 16px;max-width:900px}\n.hero h1 em{font-style:normal;background:linear-gradient(90deg,#c084fc,#22d3ee);-webkit-background-clip:text;background-clip:text;color:transparent}\n.hero p{color:var(--muted);font-size:clamp(16px,2.2vw,20px);line-height:1.55;max-width:760px;margin:auto}\n.pills{display:flex;flex-wrap:wrap;gap:9px;justify-content:center;margin-top:24px}\n.pill{padding:8px 14px;border:1px solid var(--line);border-radius:99px;background:rgba(255,255,255,.035);font-size:13.5px;color:#dedeee}\n.studio{background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.02));border:1px solid var(--line);border-radius:28px;padding:26px;box-shadow:0 30px 80px rgba(0,0,0,.45);backdrop-filter:blur(10px);animation:rise .7s .08s ease both}\n.studio h2{margin:0 0 4px;font-size:26px;letter-spacing:-.5px}.studio .sub{color:var(--muted);margin:0 0 18px;line-height:1.5}\n.server{display:flex;align-items:center;gap:10px;padding:12px 15px;border-radius:14px;border:1px solid var(--line);background:rgba(0,0,0,.25);font-size:14.5px;margin-bottom:18px}\n.server.ok{border-color:rgba(52,211,153,.45);color:#bbf7d0}.server.err{border-color:rgba(251,113,133,.5);color:#fecdd3}\n.tabs{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px}\n.tab{padding:14px;border-radius:16px;border:1px solid var(--line);background:rgba(255,255,255,.03);color:var(--muted);font-weight:750;cursor:pointer;font-size:15.5px;transition:.2s}\n.tab.active{background:linear-gradient(135deg,rgba(124,58,237,.35),rgba(34,211,238,.16));color:#fff;border-color:rgba(168,85,247,.65)}\nlabel{display:block;font-weight:700;margin:16px 0 7px;font-size:14.5px}\ninput[type=url],select{width:100%;padding:15px 16px;border-radius:14px;border:1px solid var(--line);background:#0b0b16;color:#fff;font-size:16px;outline:none;transition:.2s}\ninput[type=url]:focus,select:focus{border-color:var(--violet2);box-shadow:0 0 0 4px rgba(124,58,237,.22)}\n.drop{border:1.5px dashed #3d3d63;border-radius:18px;padding:26px;text-align:center;color:var(--muted);cursor:pointer;transition:.2s;background:rgba(255,255,255,.02)}\n.drop:hover,.drop.over{border-color:var(--cyan);color:#fff;background:rgba(34,211,238,.06)}\n.drop b{color:#fff;font-size:17px}.drop input{display:none}\n.thumb{display:none;gap:14px;align-items:center;margin-top:14px;padding:12px;border:1px solid var(--line);border-radius:16px;background:rgba(0,0,0,.25)}\n.thumb img{width:128px;aspect-ratio:16/9;object-fit:cover;border-radius:10px;background:#000}\n.thumb .meta{color:var(--muted);font-size:14px;line-height:1.45}.thumb b{color:#fff}\n.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}\n.check{display:flex;gap:11px;align-items:flex-start;margin:18px 0;color:#dcdcec;line-height:1.45;font-size:14.5px;cursor:pointer}\n.check input{width:20px;height:20px;flex:none;accent-color:var(--violet);margin-top:1px}\n.cta{width:100%;padding:17px;border:0;border-radius:16px;background:linear-gradient(90deg,var(--violet),#9333ea 55%,#0891b2);color:#fff;font-size:18px;font-weight:850;cursor:pointer;box-shadow:0 14px 36px rgba(124,58,237,.38);transition:.2s}\n.cta:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 18px 44px rgba(124,58,237,.5)}\n.cta:disabled{opacity:.55;cursor:wait}\n.progress{display:none;margin-top:22px;padding:18px;border:1px solid var(--line);border-radius:18px;background:rgba(0,0,0,.28)}\n.phases{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:16px}\n.phase{text-align:center;color:#77778f;font-size:12.5px;font-weight:700}\n.phase i{display:flex;align-items:center;justify-content:center;width:38px;height:38px;margin:0 auto 7px;border-radius:50%;border:1.5px solid var(--line);font-style:normal;background:#10101c;transition:.3s}\n.phase.active{color:#fff}.phase.active i{border-color:var(--violet2);box-shadow:0 0 0 5px rgba(124,58,237,.2);animation:pulse 1.4s infinite}\n.phase.done{color:#bbf7d0}.phase.done i{border-color:var(--green);background:rgba(52,211,153,.14)}\n.bar{height:12px;background:#20203a;border-radius:99px;overflow:hidden}\n.bar i{display:block;height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,var(--violet),var(--cyan));transition:width .6s ease;position:relative}\n.status{margin-top:13px;line-height:1.55;color:#e5e5f2;white-space:pre-wrap;word-break:break-word;font-size:15px}\n.status.err{color:#fecdd3}.status.ok{color:#bbf7d0}\n.results-head{display:none;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:38px 0 16px}\n.results-head h2{margin:0;font-size:30px;letter-spacing:-.7px}\n.actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center}\n.actions select{width:auto;padding:11px 13px;font-size:14px}\n.btn{display:inline-block;padding:12px 17px;border-radius:13px;border:1px solid var(--line);background:var(--panel2);color:#fff;text-decoration:none;font-weight:750;cursor:pointer;font-size:14.5px}\n.btn.primary{background:linear-gradient(90deg,var(--violet),#0891b2);border:0}\n.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(258px,1fr));gap:18px}\n.clip{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:20px;padding:13px;animation:rise .5s ease both;transition:.25s}\n.clip:hover{transform:translateY(-3px);border-color:#3b3b66}\n.clip video{width:100%;aspect-ratio:9/16;background:#000;border-radius:14px;display:block}\n.skel{aspect-ratio:9/16;border-radius:14px;background:linear-gradient(110deg,#151528 40%,#23233f 50%,#151528 60%);background-size:200% 100%;animation:shimmer 1.4s infinite}\n@keyframes shimmer{to{background-position:-200% 0}}\n.score-row{display:flex;justify-content:space-between;align-items:center;margin:13px 0 5px}\n.score{font-weight:900;font-size:19px}.score span{color:var(--yellow)}\n.rank{font-size:12px;font-weight:800;letter-spacing:.08em;color:#0b0b12;background:linear-gradient(90deg,#facc15,#f59e0b);padding:4px 9px;border-radius:99px}\n.clip h3{margin:6px 0 7px;font-size:16.5px;line-height:1.35}\n.meta{color:var(--muted);font-size:13.5px;line-height:1.55}\n.tags{color:#a5f3fc;font-size:13px;margin-top:7px;line-height:1.5;word-break:break-word}\n.clip .row{display:grid;grid-template-columns:1fr auto;gap:9px;margin-top:13px}\n.dl{display:block;text-align:center;padding:12px;border-radius:12px;background:linear-gradient(90deg,var(--violet),#7e22ce);color:#fff;text-decoration:none;font-weight:800}\n.copy{padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:transparent;color:#fff;font-weight:700;cursor:pointer}\nsection.block{padding:64px 0 8px}\nsection.block h2{text-align:center;font-size:clamp(28px,4vw,42px);letter-spacing:-1px;margin:0 0 12px}\nsection.block .lead{text-align:center;color:var(--muted);max-width:680px;margin:0 auto 32px;line-height:1.6}\n.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:17px}\n.card{background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:24px}\n.card .ico{font-size:30px;margin-bottom:13px}.card h3{margin:0 0 8px;font-size:18px}.card p{color:var(--muted);line-height:1.6;margin:0;font-size:14.5px}\n.stepnum{font-size:13px;font-weight:900;letter-spacing:.14em;color:var(--cyan)}\n.plans{display:grid;grid-template-columns:1fr 1fr;gap:18px;max-width:860px;margin:auto}\n.plan{background:var(--panel);border:1px solid var(--line);border-radius:24px;padding:28px;position:relative}\n.plan.pro{border-color:rgba(168,85,247,.7);background:linear-gradient(180deg,rgba(124,58,237,.16),var(--panel));box-shadow:0 24px 60px rgba(124,58,237,.22)}\n.plan .tag{position:absolute;top:-13px;right:22px;background:linear-gradient(90deg,var(--violet2),var(--cyan));color:#fff;font-size:12px;font-weight:900;letter-spacing:.08em;padding:6px 12px;border-radius:99px}\n.plan h3{margin:0;font-size:21px}.price{font-size:42px;font-weight:900;margin:14px 0 4px}.price small{font-size:15px;color:var(--muted);font-weight:600}\n.plan ul{list-style:none;padding:0;margin:20px 0;color:#dcdcec;line-height:2;font-size:14.5px}\n.plan ul li:before{content:"✓ ";color:var(--green);font-weight:900}\n.plan .note{color:var(--muted);font-size:13.5px;line-height:1.55}\n.faq{max-width:820px;margin:auto}\ndetails{border:1px solid var(--line);border-radius:16px;padding:17px 20px;margin-bottom:11px;background:var(--panel)}\nsummary{font-weight:750;cursor:pointer}details p{color:var(--muted);line-height:1.65;margin:11px 0 0;font-size:14.5px}\nfooter{margin-top:72px;border-top:1px solid var(--line);padding:30px 0 44px;color:var(--muted);font-size:13.5px;line-height:1.7}\n.foot{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}\n@media(max-width:760px){.navlinks{display:none}.grid2,.cards,.plans{grid-template-columns:1fr}.studio{padding:19px}.hero{padding-top:34px}.phases{grid-template-columns:repeat(4,1fr)}.phase{font-size:11px}.thumb img{width:96px}}\n:focus-visible{outline:3px solid var(--cyan);outline-offset:2px}.cta,.btn,.dl,.copy,.tab{min-height:48px}.skip{position:absolute;left:-9999px}.skip:focus{left:12px;top:12px;z-index:9;background:#fff;color:#000;padding:10px 14px;border-radius:10px}\n@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}\n</style>\n</head>\n<body>\n<a class="skip" href="#studio">Vai alla creazione clip</a>\n<div class="wrap">\n<nav>\n  <div class="logo">Clip<span>Forge</span><small>SHORTS AUTOMATICI</small></div>\n  <div class="navlinks"><a href="#studio">Crea clip</a><a href="#come">Come funziona</a><a href="#piani">Piani</a><a href="#faq">Domande</a></div>\n  <span class="badge"><span class="dot"></span> Server gratuito attivo</span>\n</nav>\n\n<header class="hero">\n  <span class="badge">⚡ Momenti forti · Facecam automatica · Karaoke parola per parola</span>\n  <h1>Da un video lungo a <em>Short pronti</em> da pubblicare.</h1>\n  <p>Incolla un link YouTube oppure carica un file. ClipForge analizza l\'audio, trova i momenti con più energia, inquadra lo streamer e brucia i sottotitoli karaoke: le clip compaiono una alla volta, appena pronte.</p>\n  <div class="pills"><span class="pill">Nessun limite di durata</span><span class="pill">Tutte le clip trovate</span><span class="pill">Verticale 9:16</span><span class="pill">Hook max 4 parole</span><span class="pill">Titoli suggeriti</span></div>\n</header>\n\n<main class="studio" id="studio">\n  <h2>Crea le tue clip</h2>\n  <p class="sub">Due modi per iniziare. Con il link hai anche i sottotitoli karaoke; con il file caricato il download non può essere bloccato da YouTube.</p>\n  <div id="server" class="server">⏳ Controllo server…</div>\n\n  <div class="tabs" role="tablist">\n    <button class="tab active" id="tab-link" type="button" role="tab" aria-selected="true">🔗 Link YouTube</button>\n    <button class="tab" id="tab-file" type="button" role="tab" aria-selected="false">📁 Carica file video</button>\n  </div>\n\n  <div id="pane-link">\n    <label for="url">Link YouTube</label>\n    <input id="url" type="url" inputmode="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off">\n    <div class="thumb" id="thumb"><img id="thumbimg" alt="Anteprima video"><div class="meta"><b>Video riconosciuto</b><br><span id="thumbmeta"></span></div></div>\n  </div>\n\n  <div id="pane-file" style="display:none">\n    <label>File video</label>\n    <div class="drop" id="drop"><b>Trascina qui il video</b><br>oppure tocca per sceglierlo · MP4, WebM, MKV, MOV<br><span id="filename"></span><input id="file" type="file" accept="video/mp4,video/webm,video/x-matroska,video/quicktime,.mkv,.mov,.m4v"></div>\n    <p class="meta" style="margin-top:9px">Nota onesta: con il file caricato non ci sono sottotitoli karaoke, perché mancano i sottotitoli YouTube.</p>\n  </div>\n\n  <div class="grid2">\n    <div><label for="layout">Layout clip</label><select id="layout">\n      <option value="split" selected>Streamer sopra (facecam automatica) / gameplay sotto</option>\n      <option value="blur">Video intero con sfondo sfocato</option>\n      <option value="crop">Riempimento verticale</option></select></div>\n    <div><label for="sublang">Lingua sottotitoli karaoke</label><select id="sublang">\n      <option value="it" selected>Italiano (tradotti dall\'inglese)</option>\n      <option value="en">Inglese (originali)</option>\n      <option value="auto">Automatico (originale se disponibile)</option></select></div>\n  </div>\n\n  <label class="check"><input id="rights" type="checkbox"><span>Confermo che il video è mio oppure ho il permesso di usarlo. Clip di streamer altrui possono avere problemi di copyright e monetizzazione.</span></label>\n  <button class="cta" id="go" type="button">✨ Crea le clip</button>\n\n  <div class="progress" id="progress">\n    <div class="phases">\n      <div class="phase" data-phase="download"><i>⬇</i>Download</div>\n      <div class="phase" data-phase="analyze"><i>🎧</i>Analisi</div>\n      <div class="phase" data-phase="facecam"><i>🎥</i>Facecam</div>\n      <div class="phase" data-phase="render"><i>🎬</i>Rendering</div>\n    </div>\n    <div class="bar" role="progressbar" aria-label="Avanzamento lavoro" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="barwrap"><i id="bar"></i></div>\n    <div class="status" id="status" role="status" aria-live="polite"></div>\n  </div>\n</main>\n\n<div class="results-head" id="results-head">\n  <h2 id="rt">Le tue clip</h2>\n  <div class="actions">\n    <select id="sort" aria-label="Ordina clip"><option value="score">Ordina: punteggio</option><option value="time">Ordina: momento nel video</option></select>\n    <a class="btn primary" id="zip" href="#" download style="display:none">⬇ Scarica tutte (ZIP)</a>\n  </div>\n</div>\n<div id="results" class="grid"></div>\n\n<section class="block" id="come">\n  <h2>Come funziona</h2>\n  <p class="lead">Nessuna installazione, nessuna configurazione: il lavoro pesante lo fa il server.</p>\n  <div class="cards">\n    <div class="card"><div class="stepnum">PASSO 1</div><div class="ico">🔗</div><h3>Incolla o carica</h3><p>Link YouTube per avere anche il karaoke, oppure file video se YouTube blocca il download dal server.</p></div>\n    <div class="card"><div class="stepnum">PASSO 2</div><div class="ico">🧠</div><h3>Trova i momenti forti</h3><p>Picchi di reazione, salti di energia, contrasto con il contesto e densità del parlato: ogni clip ha uno score e il motivo della scelta.</p></div>\n    <div class="card"><div class="stepnum">PASSO 3</div><div class="ico">📱</div><h3>Scarica gli Short</h3><p>Clip verticali 720×1280 con streamer inquadrato automaticamente, sottotitoli fissi in basso e titoli hook pronti da copiare.</p></div>\n  </div>\n</section>\n\n<section class="block">\n  <h2>Perché ClipForge</h2>\n  <p class="lead">Pensato per chi clippa streaming e vuole pubblicare in fretta, senza montare a mano.</p>\n  <div class="cards">\n    <div class="card"><div class="ico">🎥</div><h3>Facecam tracker</h3><p>Ogni streamer mette la facecam dove vuole: ClipForge la cerca da solo nel video e mette la reazione vera nella parte superiore.</p></div>\n    <div class="card"><div class="ico">🎤</div><h3>Karaoke che trattiene</h3><p>Massimo 4 parole per blocco, posizione fissa, parola pronunciata evidenziata: cambio rapido per più hook fin dal primo secondo.</p></div>\n    <div class="card"><div class="ico">⚡</div><h3>Clip progressive</h3><p>Non aspetti la fine di tutto: la prima clip compare appena è pronta e la puoi già guardare e scaricare.</p></div>\n  </div>\n</section>\n\n<section class="block" id="piani">\n  <h2>Piani</h2>\n  <p class="lead">Oggi ClipForge è gratuito in fase di prova. Il Premium arriverà con il lancio commerciale: niente pagamenti finti, qui vedi solo cosa conterrà.</p>\n  <div class="plans">\n    <div class="plan"><h3>Free</h3><div class="price">€0</div><p class="note">Per provare e clippare i tuoi video.</p>\n      <ul><li>Link YouTube e upload file</li><li>Tutte le clip dei momenti forti</li><li>Facecam automatica e karaoke</li><li>Server gratuito (può essere lento)</li></ul>\n      <a class="btn" href="#studio">Inizia gratis</a></div>\n    <div class="plan pro"><span class="tag">IN ARRIVO</span><h3>Premium</h3><div class="price">Presto</div><p class="note">Per chi pubblica ogni giorno e vuole velocità vera.</p>\n      <ul><li>Server veloce, niente attese lunghe</li><li>Download affidabile senza blocchi</li><li>Priorità in coda</li><li>Pubblicazione e programmazione (roadmap)</li></ul>\n      <p class="note">Il Premium non è ancora acquistabile: verrà attivato con pagamenti veri e un maggiorenne responsabile.</p></div>\n  </div>\n</section>\n\n<section class="block" id="faq">\n  <h2>Domande frequenti</h2>\n  <p class="lead">Le risposte oneste, senza promesse impossibili.</p>\n  <div class="faq">\n    <details><summary>Funziona con qualsiasi video?</summary><p>Con i video pubblici normali sì, quando YouTube non blocca l\'indirizzo del server. Video privati, con restrizioni di età/regione, rimossi o live in corso possono essere impossibili da scaricare per chiunque: in quel caso carica il file video, che funziona sempre.</p></details>\n    <details><summary>Quanto ci mette?</summary><p>Dipende da durata e numero di clip. Sul server gratuito un video lungo può richiedere molto tempo, ma le clip compaiono una alla volta appena pronte: scaricale subito, perché sul server gratuito restano circa 24 ore.</p></details>\n    <details><summary>Posso pubblicare clip di altri streamer?</summary><p>Solo con permesso o con una trasformazione reale del contenuto. Altrimenti rischi reclami copyright, contenuti riutilizzati e niente monetizzazione.</p></details>\n    <details><summary>Se chiudo la pagina perdo il lavoro?</summary><p>No: riaprendo ClipForge sullo stesso dispositivo, il lavoro in corso viene recuperato automaticamente finché il server non si riavvia.</p></details>\n  </div>\n</section>\n\n<footer><div class="foot">\n  <div><b style="color:#fff">ClipForge</b> — clip automatiche da streaming.<br>Usa solo video tuoi o con permesso del proprietario.</div>\n  <div>Server gratuito di prova · Clip disponibili circa 24 ore<br>Premium, live e pubblicazione automatica: roadmap, non ancora attivi.</div>\n</div></footer>\n</div>\n\n<script>\nconst $=i=>document.getElementById(i);\nconst fmt=s=>{s=Math.max(0,Math.round(s||0));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+":":"")+String(m).padStart(2,"0")+":"+String(x).padStart(2,"0")};\nconst esc=s=>String(s??"").replace(/[&<>"\']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",\'"\':"&quot;","\'":"&#39;"}[c]));\nlet mode="link",timer=null,started=0,currentJob=null,allClips=[],pollFails=0,lastClipSig="";\nfunction setMode(m){mode=m;$("tab-link").classList.toggle("active",m==="link");$("tab-file").classList.toggle("active",m==="file");$("tab-link").setAttribute("aria-selected",m==="link");$("tab-file").setAttribute("aria-selected",m==="file");$("pane-link").style.display=m==="link"?"block":"none";$("pane-file").style.display=m==="file"?"block":"none"}\n$("tab-link").onclick=()=>setMode("link");$("tab-file").onclick=()=>setMode("file");\nconst drop=$("drop"),fileInput=$("file");\ndrop.onclick=()=>fileInput.click();\n["dragover","dragenter"].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.add("over")}));\n["dragleave","drop"].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.remove("over")}));\ndrop.addEventListener("drop",ev=>{const f=ev.dataTransfer.files[0];if(f){fileInput.files=ev.dataTransfer.files;showFile()}});\nfileInput.onchange=showFile;\nfunction showFile(){const f=fileInput.files[0];$("filename").textContent=f?("✓ "+f.name+" ("+Math.round(f.size/1048576)+" MB)"):""}\nfunction videoId(url){const m=String(url).match(/(?:youtube\\.com\\/(?:watch\\?v=|shorts\\/|live\\/|embed\\/)|youtu\\.be\\/)([A-Za-z0-9_-]{11})/);return m?m[1]:null}\n$("url").addEventListener("input",()=>{const id=videoId($("url").value);if(id){$("thumb").style.display="flex";$("thumbimg").src="https://i.ytimg.com/vi/"+id+"/hqdefault.jpg";$("thumbmeta").textContent="ID video: "+id+" · layout e lingua si scelgono qui sotto."}else $("thumb").style.display="none"});\nasync function check(){try{const r=await fetch("/health",{cache:"no-store"}),d=await r.json();if(!r.ok||!d.ok)throw Error("HTTP "+r.status);\n$("server").className="server ok";$("server").textContent="✅ Server collegato e pronto · versione "+(d.version||"")+" · nessun limite di durata"}\ncatch(e){$("server").className="server err";$("server").textContent="❌ Server non raggiungibile. Se si sta svegliando dal piano gratuito può servire circa un minuto: ricarica la pagina."}}\ncheck();\nfunction phaseFor(j){const m=(j.message||"").toLowerCase();\nif(j.status==="done")return 4;if(j.status==="rendering")return 3;\nif(m.includes("facecam"))return 2;if(j.status==="analyzing")return 1;return 0}\nfunction paintPhases(j){const p=phaseFor(j);document.querySelectorAll(".phase").forEach((el,i)=>{el.classList.toggle("done",i<p);el.classList.toggle("active",i===p&&j.status!=="done")})}\nfunction st(t,c){$("progress").style.display="block";const e=$("status");e.className="status "+(c||"");e.textContent=t}\nfunction prog(p){$("progress").style.display="block";const v=Math.max(0,Math.min(100,p||0));$("bar").style.width=v+"%";$("barwrap").setAttribute("aria-valuenow",Math.round(v))}\nfunction skeletons(n){$("results-head").style.display="flex";$("rt").textContent="Sto creando le tue clip…";\n$("results").innerHTML=Array.from({length:n||3},()=>\'<div class="clip"><div class="skel"></div><div class="meta" style="margin-top:12px">Rendering in corso…</div></div>\').join("")}\nfunction clipCard(c,i){const rs=Array.isArray(c.reasons)?c.reasons.join(" · "):"";\nconst title=c.title||("Momento forte #"+(i+1));\nreturn \'<article class="clip"><video controls preload="none" playsinline \'+(c.poster_url?\'poster="\'+esc(c.poster_url)+\'" \':\'\')+\'src="\'+esc(c.download_url)+\'?inline=1"></video>\'\n+\'<div class="score-row"><div class="score">Punteggio <span>\'+esc(c.score)+\'</span></div>\'+(i===0?\'<span class="rank">TOP CLIP</span>\':"")+\'</div>\'\n+\'<h3>\'+esc(title)+\'</h3>\'\n+\'<div class="meta">Momento forte a \'+fmt(c.peak_time)+\' · clip \'+fmt(c.start)+\'–\'+fmt(c.end)+\' · \'+Math.round(c.duration||0)+\'s\'\n+(c.subtitles_burned?\'<br>🎤 Sottotitoli karaoke inclusi\'+(c.subtitles_lang?" ("+esc(String(c.subtitles_lang).toUpperCase())+")":"")+(c.subtitles_fallback?" — lingua di riserva":""):"")\n+(c.facecam_detected?\'<br>🎥 Facecam trovata automaticamente\':(c.layout_used==="blur"&&c.facecam_detected===false?\'<br>Facecam non trovata: layout sfocato\':""))\n+(rs?\'<br>\'+esc(rs):"")+\'</div>\'\n+(c.hashtags?\'<div class="tags">\'+esc(c.hashtags)+\'</div>\':"")\n+\'<div class="row"><a class="dl" href="\'+esc(c.download_url)+\'" download>Scarica MP4</a>\'\n+\'<button class="copy" type="button" data-copy="\'+esc(title+(c.hashtags?" "+c.hashtags:""))+\'">Copia titolo</button></div></article>\'}\nfunction renderClips(){const sorted=[...allClips].sort((a,b)=>$("sort").value==="time"?(a.peak_time-b.peak_time):(b.score-a.score));\n$("results").innerHTML=sorted.map(clipCard).join("");\ndocument.querySelectorAll("[data-copy]").forEach(b=>b.onclick=async()=>{try{await navigator.clipboard.writeText(b.dataset.copy);b.textContent="Copiato ✓"}catch(e){b.textContent="Copia non riuscita"}setTimeout(()=>b.textContent="Copia titolo",1800)})}\n$("sort").onchange=renderClips;\nfunction show(j,partial){allClips=j.clips||[];$("results-head").style.display="flex";\n$("rt").textContent=partial?allClips.length+" clip già pronte (altre in arrivo…)":allClips.length+" clip trovate";\n$("zip").href="/api/jobs/"+j.id+"/download.zip";$("zip").style.display=allClips.length?"inline-block":"none";\nconst sig=allClips.map(c=>c.filename||c.download_url).join("|");if(sig!==lastClipSig){lastClipSig=sig;renderClips()}}\nfunction finishBtn(){$("go").disabled=false;$("go").textContent="✨ Crea le clip"}\nasync function poll(id){try{const r=await fetch("/api/jobs/"+id,{cache:"no-store"}),d=await r.json();\nif(r.status===404){clearInterval(timer);finishBtn();localStorage.removeItem("clipforge_job");\nst("⚠️ Il server gratuito si è riavviato e questo lavoro è andato perso. Rimetti il video: le clip già scaricate restano sul tuo dispositivo.","err");return}\nif(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status));\npollFails=0;const j=d.job,el=Math.round((Date.now()-started)/1000);prog(j.progress);paintPhases(j);\nif(j.clips&&j.clips.length)show(j,j.status!=="done");\nif(j.status==="done"){clearInterval(timer);finishBtn();prog(100);\nst("✅ Fatto: "+j.clips.length+" clip pronte"+(j.locked_clips?" · 🔒 altre "+j.locked_clips+" clip trovate oltre il limite del piano: Creator le sblocca tutte":"")+". Scaricale ora: sul server gratuito restano circa 24 ore.","ok");\n$("results-head").scrollIntoView({behavior:"smooth"});return}\nif(j.status==="error"){clearInterval(timer);finishBtn();localStorage.removeItem("clipforge_job");st("❌ "+(j.error||j.message),"err");return}\nst("⏳ "+j.message+" · "+j.progress+"% · tempo trascorso "+fmt(el)+"\\nPuoi lasciare la pagina aperta: le clip pronte compaiono qui sotto e puoi scaricarle subito.")}\ncatch(e){pollFails++;st("⚠️ Connessione momentaneamente persa. Riprovo automaticamente… ("+pollFails+")")}}\nfunction startPolling(id,createdAt){currentJob=id;started=createdAt||Date.now();\nlocalStorage.setItem("clipforge_job",JSON.stringify({id:id,started:started}));\nclearInterval(timer);timer=setInterval(()=>poll(id),3000);poll(id)}\n$("go").onclick=async()=>{const url=$("url").value.trim();const file=fileInput.files[0];\nif(mode==="link"&&!videoId(url))return st("Incolla un link YouTube valido, oppure passa alla scheda Carica file.","err");\nif(mode==="file"&&!file)return st("Scegli o trascina un file video.","err");\nif(!$("rights").checked)return st("Conferma che il video è tuo o che hai il permesso di usarlo.","err");\n$("go").disabled=true;$("go").textContent="Lavoro in corso…";allClips=[];lastClipSig="";skeletons(3);prog(2);paintPhases({status:"downloading",message:""});\ntry{let d;\nif(mode==="file"){st("Carico il file sul server… 0%");d=await new Promise((res,rej)=>{const x=new XMLHttpRequest();\nx.open("POST","/api/jobs/upload?layout="+encodeURIComponent($("layout").value)+"&sublang="+encodeURIComponent($("sublang").value)+"&rights=1&filename="+encodeURIComponent(file.name));\nx.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(100*e.loaded/e.total);prog(Math.max(2,p/3));st("Carico il file sul server… "+p+"%")}};\nx.onload=()=>{try{const j=JSON.parse(x.responseText);if(x.status>=200&&x.status<300&&j.ok)res(j);else rej(Error(j.error||("HTTP "+x.status)))}catch(e){rej(Error("HTTP "+x.status))}};\nx.onerror=()=>rej(Error("Connessione persa durante il caricamento del file."));x.send(file)})}\nelse{st("Invio il link al server…");const r=await fetch("/api/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:url,rights_confirmed:true,layout:$("layout").value,sub_lang:$("sublang").value})});\nd=await r.json();if(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status))}\nst("⏳ Lavoro avviato. Scarico e analizzo il video…");startPolling(d.job.id)}\ncatch(e){finishBtn();$("results").innerHTML="";$("results-head").style.display="none";st("❌ "+e.message,"err")}};\n// Recupero lavoro dopo chiusura/ricarica pagina (stesso dispositivo).\ntry{const saved=JSON.parse(localStorage.getItem("clipforge_job")||"null");\nif(saved&&saved.id&&Date.now()-saved.started<24*3600*1000){$("go").disabled=true;$("go").textContent="Lavoro in corso…";skeletons(3);st("↩️ Ho ritrovato il tuo lavoro: controllo a che punto è…");startPolling(saved.id,saved.started)}\nelse localStorage.removeItem("clipforge_job")}catch(e){}\n</script>\n</body>\n</html>\n'
-
-# --- V12: sezione Calendario iniettata nella pagina (stessa origine) -------
-_CAL_CSS = """
-.cal{display:none;margin-top:34px;background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.02));border:1px solid var(--line);border-radius:28px;padding:26px;box-shadow:0 30px 80px rgba(0,0,0,.45)}
-.cal h2{margin:0 0 4px;font-size:28px;letter-spacing:-.6px}.cal .sub{color:var(--muted);line-height:1.55;margin:0 0 18px}
-.cal-controls{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:14px}
-.cal-controls label{margin:0 0 6px}
-.cal input[type=text],.cal input[type=date],.cal input[type=time]{width:100%;padding:12px 13px;border-radius:12px;border:1px solid var(--line);background:#0b0b16;color:#fff;font-size:15px;outline:none;color-scheme:dark}
-.cal input:focus{border-color:var(--violet2);box-shadow:0 0 0 4px rgba(124,58,237,.22)}
-.cal-actions{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0 6px}
-.cal-msg{color:var(--muted);font-size:14px;min-height:20px;margin:8px 0}
-.cal-row{display:grid;grid-template-columns:64px 1fr;gap:14px;border:1px solid var(--line);border-radius:18px;padding:14px;margin-top:12px;background:rgba(0,0,0,.25)}
-.cal-row.done{opacity:.62;border-color:rgba(52,211,153,.5)}
-.cal-row img{width:64px;aspect-ratio:9/16;object-fit:cover;border-radius:10px;background:#000}
-.cal-fields{display:grid;grid-template-columns:2fr 1fr;gap:10px}
-.cal-fields .wide{grid-column:1/-1}
-.cal-when{display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:end}
-.cal-row .meta{margin-top:8px}
-.cal-check{display:flex;gap:8px;align-items:center;font-weight:700;cursor:pointer;min-height:48px}
-.cal-check input{width:20px;height:20px;accent-color:var(--green)}
-.cal-links{display:flex;gap:9px;flex-wrap:wrap;margin-top:10px}
-.checklist{margin-top:22px;border:1px solid var(--line);border-radius:18px;padding:18px;background:rgba(0,0,0,.25)}
-.checklist h3{margin:0 0 10px}.checklist label{display:flex;gap:10px;align-items:flex-start;font-weight:500;color:#dcdcec;line-height:1.5;margin:9px 0;cursor:pointer}
-.checklist input{width:20px;height:20px;flex:none;accent-color:var(--violet);margin-top:1px}
-@media(max-width:760px){.cal{padding:19px}.cal-controls{grid-template-columns:1fr 1fr}.cal-fields,.cal-when{grid-template-columns:1fr}.cal-row{grid-template-columns:48px 1fr}.cal-row img{width:48px}}
-"""
-
-_CAL_HTML = """
-<section class="cal" id="calendario" aria-labelledby="cal-title">
-  <h2 id="cal-title">📅 Calendario pubblicazioni</h2>
-  <p class="sub">ClipForge mette le clip migliori per prime e le distribuisce nei prossimi giorni, la sera (ora italiana). Puoi cambiare data, ora, titolo e hashtag: il piano si salva da solo su questo dispositivo e sul server.</p>
-  <div class="cal-controls">
-    <div><label for="cal-perday">Clip al giorno</label>
-      <select id="cal-perday"><option value="1">1 al giorno</option><option value="2" selected>2 al giorno</option><option value="3">3 al giorno</option></select></div>
-    <div><label for="cal-start">Si parte da</label><input type="date" id="cal-start"></div>
-    <div><label for="cal-time1">Primo orario</label><input type="time" id="cal-time1" value="18:30"></div>
-    <div><label for="cal-time2">Secondo orario</label><input type="time" id="cal-time2" value="21:00"></div>
-  </div>
-  <div class="cal-actions">
-    <button class="btn primary" id="cal-auto" type="button">✨ Ricalcola automatico (migliori prime)</button>
-    <button class="btn" id="cal-ics" type="button">⬇ Calendario .ics (promemoria)</button>
-    <button class="btn" id="cal-csv" type="button">⬇ Piano CSV</button>
-    <a class="btn" href="https://studio.youtube.com/" target="_blank" rel="noopener">▶ Apri YouTube Studio</a>
-  </div>
-  <div class="cal-msg" id="cal-msg" role="status" aria-live="polite"></div>
-  <div id="cal-list"></div>
-  <div class="checklist">
-    <h3>✅ Checklist pubblicazione (onesta)</h3>
-    <p class="meta">La pubblicazione automatica non è ancora attiva: richiede l'accesso ufficiale Google (OAuth) e l'approvazione del canale. Per ora ClipForge prepara tutto e tu carichi in un minuto da YouTube Studio, dove puoi anche programmare data e ora.</p>
-    <label><input type="checkbox" data-check="dl"> Scarica la clip MP4 (o tutte in ZIP) prima che scada dal server gratuito</label>
-    <label><input type="checkbox" data-check="copy"> Copia titolo + hashtag dal piano qui sopra</label>
-    <label><input type="checkbox" data-check="studio"> Apri YouTube Studio → Crea → Carica video e scegli la clip</label>
-    <label><input type="checkbox" data-check="paste"> Incolla titolo e hashtag, controlla anteprima e sottotitoli</label>
-    <label><input type="checkbox" data-check="sched"> In Studio scegli “Programma” con la data e l'ora del piano</label>
-    <label><input type="checkbox" data-check="mark"> Torna qui e segna la clip come pubblicata</label>
-  </div>
-</section>
-"""
-
-_CAL_JS = r"""
-// --- V12 calendario pubblicazioni ---
-let calPlan=[],calJob=null,calSig="",calSaveTimer=null;
-const calKey=()=>"clipforge_plan_"+(calJob||"");
-function calTomorrow(){const d=new Date(Date.now()+864e5);
-try{return new Intl.DateTimeFormat("en-CA",{timeZone:"Europe/Rome"}).format(d)}catch(e){return d.toISOString().slice(0,10)}}
-function calAddDays(iso,n){const d=new Date(iso+"T12:00:00Z");d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10)}
-function calSlots(){const per=parseInt($("cal-perday").value||"2",10);
-const t=[$("cal-time1").value||"18:30",$("cal-time2").value||"21:00","13:00"].filter(x=>/^\d{2}:\d{2}$/.test(x));
-const slots=t.slice(0,per);while(slots.length<per)slots.push(slots[slots.length-1]||"18:30");return slots.sort()}
-function calAuto(saved){const per=Math.max(1,parseInt($("cal-perday").value||"2",10)),slots=calSlots();
-const start=$("cal-start").value||calTomorrow();
-const old={};(saved||calPlan||[]).forEach(e=>old[e.filename]=e);
-const sorted=[...allClips].sort((a,b)=>((b.score_raw??b.score)||0)-((a.score_raw??a.score)||0)||(a.peak_time||0)-(b.peak_time||0));
-calPlan=sorted.map((c,i)=>{const e=old[c.filename]||{};return{filename:c.filename,
-date:calAddDays(start,Math.floor(i/per)),time:slots[i%per],
-title:e.title||c.title||("Momento forte #"+(i+1)),hashtags:e.hashtags??(c.hashtags||""),
-score:c.score||0,published:!!e.published,poster_url:c.poster_url||null,download_url:c.download_url}});
-calRender();calSave(true)}
-function calMerge(saved){const by={};(saved||[]).forEach(e=>by[e.filename]=e);
-const missing=allClips.filter(c=>!by[c.filename]);
-// V15: le clip arrivano una alla volta. Un piano salvato parziale non
-// deve assegnare a tutte le nuove la stessa data: ricalcola le date
-// secondo clip/giorno, conservando titoli/pubblicata gia' modificati.
-if(!saved||!saved.length||missing.length){calAuto(saved||[]);return}
-calPlan=allClips.map(c=>{const e=by[c.filename]||{};
-return{filename:c.filename,date:e.date||calTomorrow(),time:e.time||"18:30",
-title:e.title||c.title||"",hashtags:e.hashtags??(c.hashtags||""),score:c.score||0,
-published:!!e.published,poster_url:c.poster_url||null,download_url:c.download_url}})
-.sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time)||b.score-a.score);
-calRender()}
-function calRender(){$("calendario").style.display=calPlan.length?"block":"none";
-$("cal-list").innerHTML=calPlan.map((e,i)=>
-'<article class="cal-row'+(e.published?" done":"")+'">'
-+(e.poster_url?'<img alt="" src="'+esc(e.poster_url)+'">':'<img alt="">')
-+'<div><div class="cal-fields">'
-+'<div class="wide"><label for="ct'+i+'">Titolo · punteggio '+esc(e.score)+'/100</label>'
-+'<input type="text" id="ct'+i+'" maxlength="120" data-f="title" data-i="'+i+'" value="'+esc(e.title)+'"></div>'
-+'<div class="wide"><label for="ch'+i+'">Hashtag</label>'
-+'<input type="text" id="ch'+i+'" maxlength="300" data-f="hashtags" data-i="'+i+'" value="'+esc(e.hashtags)+'"></div>'
-+'</div><div class="cal-when">'
-+'<div><label for="cd'+i+'">Data</label><input type="date" id="cd'+i+'" data-f="date" data-i="'+i+'" value="'+esc(e.date)+'"></div>'
-+'<div><label for="co'+i+'">Ora (Italia)</label><input type="time" id="co'+i+'" data-f="time" data-i="'+i+'" value="'+esc(e.time)+'"></div>'
-+'<label class="cal-check"><input type="checkbox" data-f="published" data-i="'+i+'"'+(e.published?" checked":"")+'> Pubblicata</label>'
-+'</div><div class="cal-links">'
-+'<button class="copy" type="button" data-calcopy="'+i+'">Copia titolo + hashtag</button>'
-+'<a class="btn" href="'+esc(e.download_url)+'" download>Scarica MP4</a>'
-+'<a class="btn" href="https://studio.youtube.com/" target="_blank" rel="noopener">YouTube Studio</a>'
-+'</div></div></article>').join("");
-document.querySelectorAll("#cal-list [data-f]").forEach(el=>el.addEventListener("change",()=>{
-const e=calPlan[+el.dataset.i];if(!e)return;
-e[el.dataset.f]=el.type==="checkbox"?el.checked:el.value;calSave();calRender()}));
-document.querySelectorAll("[data-calcopy]").forEach(b=>b.onclick=async()=>{
-const e=calPlan[+b.dataset.calcopy];
-try{await navigator.clipboard.writeText((e.title+" "+e.hashtags).trim());b.textContent="Copiato ✓"}
-catch(err){b.textContent="Copia non riuscita"}
-setTimeout(()=>b.textContent="Copia titolo + hashtag",1800)})}
-async function calSave(now){if(!calJob)return;
-try{localStorage.setItem(calKey(),JSON.stringify(calPlan))}catch(e){}
-clearTimeout(calSaveTimer);
-const send=async()=>{try{const r=await fetch("/api/jobs/"+calJob+"/schedule",
-{method:"POST",headers:{"Content-Type":"application/json"},
-body:JSON.stringify({schedule:calPlan})});
-$("cal-msg").textContent=r.ok?"✓ Piano salvato. Scarica le clip: sul server gratuito restano circa 24 ore."
-:"Piano salvato su questo dispositivo (server non raggiungibile)."}
-catch(e){$("cal-msg").textContent="Piano salvato su questo dispositivo."}};
-if(now)send();else calSaveTimer=setTimeout(send,700)}
-async function calInit(){if(!currentJob||!allClips.length)return;
-const sig=currentJob+"|"+allClips.map(c=>c.filename).join("|");
-if(sig===calSig)return;calSig=sig;calJob=currentJob;
-if(!$("cal-start").value)$("cal-start").value=calTomorrow();
-let saved=null;
-try{saved=JSON.parse(localStorage.getItem(calKey())||"null")}catch(e){}
-if(!saved){try{const r=await fetch("/api/jobs/"+calJob+"/schedule",{cache:"no-store"});
-const d=await r.json();if(r.ok&&d.ok)saved=d.schedule}catch(e){}}
-calMerge(saved)}
-$("cal-auto").onclick=()=>calAuto();
-["cal-perday","cal-start","cal-time1","cal-time2"].forEach(id=>$(id).addEventListener("change",()=>{if(calPlan.length)calAuto()}));
-async function calExport(ext){await calSave(true);
-window.location.href="/api/jobs/"+calJob+"/schedule."+ext}
-$("cal-ics").onclick=()=>calExport("ics");
-$("cal-csv").onclick=()=>calExport("csv");
-document.querySelectorAll("[data-check]").forEach(c=>{
-try{c.checked=localStorage.getItem("clipforge_check_"+c.dataset.check)==="1"}catch(e){}
-c.onchange=()=>{try{localStorage.setItem("clipforge_check_"+c.dataset.check,c.checked?"1":"0")}catch(e){}}});
-setInterval(calInit,1000);
-"""
-
-INDEX_HTML = (
-    INDEX_HTML
-    .replace("</style>", _CAL_CSS + "</style>", 1)
-    .replace('<a href="#come">Come funziona</a>',
-             '<a href="#calendario">Calendario</a><a href="#come">Come funziona</a>', 1)
-    .replace('<span class="pill">Titoli suggeriti</span>',
-             '<span class="pill">Titoli suggeriti</span><span class="pill">Calendario pubblicazioni</span>', 1)
-    .replace('<div id="results" class="grid"></div>',
-             '<div id="results" class="grid"></div>' + _CAL_HTML, 1)
-    .replace("<li>Pubblicazione e programmazione (roadmap)</li>",
-             "<li>Pubblicazione automatica YouTube (roadmap OAuth)</li>", 1)
-    .replace("Premium, live e pubblicazione automatica: roadmap, non ancora attivi.",
-             "Calendario pubblicazioni attivo · Premium, live e pubblicazione automatica: roadmap.", 1)
-    .replace("</script>", _CAL_JS + "</script>", 1)
-)
-
-
-# --- V13 premium: crediti, piani, marketing etico (same-origin) ----------
-_V14_CSS = """
-.credits{display:flex;gap:12px;flex-wrap:wrap;align-items:center;justify-content:space-between;border:1px solid var(--line);border-radius:16px;padding:13px 15px;background:rgba(124,58,237,.10);margin-bottom:16px;font-size:14.5px}
-.credits b{font-size:17px}.credits .bar2{flex:1;min-width:140px;height:10px;background:#20203a;border-radius:99px;overflow:hidden}
-.credits .bar2 i{display:block;height:100%;background:linear-gradient(90deg,var(--violet),var(--cyan))}
-.credits.low{border-color:rgba(250,204,21,.6);background:rgba(250,204,21,.08)}
-.estimate{color:var(--muted);font-size:14px;margin-top:10px;line-height:1.55}
-.plans3{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;max-width:1080px;margin:auto}
-.compare{max-width:860px;margin:28px auto 0;overflow-x:auto}
-.compare table{width:100%;border-collapse:collapse;font-size:14.5px}
-.compare th,.compare td{padding:11px 13px;border-bottom:1px solid var(--line);text-align:left}
-.compare th{color:#fff}.compare td{color:#dcdcec}
-.wait{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:18px}
-.wait input{flex:1;min-width:230px;max-width:380px;padding:14px 15px;border-radius:13px;border:1px solid var(--line);background:#0b0b16;color:#fff;font-size:15px}
-.ownerbox{margin-top:16px;color:var(--muted);font-size:13.5px}
-.ownerbox input{padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:#0b0b16;color:#fff;margin-right:8px}
-.modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:50;align-items:center;justify-content:center;padding:18px}
-.modal.open{display:flex}.modal .box{max-width:520px;background:var(--panel);border:1px solid rgba(168,85,247,.65);border-radius:24px;padding:28px;box-shadow:0 30px 80px rgba(0,0,0,.6)}
-.modal h3{margin:0 0 10px;font-size:25px}.modal p{color:var(--muted);line-height:1.65}
-@media(max-width:900px){.plans3{grid-template-columns:1fr}}
-"""
-
-_V14_HTML = """
-<div class="modal" id="upsell" role="dialog" aria-modal="true" aria-labelledby="upsell-title">
- <div class="box"><h3 id="upsell-title">🚀 Continua senza fermarti</h3>
- <p id="upsell-text"></p>
- <p><b>Creator €9/mese</b>: 300 crediti/mese, fino a 30 clip per video e 60 clip al mese, ZIP, calendario completo, titoli avanzati e priorità.<br>
- <b>Pro €19/mese</b>: 900 crediti/mese, fino a 100 clip per video e 200 al mese, storico 30 giorni.</p>
- <p class="meta">Pagamenti non ancora attivi: nessun addebito finto. Entra in lista d'attesa qui sotto, nella sezione Piani.</p>
- <div class="cal-actions"><a class="btn primary" href="#piani" id="upsell-go">Vedi i piani</a>
- <button class="btn" type="button" id="upsell-close">Chiudi</button></div></div>
-</div>
-"""
-
-_V14_JS = r"""
-// --- V14 crediti / piani / owner ---
-(function(){
-let cid=localStorage.getItem("clipforge_id");
-if(!cid){cid=(crypto.randomUUID?crypto.randomUUID():"id-"+Date.now()+"-"+Math.random().toString(16).slice(2));localStorage.setItem("clipforge_id",cid)}
-document.cookie="cf_id="+encodeURIComponent(cid)+"; path=/; max-age=31536000; SameSite=Lax";
-const ownerKey=()=>localStorage.getItem("clipforge_owner")||"";
-const origFetch=window.fetch.bind(window);
-window.fetch=async function(u,o){o=o||{};const url=String(u);
-if(url.startsWith("/api/")){o.headers=Object.assign({},o.headers||{},{"X-ClipForge-Id":cid});
-const k=ownerKey();if(k)o.headers["X-Owner-Key"]=k}
-const r=await origFetch(u,o);
-if(r.status===402){try{const d=await r.clone().json();showUpsell(d.error)}catch(e){}}
-return r};
-const origOpen=XMLHttpRequest.prototype.open,origSend=XMLHttpRequest.prototype.send;
-XMLHttpRequest.prototype.open=function(m,u){this._cfUrl=String(u);return origOpen.apply(this,arguments)};
-XMLHttpRequest.prototype.send=function(b){if((this._cfUrl||"").startsWith("/api/")){
-try{this.setRequestHeader("X-ClipForge-Id",cid);const k=ownerKey();if(k)this.setRequestHeader("X-Owner-Key",k)}catch(e){}}
-return origSend.call(this,b)};
-function showUpsell(msg){const t=$("upsell-text"),m=$("upsell");if(!t||!m)return;
-t.textContent=msg||"Hai raggiunto un limite del piano Free.";m.classList.add("open")}
-window.showUpsell=showUpsell;
-if($("upsell-close"))$("upsell-close").onclick=()=>$("upsell").classList.remove("open");
-if($("upsell-go"))$("upsell-go").onclick=()=>$("upsell").classList.remove("open");
-// Barra crediti nello studio
-const bar=document.createElement("div");bar.className="credits";bar.id="credits";
-bar.innerHTML="⏳ Carico i tuoi crediti…";
-$("server").after(bar);
-const est=document.createElement("div");est.className="estimate";est.id="estimate";
-$("go").after(est);
-async function loadAccount(){try{const r=await fetch("/api/account",{cache:"no-store"});
-const d=await r.json();const a=d.account;window._account=a;
-if(a.owner){bar.className="credits";bar.innerHTML="👑 <b>Proprietario illimitato attivo</b><span>Crediti illimitati, ZIP, calendario completo e priorità attivi.</span>";
-const om=$("ownermsg");if(om)om.textContent="✓ Proprietario illimitato attivo"}
-else{const pct=a.credits_total?Math.round(100*a.credits_left/a.credits_total):0;
-bar.className="credits"+(pct<=20?" low":"");
-bar.innerHTML="<span>🪙 Piano <b>"+esc(a.plan_name)+"</b></span><span class='bar2'><i style='width:"+pct+"%'></i></span>"
-+"<span><b>"+a.credits_left+"</b> / "+a.credits_total+" crediti"+(a.trial?" di prova (una tantum)":" rimasti questo mese")+" · <b>"+a.clips_left+"</b> clip rimaste</span>"
-+(pct<=20?"<a class='btn primary' href='#piani'>Passa a Creator</a>":"")}
-updateEstimate()}catch(e){bar.textContent="Crediti non caricati: ricarica la pagina."}}
-function updateEstimate(){const a=window._account;if(!a)return;
-est.innerHTML=a.owner?"Costo: <b>0 crediti (proprietario)</b>. Nessun limite di durata o clip."
-:"Costo trasparente: <b>1 credito per minuto di video</b> (minimo 3). Un video di 60 minuti costa 60 crediti; "
-+"te ne restano <b>"+a.credits_left+"</b>. Se il lavoro fallisce, i crediti vengono rimborsati."}
-loadAccount();setInterval(loadAccount,30000);
-// Hero orientata al risultato, senza numeri inventati
-const heroP=document.querySelector(".hero p");
-if(heroP)heroP.textContent="Incolla un link e ClipForge fa il lavoro noioso: trova i momenti forti, inquadra lo streamer, scrive i sottotitoli karaoke e prepara calendario e titoli. Tu scegli le clip migliori e pubblichi. Prova gratuita vera: 90 crediti una tantum e le 4 clip migliori del tuo video, senza watermark. Vedi anche quante altre clip forti abbiamo trovato.";
-// Sezione piani completa: confronto, ancoraggio, consigliato, waitlist onesta
-const piani=$("piani");
-if(piani){piani.innerHTML=`
-<h2>Prezzi semplici, crediti chiari</h2>
-<p class="lead">1 credito = 1 minuto di video analizzato. Paghi la capacità di calcolo che usi davvero, non promesse. Nessun watermark sulle clip, nemmeno gratis: la prova deve essere vera.</p>
-<div class="plans3">
- <div class="plan"><h3>Free</h3><div class="price">€0</div><p class="note">Un assaggio vero, non un mese gratis.</p>
-  <ul><li><b>90 crediti una tantum</b> (non si rinnovano)</li><li><b>4 clip migliori</b> per video · max 10 clip totali</li><li>Vedi quante altre clip forti restano da sbloccare</li><li>Facecam automatica + karaoke</li><li>Calendario prime 4 clip</li><li>Clip disponibili 24 ore</li></ul>
-  <a class="btn" href="#studio">Inizia gratis</a></div>
- <div class="plan pro"><span class="tag">CONSIGLIATO</span><h3>Creator</h3><div class="price">€9<small>/mese</small></div>
-  <p class="note">Per chi pubblica Short ogni giorno. Meno di un caffè a settimana.</p>
-  <ul><li><b>300 crediti/mese</b> (~5 ore di video)</li><li><b>Fino a 30 clip per video</b> · 60 clip/mese</li><li>Un video denso da 30 min può darti quasi un mese di Short</li><li>ZIP con tutte le clip</li><li>Calendario completo + promemoria</li><li>Titoli avanzati dalla frase del momento</li><li>Priorità in coda · storico 7 giorni</li></ul>
-  <button class="btn primary" type="button" data-wait="creator">Entra in lista d'attesa</button></div>
- <div class="plan"><h3>Pro</h3><div class="price">€19<small>/mese</small></div>
-  <p class="note">Per volumi alti e più canali. Il costo per credito più basso.</p>
-  <ul><li><b>900 crediti/mese</b> (~15 ore di video)</li><li>Fino a 100 clip per video · 200 clip/mese</li><li>Tutto Creator incluso</li><li>Storico 30 giorni</li><li>Priorità massima</li></ul>
-  <button class="btn" type="button" data-wait="pro">Entra in lista d'attesa</button></div>
-</div>
-<div class="compare"><table aria-label="Confronto piani">
-<tr><th></th><th>Free</th><th>Creator</th><th>Pro</th></tr>
-<tr><td>Crediti</td><td>90 una tantum</td><td>300/mese</td><td>900/mese</td></tr>
-<tr><td>Costo per 60 minuti</td><td>60 crediti</td><td>60 crediti</td><td>60 crediti</td></tr>
-<tr><td>Clip per video</td><td>4 migliori</td><td>30</td><td>100</td></tr>
-<tr><td>Clip totali</td><td>10 nella prova</td><td>60/mese</td><td>200/mese</td></tr>
-<tr><td>ZIP tutte le clip</td><td>—</td><td>✓</td><td>✓</td></tr>
-<tr><td>Calendario completo</td><td>4 clip</td><td>✓</td><td>✓</td></tr>
-<tr><td>Titoli avanzati</td><td>—</td><td>✓</td><td>✓</td></tr>
-</table></div>
-<p class="lead" style="margin-top:22px">I pagamenti Premium non sono ancora attivi: verranno accesi con Stripe e un maggiorenne responsabile. Nessun addebito ora, nessuna carta chiesta. Lascia l'email e ti avvisiamo al lancio.</p>
-<form class="wait" id="waitform">
- <input type="email" id="waitemail" placeholder="La tua email" autocomplete="email" required>
- <button class="btn primary" type="submit">Avvisami al lancio Premium</button>
-</form>
-<div class="cal-msg" id="waitmsg" role="status" aria-live="polite" style="text-align:center"></div>`;
-let waitPlan="creator";
-document.querySelectorAll("[data-wait]").forEach(b=>b.onclick=()=>{waitPlan=b.dataset.wait;
-$("waitemail").focus();$("waitmsg").textContent="Piano scelto: "+waitPlan+". Lascia l'email per essere avvisato."});
-$("waitform").onsubmit=async e=>{e.preventDefault();
-try{const r=await fetch("/api/waitlist",{method:"POST",headers:{"Content-Type":"application/json"},
-body:JSON.stringify({email:$("waitemail").value,plan:waitPlan})});
-const d=await r.json();$("waitmsg").textContent=d.message||d.error||"Fatto."}
-catch(err){$("waitmsg").textContent="Non riuscito: riprova tra poco."}}}
-// FAQ obiezioni
-const faq=document.querySelector(".faq");
-if(faq){const extra=document.createElement("div");
-extra.innerHTML=`
-<details><summary>Perché i crediti e non clip illimitate gratis?</summary><p>Perché scaricare, analizzare e renderizzare video costa server vero. I crediti rendono il costo chiaro: sai prima quanto consuma un video (1 al minuto) e la prova gratuita ti dà 90 crediti una tantum e le 4 clip migliori per video (max 10 totali), senza watermark, e ti mostra quante altre clip forti restano da sbloccare: abbastanza per una vittoria vera e per giudicare la qualità, non per farci un mese di contenuti.</p></details>
-<details><summary>Se il lavoro fallisce perdo i crediti?</summary><p>No: se ClipForge non completa il lavoro, i crediti scalati vengono rimborsati automaticamente.</p></details>
-<details><summary>Posso già pagare il Premium?</summary><p>Non ancora, e non ti chiediamo la carta: i pagamenti verranno attivati con Stripe al lancio commerciale. Puoi entrare in lista d'attesa nella sezione Piani.</p></details>
-<details><summary>Il Premium garantisce visualizzazioni?</summary><p>No, nessuno può garantirle onestamente. ClipForge ti fa risparmiare il tempo di montaggio e ti dà più clip pubblicabili, con hook e calendario: la crescita dipende da contenuti, costanza e canale.</p></details>`;
-faq.appendChild(extra)}
-// Accesso proprietario (chiave solo sul dispositivo, verificata dal server)
-const foot=document.querySelector("footer .foot");
-if(foot){const box=document.createElement("div");box.className="ownerbox";
-box.innerHTML="Proprietario? <input type='password' id='ownerkey' placeholder='Chiave proprietario' autocomplete='off' autocapitalize='none' autocorrect='off' spellcheck='false'>"
-+"<button class='btn' type='button' id='ownersave'>Verifica e attiva illimitato</button> "
-+"<button class='btn' type='button' id='ownerremove'>Rimuovi</button> <span id='ownermsg' role='status' aria-live='polite'></span>";
-foot.appendChild(box);
-if(ownerKey())$("ownermsg").textContent="Chiave salvata su questo dispositivo: verifico…";
-$("ownerkey").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();$("ownersave").click()}});
-$("ownerremove").onclick=()=>{localStorage.removeItem("clipforge_owner");
-document.cookie="cf_owner=; path=/; max-age=0; SameSite=Lax";$("ownerkey").value="";
-$("ownermsg").textContent="Chiave rimossa da questo dispositivo.";loadAccount()};
-$("ownersave").onclick=async()=>{const k=$("ownerkey").value.trim()||ownerKey();
-if(!k){$("ownermsg").textContent="Inserisci la chiave proprietario.";return}
-localStorage.setItem("clipforge_owner",k);
-document.cookie="cf_owner="+encodeURIComponent(k)+"; path=/; max-age=31536000; SameSite=Lax";
-$("ownermsg").textContent="Verifico la chiave con il server…";
-try{const r=await fetch("/api/owner/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
-const d=await r.json().catch(()=>({}));
-if(r.ok&&d.owner){await loadAccount();$("ownermsg").textContent="✓ Proprietario illimitato attivo"}
-else{$("ownermsg").textContent="✗ Chiave proprietario sbagliata: controlla di averla copiata identica a OWNER_KEY su Render."}}
-catch(e){$("ownermsg").textContent="✗ Verifica non riuscita: server non raggiungibile, riprova."}}}
-// ZIP: etichetta premium per Free
-setInterval(()=>{const z=$("zip");if(z&&window._account&&!window._account.owner&&window._account.plan==="free")
-z.textContent="🔒 ZIP tutte le clip (Creator)";},1200);
-})();
-"""
-
-INDEX_HTML = (
-    INDEX_HTML
-    .replace("</style>", _V14_CSS + "</style>", 1)
-    .replace("<script>", _V14_HTML + "<script>", 1)
-    .replace("</script>", _V14_JS + "</script>", 1)
-)
+INDEX_HTML = '<!doctype html>\n<html lang="it">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1">\n<title>ClipForge — Da un video lungo a Short pronti da pubblicare</title>\n<meta name="description" content="Carica un file video: ClipForge trova i momenti forti e crea clip verticali 9:16 con facecam automatica e sottotitoli karaoke generati automaticamente.">\n<style>\n:root{--bg:#07070d;--panel:#11111d;--panel2:#171728;--line:#262640;--text:#f6f6fb;--muted:#bcbcd2;--violet:#7c3aed;--violet2:#a855f7;--cyan:#22d3ee;--green:#34d399;--red:#fb7185;--yellow:#facc15;--radius:22px}\n*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);overflow-x:hidden}\nbody:before{content:"";position:fixed;inset:0;background:radial-gradient(900px 500px at 15% -5%,rgba(124,58,237,.35),transparent 60%),radial-gradient(800px 450px at 90% 0%,rgba(34,211,238,.18),transparent 60%),radial-gradient(700px 500px at 50% 110%,rgba(168,85,247,.16),transparent 60%);pointer-events:none;z-index:-1}\na{color:inherit}.wrap{max-width:1180px;margin:auto;padding:0 20px}\nnav{display:flex;align-items:center;justify-content:space-between;padding:20px 0;gap:16px}\n.logo{font-size:26px;font-weight:900;letter-spacing:-.5px}.logo span{background:linear-gradient(90deg,var(--violet2),var(--cyan));-webkit-background-clip:text;background-clip:text;color:transparent}\n.logo small{display:block;font-size:11px;letter-spacing:.22em;color:var(--muted);font-weight:700}\n.navlinks{display:flex;gap:22px;color:var(--muted);font-size:15px}.navlinks a{text-decoration:none}.navlinks a:hover{color:#fff}\n.badge{display:inline-flex;align-items:center;gap:8px;padding:7px 13px;border:1px solid var(--line);border-radius:99px;background:rgba(255,255,255,.04);font-size:13px;color:#d9d9ea}\n.dot{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 12px var(--green);animation:pulse 1.8s infinite}\n@keyframes pulse{50%{opacity:.45}}\n.hero{text-align:center;padding:54px 0 34px;animation:rise .7s ease both}\n@keyframes rise{from{opacity:0;transform:translateY(18px)}}\n.hero h1{font-size:clamp(38px,6.4vw,72px);line-height:1.02;letter-spacing:-2px;margin:20px auto 16px;max-width:900px}\n.hero h1 em{font-style:normal;background:linear-gradient(90deg,#c084fc,#22d3ee);-webkit-background-clip:text;background-clip:text;color:transparent}\n.hero p{color:var(--muted);font-size:clamp(16px,2.2vw,20px);line-height:1.55;max-width:760px;margin:auto}\n.pills{display:flex;flex-wrap:wrap;gap:9px;justify-content:center;margin-top:24px}\n.pill{padding:8px 14px;border:1px solid var(--line);border-radius:99px;background:rgba(255,255,255,.035);font-size:13.5px;color:#dedeee}\n.studio{background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.02));border:1px solid var(--line);border-radius:28px;padding:26px;box-shadow:0 30px 80px rgba(0,0,0,.45);backdrop-filter:blur(10px);animation:rise .7s .08s ease both}\n.studio h2{margin:0 0 4px;font-size:26px;letter-spacing:-.5px}.studio .sub{color:var(--muted);margin:0 0 18px;line-height:1.5}\n.server{display:flex;align-items:center;gap:10px;padding:12px 15px;border-radius:14px;border:1px solid var(--line);background:rgba(0,0,0,.25);font-size:14.5px;margin-bottom:18px}\n.server.ok{border-color:rgba(52,211,153,.45);color:#bbf7d0}.server.err{border-color:rgba(251,113,133,.5);color:#fecdd3}\n.tabs{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px}\n.tab{padding:14px;border-radius:16px;border:1px solid var(--line);background:rgba(255,255,255,.03);color:var(--muted);font-weight:750;cursor:pointer;font-size:15.5px;transition:.2s}\n.tab.active{background:linear-gradient(135deg,rgba(124,58,237,.35),rgba(34,211,238,.16));color:#fff;border-color:rgba(168,85,247,.65)}\nlabel{display:block;font-weight:700;margin:16px 0 7px;font-size:14.5px}\ninput[type=url],select{width:100%;padding:15px 16px;border-radius:14px;border:1px solid var(--line);background:#0b0b16;color:#fff;font-size:16px;outline:none;transition:.2s}\ninput[type=url]:focus,select:focus{border-color:var(--violet2);box-shadow:0 0 0 4px rgba(124,58,237,.22)}\n.drop{border:1.5px dashed #3d3d63;border-radius:18px;padding:26px;text-align:center;color:var(--muted);cursor:pointer;transition:.2s;background:rgba(255,255,255,.02)}\n.drop:hover,.drop.over{border-color:var(--cyan);color:#fff;background:rgba(34,211,238,.06)}\n.drop b{color:#fff;font-size:17px}.drop input{display:none}\n.thumb{display:none;gap:14px;align-items:center;margin-top:14px;padding:12px;border:1px solid var(--line);border-radius:16px;background:rgba(0,0,0,.25)}\n.thumb img{width:128px;aspect-ratio:16/9;object-fit:cover;border-radius:10px;background:#000}\n.thumb .meta{color:var(--muted);font-size:14px;line-height:1.45}.thumb b{color:#fff}\n.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}\n.check{display:flex;gap:11px;align-items:flex-start;margin:18px 0;color:#dcdcec;line-height:1.45;font-size:14.5px;cursor:pointer}\n.check input{width:20px;height:20px;flex:none;accent-color:var(--violet);margin-top:1px}\n.cta{width:100%;padding:17px;border:0;border-radius:16px;background:linear-gradient(90deg,var(--violet),#9333ea 55%,#0891b2);color:#fff;font-size:18px;font-weight:850;cursor:pointer;box-shadow:0 14px 36px rgba(124,58,237,.38);transition:.2s}\n.cta:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 18px 44px rgba(124,58,237,.5)}\n.cta:disabled{opacity:.55;cursor:wait}\n.progress{display:none;margin-top:22px;padding:18px;border:1px solid var(--line);border-radius:18px;background:rgba(0,0,0,.28)}\n.phases{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:16px}\n.phase{text-align:center;color:#77778f;font-size:12.5px;font-weight:700}\n.phase i{display:flex;align-items:center;justify-content:center;width:38px;height:38px;margin:0 auto 7px;border-radius:50%;border:1.5px solid var(--line);font-style:normal;background:#10101c;transition:.3s}\n.phase.active{color:#fff}.phase.active i{border-color:var(--violet2);box-shadow:0 0 0 5px rgba(124,58,237,.2);animation:pulse 1.4s infinite}\n.phase.done{color:#bbf7d0}.phase.done i{border-color:var(--green);background:rgba(52,211,153,.14)}\n.bar{height:12px;background:#20203a;border-radius:99px;overflow:hidden}\n.bar i{display:block;height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,var(--violet),var(--cyan));transition:width .6s ease;position:relative}\n.status{margin-top:13px;line-height:1.55;color:#e5e5f2;white-space:pre-wrap;word-break:break-word;font-size:15px}\n.status.err{color:#fecdd3}.status.ok{color:#bbf7d0}\n.results-head{display:none;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:38px 0 16px}\n.results-head h2{margin:0;font-size:30px;letter-spacing:-.7px}\n.actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center}\n.actions select{width:auto;padding:11px 13px;font-size:14px}\n.btn{display:inline-block;padding:12px 17px;border-radius:13px;border:1px solid var(--line);background:var(--panel2);color:#fff;text-decoration:none;font-weight:750;cursor:pointer;font-size:14.5px}\n.btn.primary{background:linear-gradient(90deg,var(--violet),#0891b2);border:0}\n.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(258px,1fr));gap:18px}\n.clip{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:20px;padding:13px;animation:rise .5s ease both;transition:.25s}\n.clip:hover{transform:translateY(-3px);border-color:#3b3b66}\n.clip video{width:100%;aspect-ratio:9/16;background:#000;border-radius:14px;display:block}\n.skel{aspect-ratio:9/16;border-radius:14px;background:linear-gradient(110deg,#151528 40%,#23233f 50%,#151528 60%);background-size:200% 100%;animation:shimmer 1.4s infinite}\n@keyframes shimmer{to{background-position:-200% 0}}\n.score-row{display:flex;justify-content:space-between;align-items:center;margin:13px 0 5px}\n.score{font-weight:900;font-size:19px}.score span{color:var(--yellow)}\n.rank{font-size:12px;font-weight:800;letter-spacing:.08em;color:#0b0b12;background:linear-gradient(90deg,#facc15,#f59e0b);padding:4px 9px;border-radius:99px}\n.clip h3{margin:6px 0 7px;font-size:16.5px;line-height:1.35}\n.meta{color:var(--muted);font-size:13.5px;line-height:1.55}\n.tags{color:#a5f3fc;font-size:13px;margin-top:7px;line-height:1.5;word-break:break-word}\n.clip .row{display:grid;grid-template-columns:1fr auto;gap:9px;margin-top:13px}\n.dl{display:block;text-align:center;padding:12px;border-radius:12px;background:linear-gradient(90deg,var(--violet),#7e22ce);color:#fff;text-decoration:none;font-weight:800}\n.copy{padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:transparent;color:#fff;font-weight:700;cursor:pointer}\nsection.block{padding:64px 0 8px}\nsection.block h2{text-align:center;font-size:clamp(28px,4vw,42px);letter-spacing:-1px;margin:0 0 12px}\nsection.block .lead{text-align:center;color:var(--muted);max-width:680px;margin:0 auto 32px;line-height:1.6}\n.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:17px}\n.card{background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:24px}\n.card .ico{font-size:30px;margin-bottom:13px}.card h3{margin:0 0 8px;font-size:18px}.card p{color:var(--muted);line-height:1.6;margin:0;font-size:14.5px}\n.stepnum{font-size:13px;font-weight:900;letter-spacing:.14em;color:var(--cyan)}\n.plans{display:grid;grid-template-columns:1fr 1fr;gap:18px;max-width:860px;margin:auto}\n.plan{background:var(--panel);border:1px solid var(--line);border-radius:24px;padding:28px;position:relative}\n.plan.pro{border-color:rgba(168,85,247,.7);background:linear-gradient(180deg,rgba(124,58,237,.16),var(--panel));box-shadow:0 24px 60px rgba(124,58,237,.22)}\n.plan .tag{position:absolute;top:-13px;right:22px;background:linear-gradient(90deg,var(--violet2),var(--cyan));color:#fff;font-size:12px;font-weight:900;letter-spacing:.08em;padding:6px 12px;border-radius:99px}\n.plan h3{margin:0;font-size:21px}.price{font-size:42px;font-weight:900;margin:14px 0 4px}.price small{font-size:15px;color:var(--muted);font-weight:600}\n.plan ul{list-style:none;padding:0;margin:20px 0;color:#dcdcec;line-height:2;font-size:14.5px}\n.plan ul li:before{content:"✓ ";color:var(--green);font-weight:900}\n.plan .note{color:var(--muted);font-size:13.5px;line-height:1.55}\n.faq{max-width:820px;margin:auto}\ndetails{border:1px solid var(--line);border-radius:16px;padding:17px 20px;margin-bottom:11px;background:var(--panel)}\nsummary{font-weight:750;cursor:pointer}details p{color:var(--muted);line-height:1.65;margin:11px 0 0;font-size:14.5px}\nfooter{margin-top:72px;border-top:1px solid var(--line);padding:30px 0 44px;color:var(--muted);font-size:13.5px;line-height:1.7}\n.foot{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}\n@media(max-width:760px){.navlinks{display:none}.grid2,.cards,.plans{grid-template-columns:1fr}.studio{padding:19px}.hero{padding-top:34px}.phases{grid-template-columns:repeat(4,1fr)}.phase{font-size:11px}.thumb img{width:96px}}\n:focus-visible{outline:3px solid var(--cyan);outline-offset:2px}.cta,.btn,.dl,.copy,.tab{min-height:48px}.skip{position:absolute;left:-9999px}.skip:focus{left:12px;top:12px;z-index:9;background:#fff;color:#000;padding:10px 14px;border-radius:10px}\n@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}\n\n.cal{display:none;margin-top:34px;background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.02));border:1px solid var(--line);border-radius:28px;padding:26px;box-shadow:0 30px 80px rgba(0,0,0,.45)}\n.cal h2{margin:0 0 4px;font-size:28px;letter-spacing:-.6px}.cal .sub{color:var(--muted);line-height:1.55;margin:0 0 18px}\n.cal-controls{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:14px}\n.cal-controls label{margin:0 0 6px}\n.cal input[type=text],.cal input[type=date],.cal input[type=time]{width:100%;padding:12px 13px;border-radius:12px;border:1px solid var(--line);background:#0b0b16;color:#fff;font-size:15px;outline:none;color-scheme:dark}\n.cal input:focus{border-color:var(--violet2);box-shadow:0 0 0 4px rgba(124,58,237,.22)}\n.cal-actions{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0 6px}\n.cal-msg{color:var(--muted);font-size:14px;min-height:20px;margin:8px 0}\n.cal-row{display:grid;grid-template-columns:64px 1fr;gap:14px;border:1px solid var(--line);border-radius:18px;padding:14px;margin-top:12px;background:rgba(0,0,0,.25)}\n.cal-row.done{opacity:.62;border-color:rgba(52,211,153,.5)}\n.cal-row img{width:64px;aspect-ratio:9/16;object-fit:cover;border-radius:10px;background:#000}\n.cal-fields{display:grid;grid-template-columns:2fr 1fr;gap:10px}\n.cal-fields .wide{grid-column:1/-1}\n.cal-when{display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:end}\n.cal-row .meta{margin-top:8px}\n.cal-check{display:flex;gap:8px;align-items:center;font-weight:700;cursor:pointer;min-height:48px}\n.cal-check input{width:20px;height:20px;accent-color:var(--green)}\n.cal-links{display:flex;gap:9px;flex-wrap:wrap;margin-top:10px}\n.checklist{margin-top:22px;border:1px solid var(--line);border-radius:18px;padding:18px;background:rgba(0,0,0,.25)}\n.checklist h3{margin:0 0 10px}.checklist label{display:flex;gap:10px;align-items:flex-start;font-weight:500;color:#dcdcec;line-height:1.5;margin:9px 0;cursor:pointer}\n.checklist input{width:20px;height:20px;flex:none;accent-color:var(--violet);margin-top:1px}\n@media(max-width:760px){.cal{padding:19px}.cal-controls{grid-template-columns:1fr 1fr}.cal-fields,.cal-when{grid-template-columns:1fr}.cal-row{grid-template-columns:48px 1fr}.cal-row img{width:48px}}\n\n.credits{display:flex;gap:12px;flex-wrap:wrap;align-items:center;justify-content:space-between;border:1px solid var(--line);border-radius:16px;padding:13px 15px;background:rgba(124,58,237,.10);margin-bottom:16px;font-size:14.5px}\n.credits b{font-size:17px}.credits .bar2{flex:1;min-width:140px;height:10px;background:#20203a;border-radius:99px;overflow:hidden}\n.credits .bar2 i{display:block;height:100%;background:linear-gradient(90deg,var(--violet),var(--cyan))}\n.credits.low{border-color:rgba(250,204,21,.6);background:rgba(250,204,21,.08)}\n.estimate{color:var(--muted);font-size:14px;margin-top:10px;line-height:1.55}\n.plans3{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;max-width:1080px;margin:auto}\n.compare{max-width:860px;margin:28px auto 0;overflow-x:auto}\n.compare table{width:100%;border-collapse:collapse;font-size:14.5px}\n.compare th,.compare td{padding:11px 13px;border-bottom:1px solid var(--line);text-align:left}\n.compare th{color:#fff}.compare td{color:#dcdcec}\n.wait{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:18px}\n.wait input{flex:1;min-width:230px;max-width:380px;padding:14px 15px;border-radius:13px;border:1px solid var(--line);background:#0b0b16;color:#fff;font-size:15px}\n.ownerbox{margin-top:16px;color:var(--muted);font-size:13.5px}\n.ownerbox input{padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:#0b0b16;color:#fff;margin-right:8px}\n.modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:50;align-items:center;justify-content:center;padding:18px}\n.modal.open{display:flex}.modal .box{max-width:520px;background:var(--panel);border:1px solid rgba(168,85,247,.65);border-radius:24px;padding:28px;box-shadow:0 30px 80px rgba(0,0,0,.6)}\n.modal h3{margin:0 0 10px;font-size:25px}.modal p{color:var(--muted);line-height:1.65}\n@media(max-width:900px){.plans3{grid-template-columns:1fr}}\n</style>\n</head>\n<body>\n<a class="skip" href="#studio">Vai alla creazione clip</a>\n<div class="wrap">\n<nav>\n  <div class="logo">Clip<span>Forge</span><small>SHORTS AUTOMATICI</small></div>\n  <div class="navlinks"><a href="#studio">Crea clip</a><a href="#calendario">Calendario</a><a href="#come">Come funziona</a><a href="#piani">Piani</a><a href="#faq">Domande</a></div>\n  <span class="badge"><span class="dot"></span> Server gratuito attivo</span>\n</nav>\n\n<header class="hero">\n  <span class="badge">⚡ Momenti forti · Facecam automatica · Karaoke parola per parola</span>\n  <h1>Da un video lungo a <em>Short pronti</em> da pubblicare.</h1>\n  <p>Carica il file video. ClipForge analizza l\'audio, trova i momenti con più energia, inquadra lo streamer, trascrive il parlato e brucia i sottotitoli karaoke parola per parola: le clip compaiono una alla volta, appena pronte.</p>\n  <div class="pills"><span class="pill">Nessun limite di durata</span><span class="pill">Tutte le clip trovate</span><span class="pill">Verticale 9:16</span><span class="pill">Hook max 4 parole</span><span class="pill">Titoli suggeriti</span><span class="pill">Calendario pubblicazioni</span></div>\n</header>\n\n<main class="studio" id="studio">\n  <h2>Crea le tue clip</h2>\n  <p class="sub">Carica il tuo video: i sottotitoli karaoke vengono creati automaticamente dalla voce, senza bisogno di link o sottotitoli già pronti.</p>\n  <div id="server" class="server">⏳ Controllo server…</div>\n\n\n\n  <div id="pane-file">\n    <label>File video</label>\n    <div class="drop" id="drop"><b>Trascina qui il video</b><br>oppure tocca per sceglierlo · MP4, WebM, MKV, MOV<br><span id="filename"></span><input id="file" type="file" accept="video/mp4,video/webm,video/x-matroska,video/quicktime,.mkv,.mov,.m4v"></div>\n    <p class="meta" style="margin-top:9px">🎤 Karaoke automatico: ClipForge ascolta la voce nelle clip e scrive i sottotitoli parola per parola.</p>\n  </div>\n\n  <div class="grid2">\n    <div><label for="layout">Layout clip</label><select id="layout">\n      <option value="split" selected>Streamer sopra (facecam automatica) / gameplay sotto</option>\n      <option value="blur">Video intero con sfondo sfocato</option>\n      <option value="crop">Riempimento verticale</option></select></div>\n    <div><label for="sublang">Lingua della voce (karaoke)</label><select id="sublang">\n      <option value="auto" selected>Automatico (consigliato)</option>\n      <option value="it">Italiano</option>\n      <option value="en">Inglese</option></select></div>\n  </div>\n\n  <label class="check"><input id="rights" type="checkbox"><span>Confermo che il video è mio oppure ho il permesso di usarlo. Clip di streamer altrui possono avere problemi di copyright e monetizzazione.</span></label>\n  <button class="cta" id="go" type="button">✨ Crea le clip</button>\n\n  <div class="progress" id="progress">\n    <div class="phases">\n      <div class="phase" data-phase="download"><i>⬆</i>Caricamento</div>\n      <div class="phase" data-phase="analyze"><i>🎧</i>Analisi</div>\n      <div class="phase" data-phase="facecam"><i>🎥</i>Facecam</div>\n      <div class="phase" data-phase="render"><i>🎤</i>Karaoke + clip</div>\n    </div>\n    <div class="bar" role="progressbar" aria-label="Avanzamento lavoro" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="barwrap"><i id="bar"></i></div>\n    <div class="status" id="status" role="status" aria-live="polite"></div>\n  </div>\n</main>\n\n<div class="results-head" id="results-head">\n  <h2 id="rt">Le tue clip</h2>\n  <div class="actions">\n    <select id="sort" aria-label="Ordina clip"><option value="score">Ordina: punteggio</option><option value="time">Ordina: momento nel video</option></select>\n    <a class="btn primary" id="zip" href="#" download style="display:none">⬇ Scarica tutte (ZIP)</a>\n  </div>\n</div>\n<div id="results" class="grid"></div>\n<section class="cal" id="calendario" aria-labelledby="cal-title">\n  <h2 id="cal-title">📅 Calendario pubblicazioni</h2>\n  <p class="sub">ClipForge mette le clip migliori per prime e le distribuisce nei prossimi giorni, la sera (ora italiana). Puoi cambiare data, ora, titolo e hashtag: il piano si salva da solo su questo dispositivo e sul server.</p>\n  <div class="cal-controls">\n    <div><label for="cal-perday">Clip al giorno</label>\n      <select id="cal-perday"><option value="1">1 al giorno</option><option value="2" selected>2 al giorno</option><option value="3">3 al giorno</option></select></div>\n    <div><label for="cal-start">Si parte da</label><input type="date" id="cal-start"></div>\n    <div><label for="cal-time1">Primo orario</label><input type="time" id="cal-time1" value="18:30"></div>\n    <div><label for="cal-time2">Secondo orario</label><input type="time" id="cal-time2" value="21:00"></div>\n  </div>\n  <div class="cal-actions">\n    <button class="btn primary" id="cal-auto" type="button">✨ Ricalcola automatico (migliori prime)</button>\n    <button class="btn" id="cal-ics" type="button">⬇ Calendario .ics (promemoria)</button>\n    <button class="btn" id="cal-csv" type="button">⬇ Piano CSV</button>\n    <a class="btn" href="https://studio.youtube.com/" target="_blank" rel="noopener">▶ Apri YouTube Studio</a>\n  </div>\n  <div class="cal-msg" id="cal-msg" role="status" aria-live="polite"></div>\n  <div id="cal-list"></div>\n  <div class="checklist">\n    <h3>✅ Checklist pubblicazione (onesta)</h3>\n    <p class="meta">La pubblicazione automatica non è ancora attiva: richiede l\'accesso ufficiale Google (OAuth) e l\'approvazione del canale. Per ora ClipForge prepara tutto e tu carichi in un minuto da YouTube Studio, dove puoi anche programmare data e ora.</p>\n    <label><input type="checkbox" data-check="dl"> Scarica la clip MP4 (o tutte in ZIP) prima che scada dal server gratuito</label>\n    <label><input type="checkbox" data-check="copy"> Copia titolo + hashtag dal piano qui sopra</label>\n    <label><input type="checkbox" data-check="studio"> Apri YouTube Studio → Crea → Carica video e scegli la clip</label>\n    <label><input type="checkbox" data-check="paste"> Incolla titolo e hashtag, controlla anteprima e sottotitoli</label>\n    <label><input type="checkbox" data-check="sched"> In Studio scegli “Programma” con la data e l\'ora del piano</label>\n    <label><input type="checkbox" data-check="mark"> Torna qui e segna la clip come pubblicata</label>\n  </div>\n</section>\n\n\n<section class="block" id="come">\n  <h2>Come funziona</h2>\n  <p class="lead">Nessuna installazione, nessuna configurazione: il lavoro pesante lo fa il server.</p>\n  <div class="cards">\n    <div class="card"><div class="stepnum">PASSO 1</div><div class="ico">📁</div><h3>Carica il video</h3><p>Trascina il file video: ClipForge trascrive la voce e crea i sottotitoli karaoke in automatico.</p></div>\n    <div class="card"><div class="stepnum">PASSO 2</div><div class="ico">🧠</div><h3>Trova i momenti forti</h3><p>Picchi di reazione, salti di energia, contrasto con il contesto e densità del parlato: ogni clip ha uno score e il motivo della scelta.</p></div>\n    <div class="card"><div class="stepnum">PASSO 3</div><div class="ico">📱</div><h3>Scarica gli Short</h3><p>Clip verticali 720×1280 con streamer inquadrato automaticamente, sottotitoli fissi in basso e titoli hook pronti da copiare.</p></div>\n  </div>\n</section>\n\n<section class="block">\n  <h2>Perché ClipForge</h2>\n  <p class="lead">Pensato per chi clippa streaming e vuole pubblicare in fretta, senza montare a mano.</p>\n  <div class="cards">\n    <div class="card"><div class="ico">🎥</div><h3>Facecam tracker</h3><p>Ogni streamer mette la facecam dove vuole: ClipForge la cerca da solo nel video e mette la reazione vera nella parte superiore.</p></div>\n    <div class="card"><div class="ico">🎤</div><h3>Karaoke che trattiene</h3><p>Massimo 4 parole per blocco, posizione fissa, parola pronunciata evidenziata: cambio rapido per più hook fin dal primo secondo.</p></div>\n    <div class="card"><div class="ico">⚡</div><h3>Clip progressive</h3><p>Non aspetti la fine di tutto: la prima clip compare appena è pronta e la puoi già guardare e scaricare.</p></div>\n  </div>\n</section>\n\n<section class="block" id="piani">\n  <h2>Piani</h2>\n  <p class="lead">Oggi ClipForge è gratuito in fase di prova. Il Premium arriverà con il lancio commerciale: niente pagamenti finti, qui vedi solo cosa conterrà.</p>\n  <div class="plans">\n    <div class="plan"><h3>Free</h3><div class="price">€0</div><p class="note">Per provare e clippare i tuoi video.</p>\n      <ul><li>Upload file video</li><li>Tutte le clip dei momenti forti</li><li>Facecam automatica e karaoke</li><li>Server gratuito (può essere lento)</li></ul>\n      <a class="btn" href="#studio">Inizia gratis</a></div>\n    <div class="plan pro"><span class="tag">IN ARRIVO</span><h3>Premium</h3><div class="price">Presto</div><p class="note">Per chi pubblica ogni giorno e vuole velocità vera.</p>\n      <ul><li>Server veloce, niente attese lunghe</li><li>Trascrizione e rendering più veloci</li><li>Priorità in coda</li><li>Pubblicazione automatica YouTube (roadmap OAuth)</li></ul>\n      <p class="note">Il Premium non è ancora acquistabile: verrà attivato con pagamenti veri e un maggiorenne responsabile.</p></div>\n  </div>\n</section>\n\n<section class="block" id="faq">\n  <h2>Domande frequenti</h2>\n  <p class="lead">Le risposte oneste, senza promesse impossibili.</p>\n  <div class="faq">\n    <details><summary>Funziona con qualsiasi video?</summary><p>Carica il file video (MP4, WebM, MKV, MOV): ClipForge lo analizza, trascrive la voce e crea le clip con karaoke. Se in una clip non si sente parlato chiaro, quella clip esce senza sottotitoli.</p></details>\n    <details><summary>Quanto ci mette?</summary><p>Dipende da durata e numero di clip. Sul server gratuito un video lungo può richiedere molto tempo, ma le clip compaiono una alla volta appena pronte: scaricale subito, perché sul server gratuito restano circa 24 ore.</p></details>\n    <details><summary>Posso pubblicare clip di altri streamer?</summary><p>Solo con permesso o con una trasformazione reale del contenuto. Altrimenti rischi reclami copyright, contenuti riutilizzati e niente monetizzazione.</p></details>\n    <details><summary>Se chiudo la pagina perdo il lavoro?</summary><p>No: riaprendo ClipForge sullo stesso dispositivo, il lavoro in corso viene recuperato automaticamente finché il server non si riavvia.</p></details>\n  </div>\n</section>\n\n<footer><div class="foot">\n  <div><b style="color:#fff">ClipForge</b> — clip automatiche da streaming.<br>Usa solo video tuoi o con permesso del proprietario.</div>\n  <div>Server gratuito di prova · Clip disponibili circa 24 ore<br>Calendario pubblicazioni attivo · Premium, live e pubblicazione automatica: roadmap.</div>\n</div></footer>\n</div>\n\n\n<div class="modal" id="upsell" role="dialog" aria-modal="true" aria-labelledby="upsell-title">\n <div class="box"><h3 id="upsell-title">🚀 Continua senza fermarti</h3>\n <p id="upsell-text"></p>\n <p><b>Creator €9/mese</b>: 300 crediti/mese, fino a 30 clip per video e 60 clip al mese, ZIP, calendario completo, titoli avanzati e priorità.<br>\n <b>Pro €19/mese</b>: 900 crediti/mese, fino a 100 clip per video e 200 al mese, storico 30 giorni.</p>\n <p class="meta">Pagamenti non ancora attivi: nessun addebito finto. Entra in lista d\'attesa qui sotto, nella sezione Piani.</p>\n <div class="cal-actions"><a class="btn primary" href="#piani" id="upsell-go">Vedi i piani</a>\n <button class="btn" type="button" id="upsell-close">Chiudi</button></div></div>\n</div>\n<script>\nconst $=i=>document.getElementById(i);\nconst fmt=s=>{s=Math.max(0,Math.round(s||0));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+":":"")+String(m).padStart(2,"0")+":"+String(x).padStart(2,"0")};\nconst esc=s=>String(s??"").replace(/[&<>"\']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",\'"\':"&quot;","\'":"&#39;"}[c]));\nlet timer=null,started=0,currentJob=null,allClips=[],pollFails=0,lastClipSig="";\nconst drop=$("drop"),fileInput=$("file");\ndrop.onclick=()=>fileInput.click();\n["dragover","dragenter"].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.add("over")}));\n["dragleave","drop"].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.remove("over")}));\ndrop.addEventListener("drop",ev=>{const f=ev.dataTransfer.files[0];if(f){fileInput.files=ev.dataTransfer.files;showFile()}});\nfileInput.onchange=showFile;\nfunction showFile(){const f=fileInput.files[0];$("filename").textContent=f?("✓ "+f.name+" ("+Math.round(f.size/1048576)+" MB)"):""}\nasync function check(){try{const r=await fetch("/health",{cache:"no-store"}),d=await r.json();if(!r.ok||!d.ok)throw Error("HTTP "+r.status);\n$("server").className="server ok";$("server").textContent="✅ Server collegato e pronto · versione "+(d.version||"")+" · nessun limite di durata"}\ncatch(e){$("server").className="server err";$("server").textContent="❌ Server non raggiungibile. Se si sta svegliando dal piano gratuito può servire circa un minuto: ricarica la pagina."}}\ncheck();\nfunction phaseFor(j){const m=(j.message||"").toLowerCase();\nif(j.status==="done")return 4;if(j.status==="rendering")return 3;\nif(m.includes("facecam"))return 2;if(j.status==="analyzing")return 1;return 0}\nfunction paintPhases(j){const p=phaseFor(j);document.querySelectorAll(".phase").forEach((el,i)=>{el.classList.toggle("done",i<p);el.classList.toggle("active",i===p&&j.status!=="done")})}\nfunction st(t,c){$("progress").style.display="block";const e=$("status");e.className="status "+(c||"");e.textContent=t}\nfunction prog(p){$("progress").style.display="block";const v=Math.max(0,Math.min(100,p||0));$("bar").style.width=v+"%";$("barwrap").setAttribute("aria-valuenow",Math.round(v))}\nfunction skeletons(n){$("results-head").style.display="flex";$("rt").textContent="Sto creando le tue clip…";\n$("results").innerHTML=Array.from({length:n||3},()=>\'<div class="clip"><div class="skel"></div><div class="meta" style="margin-top:12px">Rendering in corso…</div></div>\').join("")}\nfunction clipCard(c,i){const rs=Array.isArray(c.reasons)?c.reasons.join(" · "):"";\nconst title=c.title||("Momento forte #"+(i+1));\nreturn \'<article class="clip"><video controls preload="none" playsinline \'+(c.poster_url?\'poster="\'+esc(c.poster_url)+\'" \':\'\')+\'src="\'+esc(c.download_url)+\'?inline=1"></video>\'\n+\'<div class="score-row"><div class="score">Punteggio <span>\'+esc(c.score)+\'</span></div>\'+(i===0?\'<span class="rank">TOP CLIP</span>\':"")+\'</div>\'\n+\'<h3>\'+esc(title)+\'</h3>\'\n+\'<div class="meta">Momento forte a \'+fmt(c.peak_time)+\' · clip \'+fmt(c.start)+\'–\'+fmt(c.end)+\' · \'+Math.round(c.duration||0)+\'s\'\n+(c.subtitles_burned?\'<br>🎤 Sottotitoli karaoke inclusi\'+(c.subtitles_lang?" ("+esc(String(c.subtitles_lang).toUpperCase())+")":""):(c.karaoke_error?\'<br>🎤 Karaoke non creato: \'+esc(c.karaoke_error):""))\n+(c.facecam_detected?\'<br>🎥 Facecam trovata automaticamente\':(c.layout_used==="blur"&&c.facecam_detected===false?\'<br>Facecam non trovata: layout sfocato\':""))\n+(rs?\'<br>\'+esc(rs):"")+\'</div>\'\n+(c.hashtags?\'<div class="tags">\'+esc(c.hashtags)+\'</div>\':"")\n+\'<div class="row"><a class="dl" href="\'+esc(c.download_url)+\'" download>Scarica MP4</a>\'\n+\'<button class="copy" type="button" data-copy="\'+esc(title+(c.hashtags?" "+c.hashtags:""))+\'">Copia titolo</button></div></article>\'}\nfunction renderClips(){const sorted=[...allClips].sort((a,b)=>$("sort").value==="time"?(a.peak_time-b.peak_time):(b.score-a.score));\n$("results").innerHTML=sorted.map(clipCard).join("");\ndocument.querySelectorAll("[data-copy]").forEach(b=>b.onclick=async()=>{try{await navigator.clipboard.writeText(b.dataset.copy);b.textContent="Copiato ✓"}catch(e){b.textContent="Copia non riuscita"}setTimeout(()=>b.textContent="Copia titolo",1800)})}\n$("sort").onchange=renderClips;\nfunction show(j,partial){allClips=j.clips||[];$("results-head").style.display="flex";\n$("rt").textContent=partial?allClips.length+" clip già pronte (altre in arrivo…)":allClips.length+" clip trovate";\n$("zip").href="/api/jobs/"+j.id+"/download.zip";$("zip").style.display=allClips.length?"inline-block":"none";\nconst sig=allClips.map(c=>c.filename||c.download_url).join("|");if(sig!==lastClipSig){lastClipSig=sig;renderClips()}}\nfunction finishBtn(){$("go").disabled=false;$("go").textContent="✨ Crea le clip"}\nasync function poll(id){try{const r=await fetch("/api/jobs/"+id,{cache:"no-store"}),d=await r.json();\nif(r.status===404){clearInterval(timer);finishBtn();localStorage.removeItem("clipforge_job");\nst("⚠️ Il server gratuito si è riavviato e questo lavoro è andato perso. Rimetti il video: le clip già scaricate restano sul tuo dispositivo.","err");return}\nif(!r.ok||!d.ok)throw Error(d.error||("HTTP "+r.status));\npollFails=0;const j=d.job,el=Math.round((Date.now()-started)/1000);prog(j.progress);paintPhases(j);\nif(j.clips&&j.clips.length)show(j,j.status!=="done");\nif(j.status==="done"){clearInterval(timer);finishBtn();prog(100);\nst("✅ Fatto: "+j.clips.length+" clip pronte"+(j.locked_clips?" · 🔒 altre "+j.locked_clips+" clip trovate oltre il limite del piano: Creator le sblocca tutte":"")+". Scaricale ora: sul server gratuito restano circa 24 ore.","ok");\n$("results-head").scrollIntoView({behavior:"smooth"});return}\nif(j.status==="error"){clearInterval(timer);finishBtn();localStorage.removeItem("clipforge_job");st("❌ "+(j.error||j.message),"err");return}\nst("⏳ "+j.message+" · "+j.progress+"% · tempo trascorso "+fmt(el)+"\\nPuoi lasciare la pagina aperta: le clip pronte compaiono qui sotto e puoi scaricarle subito.")}\ncatch(e){pollFails++;st("⚠️ Connessione momentaneamente persa. Riprovo automaticamente… ("+pollFails+")")}}\nfunction startPolling(id,createdAt){currentJob=id;started=createdAt||Date.now();\nlocalStorage.setItem("clipforge_job",JSON.stringify({id:id,started:started}));\nclearInterval(timer);timer=setInterval(()=>poll(id),3000);poll(id)}\n$("go").onclick=async()=>{const file=fileInput.files[0];\nif(!file)return st("Scegli o trascina un file video.","err");\nif(!$("rights").checked)return st("Conferma che il video è tuo o che hai il permesso di usarlo.","err");\n$("go").disabled=true;$("go").textContent="Lavoro in corso…";allClips=[];lastClipSig="";skeletons(3);prog(2);paintPhases({status:"downloading",message:""});\ntry{st("Carico il file sul server… 0%");const d=await new Promise((res,rej)=>{const x=new XMLHttpRequest();\nx.open("POST","/api/jobs/upload?layout="+encodeURIComponent($("layout").value)+"&sublang="+encodeURIComponent($("sublang").value)+"&rights=1&filename="+encodeURIComponent(file.name));\nx.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(100*e.loaded/e.total);prog(Math.max(2,p/3));st("Carico il file sul server… "+p+"%")}};\nx.onload=()=>{try{const j=JSON.parse(x.responseText);if(x.status>=200&&x.status<300&&j.ok)res(j);else rej(Error(j.error||("HTTP "+x.status)))}catch(e){rej(Error("HTTP "+x.status))}};\nx.onerror=()=>rej(Error("Connessione persa durante il caricamento del file."));x.send(file)});\nst("⏳ Lavoro avviato. Analizzo il video e preparo le clip con karaoke…");startPolling(d.job.id)}\ncatch(e){finishBtn();$("results").innerHTML="";$("results-head").style.display="none";st("❌ "+e.message,"err")}};\n// Recupero lavoro dopo chiusura/ricarica pagina (stesso dispositivo).\ntry{const saved=JSON.parse(localStorage.getItem("clipforge_job")||"null");\nif(saved&&saved.id&&Date.now()-saved.started<24*3600*1000){$("go").disabled=true;$("go").textContent="Lavoro in corso…";skeletons(3);st("↩️ Ho ritrovato il tuo lavoro: controllo a che punto è…");startPolling(saved.id,saved.started)}\nelse localStorage.removeItem("clipforge_job")}catch(e){}\n\n// --- V12 calendario pubblicazioni ---\nlet calPlan=[],calJob=null,calSig="",calSaveTimer=null;\nconst calKey=()=>"clipforge_plan_"+(calJob||"");\nfunction calTomorrow(){const d=new Date(Date.now()+864e5);\ntry{return new Intl.DateTimeFormat("en-CA",{timeZone:"Europe/Rome"}).format(d)}catch(e){return d.toISOString().slice(0,10)}}\nfunction calAddDays(iso,n){const d=new Date(iso+"T12:00:00Z");d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10)}\nfunction calSlots(){const per=parseInt($("cal-perday").value||"2",10);\nconst t=[$("cal-time1").value||"18:30",$("cal-time2").value||"21:00","13:00"].filter(x=>/^\\d{2}:\\d{2}$/.test(x));\nconst slots=t.slice(0,per);while(slots.length<per)slots.push(slots[slots.length-1]||"18:30");return slots.sort()}\nfunction calAuto(saved){const per=Math.max(1,parseInt($("cal-perday").value||"2",10)),slots=calSlots();\nconst start=$("cal-start").value||calTomorrow();\nconst old={};(saved||calPlan||[]).forEach(e=>old[e.filename]=e);\nconst sorted=[...allClips].sort((a,b)=>((b.score_raw??b.score)||0)-((a.score_raw??a.score)||0)||(a.peak_time||0)-(b.peak_time||0));\ncalPlan=sorted.map((c,i)=>{const e=old[c.filename]||{};return{filename:c.filename,\ndate:calAddDays(start,Math.floor(i/per)),time:slots[i%per],\ntitle:e.title||c.title||("Momento forte #"+(i+1)),hashtags:e.hashtags??(c.hashtags||""),\nscore:c.score||0,published:!!e.published,poster_url:c.poster_url||null,download_url:c.download_url}});\ncalRender();calSave(true)}\nfunction calMerge(saved){const by={};(saved||[]).forEach(e=>by[e.filename]=e);\nconst missing=allClips.filter(c=>!by[c.filename]);\n// V15: le clip arrivano una alla volta. Un piano salvato parziale non\n// deve assegnare a tutte le nuove la stessa data: ricalcola le date\n// secondo clip/giorno, conservando titoli/pubblicata gia\' modificati.\nif(!saved||!saved.length||missing.length){calAuto(saved||[]);return}\ncalPlan=allClips.map(c=>{const e=by[c.filename]||{};\nreturn{filename:c.filename,date:e.date||calTomorrow(),time:e.time||"18:30",\ntitle:e.title||c.title||"",hashtags:e.hashtags??(c.hashtags||""),score:c.score||0,\npublished:!!e.published,poster_url:c.poster_url||null,download_url:c.download_url}})\n.sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time)||b.score-a.score);\ncalRender()}\nfunction calRender(){$("calendario").style.display=calPlan.length?"block":"none";\n$("cal-list").innerHTML=calPlan.map((e,i)=>\n\'<article class="cal-row\'+(e.published?" done":"")+\'">\'\n+(e.poster_url?\'<img alt="" src="\'+esc(e.poster_url)+\'">\':\'<img alt="">\')\n+\'<div><div class="cal-fields">\'\n+\'<div class="wide"><label for="ct\'+i+\'">Titolo · punteggio \'+esc(e.score)+\'/100</label>\'\n+\'<input type="text" id="ct\'+i+\'" maxlength="120" data-f="title" data-i="\'+i+\'" value="\'+esc(e.title)+\'"></div>\'\n+\'<div class="wide"><label for="ch\'+i+\'">Hashtag</label>\'\n+\'<input type="text" id="ch\'+i+\'" maxlength="300" data-f="hashtags" data-i="\'+i+\'" value="\'+esc(e.hashtags)+\'"></div>\'\n+\'</div><div class="cal-when">\'\n+\'<div><label for="cd\'+i+\'">Data</label><input type="date" id="cd\'+i+\'" data-f="date" data-i="\'+i+\'" value="\'+esc(e.date)+\'"></div>\'\n+\'<div><label for="co\'+i+\'">Ora (Italia)</label><input type="time" id="co\'+i+\'" data-f="time" data-i="\'+i+\'" value="\'+esc(e.time)+\'"></div>\'\n+\'<label class="cal-check"><input type="checkbox" data-f="published" data-i="\'+i+\'"\'+(e.published?" checked":"")+\'> Pubblicata</label>\'\n+\'</div><div class="cal-links">\'\n+\'<button class="copy" type="button" data-calcopy="\'+i+\'">Copia titolo + hashtag</button>\'\n+\'<a class="btn" href="\'+esc(e.download_url)+\'" download>Scarica MP4</a>\'\n+\'<a class="btn" href="https://studio.youtube.com/" target="_blank" rel="noopener">YouTube Studio</a>\'\n+\'</div></div></article>\').join("");\ndocument.querySelectorAll("#cal-list [data-f]").forEach(el=>el.addEventListener("change",()=>{\nconst e=calPlan[+el.dataset.i];if(!e)return;\ne[el.dataset.f]=el.type==="checkbox"?el.checked:el.value;calSave();calRender()}));\ndocument.querySelectorAll("[data-calcopy]").forEach(b=>b.onclick=async()=>{\nconst e=calPlan[+b.dataset.calcopy];\ntry{await navigator.clipboard.writeText((e.title+" "+e.hashtags).trim());b.textContent="Copiato ✓"}\ncatch(err){b.textContent="Copia non riuscita"}\nsetTimeout(()=>b.textContent="Copia titolo + hashtag",1800)})}\nasync function calSave(now){if(!calJob)return;\ntry{localStorage.setItem(calKey(),JSON.stringify(calPlan))}catch(e){}\nclearTimeout(calSaveTimer);\nconst send=async()=>{try{const r=await fetch("/api/jobs/"+calJob+"/schedule",\n{method:"POST",headers:{"Content-Type":"application/json"},\nbody:JSON.stringify({schedule:calPlan})});\n$("cal-msg").textContent=r.ok?"✓ Piano salvato. Scarica le clip: sul server gratuito restano circa 24 ore."\n:"Piano salvato su questo dispositivo (server non raggiungibile)."}\ncatch(e){$("cal-msg").textContent="Piano salvato su questo dispositivo."}};\nif(now)send();else calSaveTimer=setTimeout(send,700)}\nasync function calInit(){if(!currentJob||!allClips.length)return;\nconst sig=currentJob+"|"+allClips.map(c=>c.filename).join("|");\nif(sig===calSig)return;calSig=sig;calJob=currentJob;\nif(!$("cal-start").value)$("cal-start").value=calTomorrow();\nlet saved=null;\ntry{saved=JSON.parse(localStorage.getItem(calKey())||"null")}catch(e){}\nif(!saved){try{const r=await fetch("/api/jobs/"+calJob+"/schedule",{cache:"no-store"});\nconst d=await r.json();if(r.ok&&d.ok)saved=d.schedule}catch(e){}}\ncalMerge(saved)}\n$("cal-auto").onclick=()=>calAuto();\n["cal-perday","cal-start","cal-time1","cal-time2"].forEach(id=>$(id).addEventListener("change",()=>{if(calPlan.length)calAuto()}));\nasync function calExport(ext){await calSave(true);\nwindow.location.href="/api/jobs/"+calJob+"/schedule."+ext}\n$("cal-ics").onclick=()=>calExport("ics");\n$("cal-csv").onclick=()=>calExport("csv");\ndocument.querySelectorAll("[data-check]").forEach(c=>{\ntry{c.checked=localStorage.getItem("clipforge_check_"+c.dataset.check)==="1"}catch(e){}\nc.onchange=()=>{try{localStorage.setItem("clipforge_check_"+c.dataset.check,c.checked?"1":"0")}catch(e){}}});\nsetInterval(calInit,1000);\n\n// --- V14 crediti / piani / owner ---\n(function(){\nlet cid=localStorage.getItem("clipforge_id");\nif(!cid){cid=(crypto.randomUUID?crypto.randomUUID():"id-"+Date.now()+"-"+Math.random().toString(16).slice(2));localStorage.setItem("clipforge_id",cid)}\ndocument.cookie="cf_id="+encodeURIComponent(cid)+"; path=/; max-age=31536000; SameSite=Lax";\nconst ownerKey=()=>localStorage.getItem("clipforge_owner")||"";\nconst origFetch=window.fetch.bind(window);\nwindow.fetch=async function(u,o){o=o||{};const url=String(u);\nif(url.startsWith("/api/")){o.headers=Object.assign({},o.headers||{},{"X-ClipForge-Id":cid});\nconst k=ownerKey();if(k)o.headers["X-Owner-Key"]=k}\nconst r=await origFetch(u,o);\nif(r.status===402){try{const d=await r.clone().json();showUpsell(d.error)}catch(e){}}\nreturn r};\nconst origOpen=XMLHttpRequest.prototype.open,origSend=XMLHttpRequest.prototype.send;\nXMLHttpRequest.prototype.open=function(m,u){this._cfUrl=String(u);return origOpen.apply(this,arguments)};\nXMLHttpRequest.prototype.send=function(b){if((this._cfUrl||"").startsWith("/api/")){\ntry{this.setRequestHeader("X-ClipForge-Id",cid);const k=ownerKey();if(k)this.setRequestHeader("X-Owner-Key",k)}catch(e){}}\nreturn origSend.call(this,b)};\nfunction showUpsell(msg){const t=$("upsell-text"),m=$("upsell");if(!t||!m)return;\nt.textContent=msg||"Hai raggiunto un limite del piano Free.";m.classList.add("open")}\nwindow.showUpsell=showUpsell;\nif($("upsell-close"))$("upsell-close").onclick=()=>$("upsell").classList.remove("open");\nif($("upsell-go"))$("upsell-go").onclick=()=>$("upsell").classList.remove("open");\n// Barra crediti nello studio\nconst bar=document.createElement("div");bar.className="credits";bar.id="credits";\nbar.innerHTML="⏳ Carico i tuoi crediti…";\n$("server").after(bar);\nconst est=document.createElement("div");est.className="estimate";est.id="estimate";\n$("go").after(est);\nasync function loadAccount(){try{const r=await fetch("/api/account",{cache:"no-store"});\nconst d=await r.json();const a=d.account;window._account=a;\nif(a.owner){bar.className="credits";bar.innerHTML="👑 <b>Proprietario illimitato attivo</b><span>Crediti illimitati, ZIP, calendario completo e priorità attivi.</span>";\nconst om=$("ownermsg");if(om)om.textContent="✓ Proprietario illimitato attivo"}\nelse{const pct=a.credits_total?Math.round(100*a.credits_left/a.credits_total):0;\nbar.className="credits"+(pct<=20?" low":"");\nbar.innerHTML="<span>🪙 Piano <b>"+esc(a.plan_name)+"</b></span><span class=\'bar2\'><i style=\'width:"+pct+"%\'></i></span>"\n+"<span><b>"+a.credits_left+"</b> / "+a.credits_total+" crediti"+(a.trial?" di prova (una tantum)":" rimasti questo mese")+" · <b>"+a.clips_left+"</b> clip rimaste</span>"\n+(pct<=20?"<a class=\'btn primary\' href=\'#piani\'>Passa a Creator</a>":"")}\nupdateEstimate()}catch(e){bar.textContent="Crediti non caricati: ricarica la pagina."}}\nfunction updateEstimate(){const a=window._account;if(!a)return;\nest.innerHTML=a.owner?"Costo: <b>0 crediti (proprietario)</b>. Nessun limite di durata o clip."\n:"Costo trasparente: <b>1 credito per minuto di video</b> (minimo 3). Un video di 60 minuti costa 60 crediti; "\n+"te ne restano <b>"+a.credits_left+"</b>. Se il lavoro fallisce, i crediti vengono rimborsati."}\nloadAccount();setInterval(loadAccount,30000);\n// Hero orientata al risultato, senza numeri inventati\nconst heroP=document.querySelector(".hero p");\nif(heroP)heroP.textContent="Carica il video e ClipForge fa il lavoro noioso: trova i momenti forti, inquadra lo streamer, trascrive la voce, scrive i sottotitoli karaoke e prepara calendario e titoli. Tu scegli le clip migliori e pubblichi. Prova gratuita vera: 90 crediti una tantum e le 4 clip migliori del tuo video, senza watermark. Vedi anche quante altre clip forti abbiamo trovato.";\n// Sezione piani completa: confronto, ancoraggio, consigliato, waitlist onesta\nconst piani=$("piani");\nif(piani){piani.innerHTML=`\n<h2>Prezzi semplici, crediti chiari</h2>\n<p class="lead">1 credito = 1 minuto di video analizzato. Paghi la capacità di calcolo che usi davvero, non promesse. Nessun watermark sulle clip, nemmeno gratis: la prova deve essere vera.</p>\n<div class="plans3">\n <div class="plan"><h3>Free</h3><div class="price">€0</div><p class="note">Un assaggio vero, non un mese gratis.</p>\n  <ul><li><b>90 crediti una tantum</b> (non si rinnovano)</li><li><b>4 clip migliori</b> per video · max 10 clip totali</li><li>Vedi quante altre clip forti restano da sbloccare</li><li>Facecam automatica + karaoke</li><li>Calendario prime 4 clip</li><li>Clip disponibili 24 ore</li></ul>\n  <a class="btn" href="#studio">Inizia gratis</a></div>\n <div class="plan pro"><span class="tag">CONSIGLIATO</span><h3>Creator</h3><div class="price">€9<small>/mese</small></div>\n  <p class="note">Per chi pubblica Short ogni giorno. Meno di un caffè a settimana.</p>\n  <ul><li><b>300 crediti/mese</b> (~5 ore di video)</li><li><b>Fino a 30 clip per video</b> · 60 clip/mese</li><li>Un video denso da 30 min può darti quasi un mese di Short</li><li>ZIP con tutte le clip</li><li>Calendario completo + promemoria</li><li>Titoli avanzati dalla frase del momento</li><li>Priorità in coda · storico 7 giorni</li></ul>\n  <button class="btn primary" type="button" data-wait="creator">Entra in lista d\'attesa</button></div>\n <div class="plan"><h3>Pro</h3><div class="price">€19<small>/mese</small></div>\n  <p class="note">Per volumi alti e più canali. Il costo per credito più basso.</p>\n  <ul><li><b>900 crediti/mese</b> (~15 ore di video)</li><li>Fino a 100 clip per video · 200 clip/mese</li><li>Tutto Creator incluso</li><li>Storico 30 giorni</li><li>Priorità massima</li></ul>\n  <button class="btn" type="button" data-wait="pro">Entra in lista d\'attesa</button></div>\n</div>\n<div class="compare"><table aria-label="Confronto piani">\n<tr><th></th><th>Free</th><th>Creator</th><th>Pro</th></tr>\n<tr><td>Crediti</td><td>90 una tantum</td><td>300/mese</td><td>900/mese</td></tr>\n<tr><td>Costo per 60 minuti</td><td>60 crediti</td><td>60 crediti</td><td>60 crediti</td></tr>\n<tr><td>Clip per video</td><td>4 migliori</td><td>30</td><td>100</td></tr>\n<tr><td>Clip totali</td><td>10 nella prova</td><td>60/mese</td><td>200/mese</td></tr>\n<tr><td>ZIP tutte le clip</td><td>—</td><td>✓</td><td>✓</td></tr>\n<tr><td>Calendario completo</td><td>4 clip</td><td>✓</td><td>✓</td></tr>\n<tr><td>Titoli avanzati</td><td>—</td><td>✓</td><td>✓</td></tr>\n</table></div>\n<p class="lead" style="margin-top:22px">I pagamenti Premium non sono ancora attivi: verranno accesi con Stripe e un maggiorenne responsabile. Nessun addebito ora, nessuna carta chiesta. Lascia l\'email e ti avvisiamo al lancio.</p>\n<form class="wait" id="waitform">\n <input type="email" id="waitemail" placeholder="La tua email" autocomplete="email" required>\n <button class="btn primary" type="submit">Avvisami al lancio Premium</button>\n</form>\n<div class="cal-msg" id="waitmsg" role="status" aria-live="polite" style="text-align:center"></div>`;\nlet waitPlan="creator";\ndocument.querySelectorAll("[data-wait]").forEach(b=>b.onclick=()=>{waitPlan=b.dataset.wait;\n$("waitemail").focus();$("waitmsg").textContent="Piano scelto: "+waitPlan+". Lascia l\'email per essere avvisato."});\n$("waitform").onsubmit=async e=>{e.preventDefault();\ntry{const r=await fetch("/api/waitlist",{method:"POST",headers:{"Content-Type":"application/json"},\nbody:JSON.stringify({email:$("waitemail").value,plan:waitPlan})});\nconst d=await r.json();$("waitmsg").textContent=d.message||d.error||"Fatto."}\ncatch(err){$("waitmsg").textContent="Non riuscito: riprova tra poco."}}}\n// FAQ obiezioni\nconst faq=document.querySelector(".faq");\nif(faq){const extra=document.createElement("div");\nextra.innerHTML=`\n<details><summary>Perché i crediti e non clip illimitate gratis?</summary><p>Perché scaricare, analizzare e renderizzare video costa server vero. I crediti rendono il costo chiaro: sai prima quanto consuma un video (1 al minuto) e la prova gratuita ti dà 90 crediti una tantum e le 4 clip migliori per video (max 10 totali), senza watermark, e ti mostra quante altre clip forti restano da sbloccare: abbastanza per una vittoria vera e per giudicare la qualità, non per farci un mese di contenuti.</p></details>\n<details><summary>Se il lavoro fallisce perdo i crediti?</summary><p>No: se ClipForge non completa il lavoro, i crediti scalati vengono rimborsati automaticamente.</p></details>\n<details><summary>Posso già pagare il Premium?</summary><p>Non ancora, e non ti chiediamo la carta: i pagamenti verranno attivati con Stripe al lancio commerciale. Puoi entrare in lista d\'attesa nella sezione Piani.</p></details>\n<details><summary>Il Premium garantisce visualizzazioni?</summary><p>No, nessuno può garantirle onestamente. ClipForge ti fa risparmiare il tempo di montaggio e ti dà più clip pubblicabili, con hook e calendario: la crescita dipende da contenuti, costanza e canale.</p></details>`;\nfaq.appendChild(extra)}\n// Accesso proprietario (chiave solo sul dispositivo, verificata dal server)\nconst foot=document.querySelector("footer .foot");\nif(foot){const box=document.createElement("div");box.className="ownerbox";\nbox.innerHTML="Proprietario? <input type=\'password\' id=\'ownerkey\' placeholder=\'Chiave proprietario\' autocomplete=\'off\' autocapitalize=\'none\' autocorrect=\'off\' spellcheck=\'false\'>"\n+"<button class=\'btn\' type=\'button\' id=\'ownersave\'>Verifica e attiva illimitato</button> "\n+"<button class=\'btn\' type=\'button\' id=\'ownerremove\'>Rimuovi</button> <span id=\'ownermsg\' role=\'status\' aria-live=\'polite\'></span>";\nfoot.appendChild(box);\nif(ownerKey())$("ownermsg").textContent="Chiave salvata su questo dispositivo: verifico…";\n$("ownerkey").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();$("ownersave").click()}});\n$("ownerremove").onclick=()=>{localStorage.removeItem("clipforge_owner");\ndocument.cookie="cf_owner=; path=/; max-age=0; SameSite=Lax";$("ownerkey").value="";\n$("ownermsg").textContent="Chiave rimossa da questo dispositivo.";loadAccount()};\n$("ownersave").onclick=async()=>{const k=$("ownerkey").value.trim()||ownerKey();\nif(!k){$("ownermsg").textContent="Inserisci la chiave proprietario.";return}\nlocalStorage.setItem("clipforge_owner",k);\ndocument.cookie="cf_owner="+encodeURIComponent(k)+"; path=/; max-age=31536000; SameSite=Lax";\n$("ownermsg").textContent="Verifico la chiave con il server…";\ntry{const r=await fetch("/api/owner/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});\nconst d=await r.json().catch(()=>({}));\nif(r.ok&&d.owner){await loadAccount();$("ownermsg").textContent="✓ Proprietario illimitato attivo"}\nelse{$("ownermsg").textContent="✗ Chiave proprietario sbagliata: controlla di averla copiata identica a OWNER_KEY su Render."}}\ncatch(e){$("ownermsg").textContent="✗ Verifica non riuscita: server non raggiungibile, riprova."}}}\n// ZIP: etichetta premium per Free\nsetInterval(()=>{const z=$("zip");if(z&&window._account&&!window._account.owner&&window._account.plan==="free")\nz.textContent="🔒 ZIP tutte le clip (Creator)";},1200);\n})();\n</script>\n</body>\n</html>\n'
 
 
 @dataclass
@@ -707,10 +336,10 @@ class Job:
     video_id: str
     url: str
     layout: str = "blur"
-    sub_lang: str = "it"  # it=tradotti IT, en=originali EN, auto=originale se c'è
-    sub_lang_used: str | None = None  # lingua sottotitoli effettivamente usata (V9)
+    sub_lang: str = "auto"  # lingua voce per Whisper: auto|it|en
+    sub_lang_used: str | None = None  # lingua rilevata da Whisper
     sub_fallback: bool = False  # True se la lingua scelta è fallita e si è ripiegati
-    source_type: str = "youtube"  # youtube|upload
+    source_type: str = "upload"  # V21: solo upload file
     status: str = "queued"  # queued|downloading|analyzing|rendering|done|error
     progress: int = 0
     message: str = "In coda"
@@ -807,7 +436,7 @@ def load_job_from_disk(job_id: str) -> Job | None:
             layout=data.get("layout", "blur"), sub_lang=data.get("sub_lang", "it"),
             sub_lang_used=data.get("sub_lang_used"),
             sub_fallback=bool(data.get("sub_fallback")),
-            source_type=data.get("source_type", "youtube"),
+            source_type=data.get("source_type", "upload"),
             status=data.get("status", "error"), progress=int(data.get("progress", 0)),
             message=str(data.get("message", "")), error=data.get("error"),
             clips=data.get("clips", []) if isinstance(data.get("clips", []), list) else [],
@@ -1015,14 +644,6 @@ def restore_jobs() -> None:
 
 
 def run(command: list[str], timeout: int = 3600) -> subprocess.CompletedProcess[str]:
-    env = None
-    if command and command[0] == "yt-dlp":
-        command = YTDLP_CMD + command[1:]
-        if YTDLP_PYTHONPATH:
-            env = dict(os.environ)
-            env["PYTHONPATH"] = YTDLP_PYTHONPATH + (
-                os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
-            )
     try:
         return subprocess.run(
             command,
@@ -1031,383 +652,12 @@ def run(command: list[str], timeout: int = 3600) -> subprocess.CompletedProcess[
             text=True,
             timeout=timeout,
             check=False,
-            env=env,
         )
     except subprocess.TimeoutExpired as exc:
         # Timeout = esito gestito (124), non eccezione: un poster o una
         # probe lenti non devono far fallire clip gia renderizzate.
         output = exc.output if isinstance(exc.output, str) else ""
         return subprocess.CompletedProcess(command, 124, stdout=output + "\nTimeout comando.")
-
-
-
-COOKIES_LOCK = threading.Lock()
-
-
-def _cookie_source() -> Path | None:
-    """V8: usa la copia cookie piu recente.
-
-    Il Secret File Render e in sola lettura e contiene la copia esportata
-    da Jack; DATA_DIR/cookies.txt contiene la copia aggiornata da yt-dlp
-    durante i download riusciti (YouTube ruota i valori di sessione).
-    Vince la piu recente: dopo un riavvio DATA_DIR riparte vuota e torna
-    a vincere il Secret File appena sostituito da Jack.
-    """
-    candidates = []
-    for candidate in (Path("/etc/secrets/cookies.txt"), DATA_DIR / "cookies.txt"):
-        try:
-            if candidate.exists() and candidate.stat().st_size > 0:
-                candidates.append(candidate)
-        except OSError:
-            pass
-    if not candidates:
-        return None
-    return max(candidates, key=lambda c: c.stat().st_mtime)
-
-
-def _persist_cookies(writable: Path) -> None:
-    """V8: salva i cookie aggiornati da yt-dlp per il prossimo job.
-
-    Prima la copia scrivibile viveva nella cartella del job e veniva
-    buttata: ogni download ripartiva dai valori vecchi del Secret File,
-    gia ruotati da YouTube, e la sessione moriva in poche ore.
-    """
-    try:
-        if not writable.exists() or writable.stat().st_size == 0:
-            return
-        with COOKIES_LOCK:
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = DATA_DIR / "cookies.txt.tmp"
-            shutil.copyfile(writable, tmp)
-            try:
-                tmp.chmod(0o600)
-            except OSError:
-                pass
-            os.replace(tmp, DATA_DIR / "cookies.txt")
-    except OSError:
-        pass
-
-
-def download_video(job: Job, workdir: Path) -> Path:
-    set_job(job, "downloading", 10, "Scarico il video sul server")
-    output = str(workdir / "source.%(ext)s")
-    command = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-progress",
-        "--socket-timeout",
-        "30",
-        "--retries",
-        "3",
-        "--fragment-retries",
-        "3",
-        "--restrict-filenames",
-        "--format",
-        # 720p H.264 è sufficiente per clip verticali 720x1280 ed è molto
-        # più veloce da scaricare/processare di 1080p AV1.
-        "bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/best[height<=720]/best",
-        "--merge-output-format",
-        "mp4",
-        # V9: NIENTE sottotitoli in questo comando. Il 13 dic 2026 la
-        # traccia italiana tradotta ha dato HTTP 429 e ha ucciso tutto
-        # il download anche se en/en-orig erano già scaricati. I
-        # sottotitoli si scaricano dopo, separati e best-effort:
-        # download_subtitles_best_effort().
-        "--output",
-        output,
-        job.url,
-    ]
-    if MAX_DURATION > 0:
-        command[1:1] = ["--match-filter", f"duration <= {MAX_DURATION}"]
-    # Le versioni recenti di yt-dlp usano un runtime JS per alcuni formati YouTube.
-    # Su Debian il binario può chiamarsi "nodejs" invece di "node".
-    js_args: list[str] = []
-    for runtime in ("deno", "node", "nodejs"):
-        path = shutil.which(runtime)
-        if path:
-            name = "deno" if runtime == "deno" else "node"
-            js_args = ["--js-runtimes", f"{name}:{path}"]
-            command[1:1] = js_args
-            break
-    # Cookie YouTube opzionali (account del proprietario): su Render si
-    # caricano come Secret File "cookies.txt" oppure variabile
-    # YOUTUBE_COOKIES_B64. Servono quando YouTube blocca l'IP del server
-    # chiedendo "Sign in to confirm you're not a bot".
-    cookies_file = _cookie_source()
-    if cookies_file is None and os.getenv("YOUTUBE_COOKIES_B64"):
-        try:
-            import base64
-
-            target = workdir / "cookies.txt"
-            target.write_bytes(base64.b64decode(os.environ["YOUTUBE_COOKIES_B64"]))
-            cookies_file = target
-        except Exception:
-            cookies_file = None
-    if cookies_file is not None:
-        # yt-dlp riscrive il file cookie a fine download: il Secret File
-        # su Render è in sola lettura, quindi ne passiamo una copia
-        # scrivibile nella cartella di lavoro del job.
-        try:
-            writable = workdir / "cookies.txt"
-            if cookies_file.resolve() != writable.resolve():
-                shutil.copyfile(cookies_file, writable)
-            cookies_file = writable
-        except Exception:
-            pass
-        command[1:1] = ["--cookies", str(cookies_file)]
-
-    base = [part for part in command]
-    if cookies_file is not None:
-        cookie_args = ["--cookies", str(cookies_file)]
-        base = [part for part in base if part not in cookie_args]
-        base = [part for part in base if part != str(cookies_file)]
-    else:
-        cookie_args = []
-    # V16: rotazione automatica client, PO token sempre richiesto
-    # (fetch_pot=always) e cookie esistenti SOLO come ultima risorsa:
-    # se sono scaduti non devono avvelenare i tentativi puliti, e
-    # Jack non deve riesportarli. Ordine dai test 13 dic 2026 con
-    # yt-dlp 2026.12.12: visionos/android_vr danno formati pieni,
-    # tv_simply e mweb richiedono il GVS PO token (bgutil lo genera).
-    def _ea(clients: str) -> list[str]:
-        return ["--extractor-args",
-                f"youtube:player_client={clients};fetch_pot=always"]
-
-    strategies: list[tuple[str, list[str]]] = [
-        ("visionos/android_vr", _ea("visionos,android_vr")),
-        ("default/mweb + PO token", _ea("default,mweb")),
-        ("tv_simply + PO token", _ea("tv_simply")),
-        ("tv_samsung/visionos/web_embedded",
-         _ea("tv_samsung,visionos,web_embedded")),
-        ("android_vr + PO token", _ea("android_vr")),
-    ]
-    if cookie_args:
-        strategies.append(
-            ("cookie salvati sul server", cookie_args + _ea("default,mweb")))
-    ensure_ytdlp_fresh()
-    ensure_pot_provider()
-    # V19: primo tentativo via WARP (IP di uscita diverso dal
-    # datacenter bloccato), poi la rotazione normale come fallback.
-    warp_proxy = ensure_warp()
-    if warp_proxy:
-        strategies = [
-            ("WARP + visionos/android_vr",
-             ["--proxy", warp_proxy] + _ea("visionos,android_vr")),
-            ("WARP + default/mweb + PO token",
-             ["--proxy", warp_proxy] + _ea("default,mweb")),
-        ] + strategies
-    result = None
-    success_extra: list[str] = []
-    # V10: secondo giro completo solo per errori transitori (429/rete),
-    # con pausa: YouTube limita a ondate e spesso il retry passa.
-    # V16: due giri al massimo. Secondo giro solo per blocchi
-    # transitori (bot/429/403/rete), con backoff lungo e solo i
-    # primi tre metodi: martellare YouTube peggiora il blocco IP.
-    for pass_index in range(2):
-        active = strategies if pass_index == 0 else strategies[:3]
-        for index, (label, extra) in enumerate(active):
-            if index or pass_index:
-                set_job(
-                    job, "downloading", 10 + index * 2 + pass_index * 3,
-                    f"YouTube sta limitando il server: provo {label}",
-                )
-                for old in workdir.glob("source.*"):
-                    if old.suffix.lower() in {".mp4", ".webm", ".mkv", ".mov"}:
-                        old.unlink(missing_ok=True)
-            attempt = base[:-1] + extra + [base[-1]]
-            result = run(attempt)
-            if result.returncode == 0:
-                success_extra = extra
-                if cookies_file is not None and "--cookies" in attempt:
-                    _persist_cookies(cookies_file)
-                break
-            if result.returncode == 124:
-                break
-            lowered = result.stdout.lower()
-            if any(m in lowered for m in (
-                "private video", "video unavailable",
-                "this video is not available", "removed by the uploader",
-                "sign in to confirm your age",
-            )):
-                break
-        if result is not None and result.returncode == 0:
-            break
-        lowered = (result.stdout if result else "").lower()
-        transient = any(m in lowered for m in (
-            "sign in to confirm you're not a bot", "429", "403",
-            "too many requests", "timed out", "connection",
-        ))
-        if pass_index == 0 and transient and result.returncode != 124:
-            set_job(job, "downloading", 16,
-                    "YouTube blocca il server: aspetto e riprovo da solo")
-            time.sleep(20)
-            ensure_pot_provider()  # riavvia bgutil se e' morto
-        else:
-            break
-    if result is None or result.returncode != 0:
-        tail = "\n".join((result.stdout if result else "").strip().splitlines()[-10:])
-        raise RuntimeError(
-            "Download non riuscito. Possibili cause: video privato, restrizioni "
-            "di età/regione, live in corso, video troppo lungo oppure YouTube "
-            f"sta bloccando l'IP del server nonostante metodi automatici, "
-            f"PO token e yt-dlp aggiornato. Non serve riesportare cookie: "
-            f"riprova piu' tardi oppure carica il file video direttamente "
-            f"dal sito (funziona sempre).\nDettagli tecnici: {tail[-700:]}"
-        )
-    videos = [
-        p
-        for p in workdir.glob("source.*")
-        if p.suffix.lower() in {".mp4", ".webm", ".mkv", ".mov"}
-    ]
-    if not videos:
-        raise RuntimeError("Download completato ma file video non trovato.")
-    video = max(videos, key=lambda p: p.stat().st_size)
-    # V9: sottotitoli separati e best-effort. Qualsiasi errore qui
-    # (429, traccia assente, timeout) NON deve mai uccidere il job:
-    # al massimo le clip escono senza karaoke o con la lingua di riserva.
-    try:
-        download_subtitles_best_effort(job, workdir, success_extra, js_args, cookies_file)
-    except Exception:
-        pass
-    finally:
-        # La copia cookie nel workdir non deve restare su disco per 24h.
-        (workdir / "cookies.txt").unlink(missing_ok=True)
-    return video
-
-
-def _sub_lang_order(sub_lang: str) -> list[str]:
-    """Ordine lingue sottotitoli: scelta prima, altra come riserva."""
-    return ["it", "en"] if sub_lang == "it" else ["en", "it"]
-
-
-def _sub_patterns(lang: str) -> list[str]:
-    """Pattern yt-dlp stretti, una traccia alla volta (meno richieste).
-
-    Prima si scaricavano en-orig+en+it tutte insieme: tre richieste
-    sottotitoli anche quando ne serviva una, e il 429 su una uccideva
-    tutto. Ora: it.* copre it e it-en (tradotta); per en si prova
-    prima "en" esatto e solo se manca "en-orig".
-    """
-    return ["it.*"] if lang == "it" else ["en", "en-orig"]
-
-
-def _sub_file_lang(path: Path) -> str:
-    parts = path.name.lower().split(".")
-    return parts[1].split("-")[0] if len(parts) > 2 else ""
-
-
-def _words_for_lang(workdir: Path, lang: str) -> list[tuple[float, float, str]]:
-    """Parole da una traccia già su disco per la lingua data (json3 > srt)."""
-    for pattern in ("source*.json3", "source*.srt"):
-        for path in sorted(workdir.glob(pattern)):
-            if _sub_file_lang(path) != lang:
-                continue
-            try:
-                words = (
-                    parse_json3(path)
-                    if pattern.endswith("json3")
-                    else srt_to_words(parse_srt(path))
-                )
-            except Exception:
-                words = []
-            if words:
-                return words
-    return []
-
-
-def download_subtitles_best_effort(
-    job: Job,
-    workdir: Path,
-    auth_extra: list[str],
-    js_args: list[str],
-    cookies_file: Path | None,
-) -> None:
-    """Scarica i sottotitoli DOPO il video, senza mai far fallire il job.
-
-    V9 (errore reale 13 dic 2026): la traccia it tradotta ha dato
-    HTTP 429 mentre en/en-orig erano già ok, e il download intero è
-    morto. Ora: comando separato con --skip-download e --ignore-errors,
-    solo la lingua scelta (meno richieste, meno 429); se fallisce,
-    un retry con pausa solo per la lingua scelta in caso di 429, poi
-    ripiego automatico sull'altra lingua. Esito registrato nel job
-    (sub_lang_used / sub_fallback).
-    """
-    order = _sub_lang_order(job.sub_lang)
-    set_job(job, "downloading", 18, "Video scaricato: cerco i sottotitoli karaoke")
-    # V11: budget totale sottotitoli. Ogni tentativo riestrae la pagina
-    # YouTube e sul server gratuito puo' durare minuti: i sottotitoli
-    # sono un extra, non devono ritardare le clip all'infinito.
-    deadline = time.time() + 150
-    for lang_index, lang in enumerate(order):
-        if _words_for_lang(workdir, lang):
-            _record_sub_lang(job, lang, order)
-            return
-        for pattern in _sub_patterns(lang):
-            if time.time() > deadline:
-                break
-            attempts = 2 if lang_index == 0 else 1  # retry solo lingua scelta
-            for attempt in range(attempts):
-                command = [
-                    "yt-dlp",
-                    *js_args,
-                    "--no-playlist",
-                    "--no-progress",
-                    "--socket-timeout",
-                    "30",
-                    "--retries",
-                    "2",
-                    "--skip-download",
-                    "--ignore-errors",
-                    "--write-subs",
-                    "--write-auto-subs",
-                    "--sub-langs",
-                    pattern,
-                    # json3 = tempi parola per parola per il karaoke.
-                    "--sub-format",
-                    "json3/srt/best",
-                    "--output",
-                    str(workdir / "source.%(ext)s"),
-                    *auth_extra,
-                    job.url,
-                ]
-                try:
-                    result = run(command, timeout=max(30, int(deadline - time.time())))
-                    output = result.stdout or ""
-                except Exception:
-                    output = ""
-                if cookies_file is not None and "--cookies" in auth_extra:
-                    _persist_cookies(cookies_file)
-                if _words_for_lang(workdir, lang):
-                    _record_sub_lang(job, lang, order)
-                    return
-                # Nessun sottotitolo nel video: inutile provare altre lingue.
-                if "no subtitles" in output.lower() or "no automatic captions" in output.lower():
-                    with JOBS_LOCK:
-                        job.sub_lang_used = None
-                        job.sub_fallback = False
-                    return
-                # Retry con pausa solo se è un 429 sulla lingua scelta:
-                # per altri errori (traccia assente) riprovare è inutile.
-                if attempt + 1 < attempts and "429" in output:
-                    set_job(
-                        job,
-                        "downloading",
-                        18,
-                        "YouTube limita i sottotitoli: riprovo tra poco",
-                    )
-                    time.sleep(6)
-                    continue
-                break
-    # Nessuna traccia utilizzabile: clip senza karaoke, job salvo.
-    with JOBS_LOCK:
-        job.sub_lang_used = None
-        job.sub_fallback = False
-
-
-def _record_sub_lang(job: Job, lang: str, order: list[str]) -> None:
-    with JOBS_LOCK:
-        job.sub_lang_used = lang
-        job.sub_fallback = lang != order[0]
 
 
 def probe_duration(path: Path) -> float:
@@ -1669,31 +919,6 @@ def choose_moments(
     return sorted(chosen, key=lambda x: (x["score_raw"], x["score"]), reverse=True)
 
 
-def parse_srt(path: Path) -> list[tuple[float, float, str]]:
-    text = path.read_text(encoding="utf-8", errors="ignore")
-    blocks = re.split(r"\n\s*\n", text.strip())
-    entries: list[tuple[float, float, str]] = []
-
-    def ts(value: str) -> float:
-        value = value.strip().replace(".", ",")
-        h, m, rest = value.split(":")
-        s, ms = rest.split(",")
-        return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000
-
-    for block in blocks:
-        lines = [line.strip() for line in block.splitlines() if line.strip()]
-        timing = next((line for line in lines if "-->" in line), None)
-        if not timing:
-            continue
-        start_raw, end_raw = timing.split("-->", 1)
-        body = " ".join(
-            re.sub(r"<[^>]+>", "", line)
-            for line in lines
-            if "-->" not in line and not line.isdigit()
-        ).strip()
-        if body:
-            entries.append((ts(start_raw), ts(end_raw), body))
-    return entries
 
 
 def ass_time(seconds: float) -> str:
@@ -1704,159 +929,14 @@ def ass_time(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:05.2f}"
 
 
-def make_ass(
-    subtitles: list[tuple[float, float, str]], clip_start: float, clip_end: float, out: Path
-) -> bool:
-    selected = [
-        (max(start, clip_start) - clip_start, min(end, clip_end) - clip_start, text)
-        for start, end, text in subtitles
-        if end > clip_start and start < clip_end
-    ]
-    if not selected:
-        return False
-    lines = [
-        "[Script Info]",
-        "ScriptType: v4.00+",
-        "PlayResX: 720",
-        "PlayResY: 1280",
-        # WrapStyle 2 = niente a-capo automatico: una sola riga, sempre
-        # nella stessa posizione (niente blocchi che salgono random).
-        "WrapStyle: 2",
-        "",
-        "[V4+ Styles]",
-        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        "Style: Default,Arial,54,&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,4,1,2,36,36,150,1",
-        "",
-        "[Events]",
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-    ]
-    for start, end, text in selected:
-        clean = text.replace("{", "(").replace("}", ")").replace("\n", " ")
-        lines.append(
-            f"Dialogue: 0,{ass_time(start)},{ass_time(max(end, start + 0.4))},Default,,0,0,0,,{clean}"
-        )
-    out.write_text("\n".join(lines), encoding="utf-8")
-    return True
 
 
-def parse_json3(path: Path) -> list[tuple[float, float, str]]:
-    """Parole con tempi dai sottotitoli json3 di YouTube.
-
-    I sottotitoli automatici hanno un offset per ogni parola; quelli
-    manuali hanno solo la riga intera, e in quel caso distribuiamo le
-    parole nel tempo della riga.
-    """
-    try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
-    except Exception:
-        return []
-    words: list[tuple[float, float, str]] = []
-    for event in data.get("events", []) or []:
-        segs = event.get("segs") or []
-        if not segs:
-            continue
-        start_ms = event.get("tStartMs", 0) or 0
-        duration_ms = event.get("dDurationMs", 0) or 0
-        pieces: list[tuple[float, str]] = []
-        for seg in segs:
-            text = (seg.get("utf8") or "").replace("\n", " ").strip()
-            if not text:
-                continue
-            offset = seg.get("tOffsetMs")
-            # Nel json3 la prima parola spesso non ha offset: vale 0.
-            if offset is None and not pieces:
-                offset = 0
-            pieces.append(((start_ms + offset) / 1000.0 if offset is not None else -1.0, text))
-        if not pieces:
-            continue
-        if all(t >= 0 for t, _ in pieces) and len(pieces) > 1:
-            # Tempi veri parola per parola.
-            for t, text in pieces:
-                for word in text.split():
-                    words.append((t, t, word))
-        else:
-            # Riga intera: distribuisci le parole sulla durata.
-            line = " ".join(text for _, text in pieces)
-            line_words = line.split()
-            if not line_words:
-                continue
-            start = start_ms / 1000.0
-            span = max(duration_ms / 1000.0, 0.4 * len(line_words))
-            step = span / len(line_words)
-            for i, word in enumerate(line_words):
-                words.append((start + i * step, start + (i + 1) * step, word))
-    # Ordina, rimuovi duplicati da caption "a rullo" e fissa la fine parola.
-    words.sort(key=lambda w: w[0])
-    cleaned: list[tuple[float, float, str]] = []
-    for start, end, word in words:
-        if cleaned and word.lower() == cleaned[-1][2].lower() and start - cleaned[-1][0] < 0.35:
-            continue
-        cleaned.append((start, end, word))
-    result: list[tuple[float, float, str]] = []
-    for i, (start, end, word) in enumerate(cleaned):
-        next_start = cleaned[i + 1][0] if i + 1 < len(cleaned) else start + 0.5
-        if end <= start:
-            end = min(next_start, start + 0.8)
-        end = max(end, start + 0.12)
-        result.append((round(start, 3), round(end, 3), word))
-    return result
 
 
-def srt_to_words(
-    entries: list[tuple[float, float, str]],
-) -> list[tuple[float, float, str]]:
-    """Fallback senza json3: parole distribuite nel tempo di ogni blocco SRT."""
-    words: list[tuple[float, float, str]] = []
-    for start, end, text in entries:
-        line_words = text.split()
-        if not line_words:
-            continue
-        span = max(end - start, 0.3 * len(line_words))
-        weights = [max(len(w), 2) for w in line_words]
-        total = sum(weights)
-        cursor = start
-        for word, weight in zip(line_words, weights):
-            step = span * weight / total
-            words.append((round(cursor, 3), round(cursor + step, 3), word))
-            cursor += step
-    return words
 
 
-def load_subtitle_words_with_lang(
-    workdir: Path, sub_lang: str = "it"
-) -> tuple[list[tuple[float, float, str]], str | None]:
-    """Parole + lingua usata, con ripiego automatico sull'altra traccia.
-
-    V9: prova ogni file in ordine di preferenza (lingua scelta prima,
-    json3 prima di srt) e usa il primo che contiene davvero parole:
-    una traccia vuota/corrotta o un 429 sulla lingua scelta non devono
-    lasciare le clip senza karaoke se l'altra lingua è già su disco.
-    """
-    order = _sub_lang_order(sub_lang)
-    for lang in order:
-        words = _words_for_lang(workdir, lang)
-        if words:
-            return words, lang
-    # Ultima risorsa: qualsiasi altra traccia presente su disco.
-    for pattern in ("source*.json3", "source*.srt"):
-        for path in sorted(workdir.glob(pattern)):
-            try:
-                words = (
-                    parse_json3(path)
-                    if pattern.endswith("json3")
-                    else srt_to_words(parse_srt(path))
-                )
-            except Exception:
-                words = []
-            if words:
-                return words, _sub_file_lang(path) or None
-    return [], None
 
 
-def load_subtitle_words(
-    workdir: Path, sub_lang: str = "it"
-) -> list[tuple[float, float, str]]:
-    return load_subtitle_words_with_lang(workdir, sub_lang)[0]
 
 
 def group_words(
@@ -2424,20 +1504,100 @@ def suggest_title(moment: dict[str, Any], words: list[tuple[float, float, str]],
     hashtags = " ".join(tags[tag_offset:tag_offset + 5])
     return title, hashtags
 
+
+# --- V21 trascrizione karaoke (faster-whisper) -----------------------
+def _whisper_model_dir() -> Path:
+    baked = Path("/opt/whisper-models")
+    if baked.exists():
+        return baked
+    return DATA_DIR / "whisper-models"
+
+
+def _get_whisper():
+    """Modello caricato una volta sola (lazy), protetto da lock."""
+    global WHISPER_OBJ, WHISPER_ERROR
+    if WHISPER_OBJ is not None:
+        return WHISPER_OBJ
+    with WHISPER_LOCK:
+        if WHISPER_OBJ is not None:
+            return WHISPER_OBJ
+        if WHISPER_ERROR:
+            raise RuntimeError(WHISPER_ERROR)
+        try:
+            from faster_whisper import WhisperModel
+            WHISPER_OBJ = WhisperModel(
+                WHISPER_MODEL, device="cpu", compute_type="int8",
+                cpu_threads=WHISPER_THREADS,
+                download_root=str(_whisper_model_dir()))
+        except Exception as exc:  # niente karaoke, clip comunque
+            WHISPER_ERROR = f"trascrizione non disponibile ({type(exc).__name__})"
+            raise RuntimeError(WHISPER_ERROR) from exc
+        return WHISPER_OBJ
+
+
+def whisper_status() -> dict:
+    return {"enabled": WHISPER_ENABLED, "model": WHISPER_MODEL,
+            "loaded": WHISPER_OBJ is not None,
+            "error": WHISPER_ERROR or None}
+
+
+def transcribe_clip_words(wav_path: Path, start: float, end: float,
+                          lang: str) -> tuple[list[tuple[float, float, str]], str | None, str | None]:
+    """Parole con tempi ASSOLUTI nel video per il segmento [start,end].
+
+    Legge solo quel pezzo dal WAV 16kHz mono gia estratto e passa
+    l'audio come array numpy (niente decode PyAV). Ritorna
+    (words, lingua_rilevata, errore): in caso di errore words=[] e
+    la clip viene renderizzata senza karaoke.
+    """
+    if not WHISPER_ENABLED:
+        return [], None, "trascrizione disattivata sul server"
+    try:
+        import numpy as np
+        with wave.open(str(wav_path), "rb") as wav:
+            rate = wav.getframerate()
+            first = max(0, int(start * rate))
+            count = max(0, int((end - start) * rate))
+            wav.setpos(min(first, wav.getnframes()))
+            frames = wav.readframes(count)
+        if len(frames) < rate // 2:  # meno di mezzo secondo
+            return [], None, "audio troppo corto"
+        audio = (np.frombuffer(frames[:len(frames) - (len(frames) % 2)],
+                               dtype=np.int16).astype(np.float32) / 32768.0)
+        if float(np.abs(audio).mean()) < 0.001:
+            return [], None, "nessun parlato udibile nella clip"
+        model = _get_whisper()
+        segments, info = model.transcribe(
+            audio, language=None if lang == "auto" else lang,
+            word_timestamps=True, beam_size=1, vad_filter=True,
+            condition_on_previous_text=False)
+        words: list[tuple[float, float, str]] = []
+        for segment in segments:
+            for w in (segment.words or []):
+                text = (w.word or "").strip()
+                if text:
+                    words.append((start + float(w.start),
+                                  start + float(w.end), text))
+        if not words:
+            return [], getattr(info, "language", None), "nessun parlato riconosciuto nella clip"
+        return words, getattr(info, "language", None), None
+    except RuntimeError as exc:
+        return [], None, str(exc)
+    except Exception as exc:
+        return [], None, f"trascrizione fallita ({type(exc).__name__})"
+
+
 def process_job(job: Job) -> None:
     workdir = DATA_DIR / "jobs" / job.id
     workdir.mkdir(parents=True, exist_ok=True)
     source: Path | None = None
     wav_path: Path | None = None
     try:
-        if job.source_type == "upload":
-            uploaded = sorted(workdir.glob("source.*"))
-            if not uploaded:
-                raise RuntimeError("File caricato non trovato sul server.")
-            source = uploaded[0]
-            set_job(job, "analyzing", 30, "File ricevuto: analizzo il video")
-        else:
-            source = download_video(job, workdir)
+        uploaded = sorted(workdir.glob("source.*"))
+        if not uploaded:
+            raise RuntimeError("File caricato non trovato sul server.")
+        source = uploaded[0]
+        set_job(job, "analyzing", 30, "File ricevuto: analizzo il video")
         duration = probe_duration(source)
         if duration <= 0:
             raise RuntimeError("Durata video non leggibile.")
@@ -2463,10 +1623,9 @@ def process_job(job: Job) -> None:
         wav_path = workdir / "audio.wav"
         extract_wav(source, wav_path)
         rms, zcr = rms_series(wav_path)
-        # V11: sottotitoli caricati prima della scelta momenti, cosi' il
-        # parlato vicino al picco pesa nello score.
-        subtitle_words, used_lang = load_subtitle_words_with_lang(workdir, job.sub_lang)
-        all_moments = choose_moments(rms, zcr, duration, MAX_CLIPS, subtitle_words)
+        # V21: niente sottotitoli YouTube; i momenti si scelgono
+        # sull'audio e il parlato si trascrive dopo, solo nelle clip.
+        all_moments = choose_moments(rms, zcr, duration, MAX_CLIPS, [])
         if not all_moments:
             raise RuntimeError("Nessun momento utilizzabile trovato nel video.")
         # V14: il cap clip e' il vero confine Free/Premium (un video
@@ -2484,12 +1643,6 @@ def process_job(job: Job) -> None:
         moments = all_moments[:allowed]
         save_job(job)
         has_audio = probe_has_audio(source)
-        with JOBS_LOCK:
-            if job.sub_lang_used is None:
-                job.sub_lang_used = used_lang
-                job.sub_fallback = bool(
-                    used_lang and used_lang != _sub_lang_order(job.sub_lang)[0]
-                )
 
         facecam = None
         if job.layout == "split":
@@ -2503,22 +1656,38 @@ def process_job(job: Job) -> None:
         note = ""
         if job.layout == "split" and not facecam:
             note = " (facecam non trovata: uso layout sfocato)"
-        set_job(job, "rendering", 65, f"Creo {len(moments)} clip verticali{note}")
+        set_job(job, "rendering", 65,
+                f"Creo {len(moments)} clip verticali con karaoke{note}")
         clips: list[dict[str, Any]] = []
         used_titles: set[str] = set()
         render_started = time.time()
         for index, moment in enumerate(moments, start=1):
             filename = f"clip-{index}-score-{moment['score']}.mp4"
             out_path = workdir / filename
+            # V21: trascrivi solo questo segmento, poi brucia il karaoke.
+            clip_words, detected_lang, karaoke_error = ([], None, "niente audio")
+            if has_audio and wav_path is not None:
+                set_job(job, "rendering",
+                        65 + int(30 * (index - 1) / len(moments)),
+                        f"Clip {index} di {len(moments)}: ascolto la voce e "
+                        "scrivo i sottotitoli karaoke")
+                clip_words, detected_lang, karaoke_error = transcribe_clip_words(
+                    wav_path, float(moment["start"]), float(moment["end"]),
+                    job.sub_lang)
+                if detected_lang and job.sub_lang_used is None:
+                    with JOBS_LOCK:
+                        job.sub_lang_used = detected_lang
             subtitles_burned, layout_used = render_clip(
-                source, moment, subtitle_words, job.layout, out_path, workdir, facecam,
+                source, moment, clip_words, job.layout, out_path, workdir, facecam,
                 has_audio=has_audio,
             )
+            if not subtitles_burned and not karaoke_error:
+                karaoke_error = "nessun parlato riconosciuto nella clip"
             poster_name = f"clip-{index}-poster.jpg"
             poster_at = min(2.0, max(0.0, moment["peak_time"] - moment["start"]))
             has_poster = make_poster(out_path, workdir / poster_name, poster_at)
             title, hashtags = suggest_title(
-                moment, subtitle_words,
+                moment, clip_words,
                 advanced=PLANS.get(job.plan, PLANS['free'])['advanced_titles'],
                 used_titles=used_titles, index=index - 1)
             clips.append(
@@ -2532,8 +1701,9 @@ def process_job(job: Job) -> None:
                     "size_bytes": out_path.stat().st_size,
                     "subtitles_burned": subtitles_burned,
                     "subtitles_karaoke": subtitles_burned,
-                    "subtitles_lang": job.sub_lang_used if subtitles_burned else None,
-                    "subtitles_fallback": bool(job.sub_fallback and subtitles_burned),
+                    "subtitles_lang": (detected_lang or job.sub_lang_used) if subtitles_burned else None,
+                    "subtitles_fallback": False,
+                    "karaoke_error": None if subtitles_burned else karaoke_error,
                     "layout_used": layout_used,
                     "facecam_detected": bool(facecam) if job.layout == "split" else None,
                     "facecam_box": (
@@ -2580,7 +1750,7 @@ def process_job(job: Job) -> None:
     finally:
         # Sorgente (fino a GB), audio e copia cookie non restano su disco
         # ne in caso di successo ne di errore: niente spreco ne esposizione.
-        for temporary in [source, wav_path, workdir / "cookies.txt"]:
+        for temporary in [source, wav_path]:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
@@ -2733,11 +1903,8 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "service": "clipforge-cloud",
                     "version": VERSION,
-                    "features": ["facecam-tracker","karaoke","upload","zip-download","job-recovery","titles","smart-moments","posters","loudness","calendar","ics-export","csv-export","youtube-studio-checklist","credits","plans","owner-unlimited","waitlist","auto-ytdlp-update","pot-auto-restart","client-rotation","warp-egress"],
-                    "pot_provider": pot_provider_alive(),
-                    "warp": warp_status(),
-                    "yt_dlp_version": YTDLP_VERSION or None,
-                    "yt_dlp": shutil.which("yt-dlp") is not None,
+                    "features": ["facecam-tracker","karaoke","whisper-karaoke","upload-only","zip-download","job-recovery","titles","smart-moments","posters","loudness","calendar","ics-export","csv-export","youtube-studio-checklist","credits","plans","owner-unlimited","waitlist"],
+                    "whisper": whisper_status(),
                     "ffmpeg": shutil.which("ffmpeg") is not None,
                     "auth_required": bool(API_KEY),
                     "calendar_timezone": CALENDAR_TIMEZONE,
@@ -2934,9 +2101,9 @@ class Handler(BaseHTTPRequestHandler):
         layout = query.get("layout", ["blur"])[0].lower()
         if layout not in {"blur", "split", "crop"}:
             layout = "blur"
-        sub_lang = query.get("sublang", ["it"])[0].lower()
+        sub_lang = query.get("sublang", ["auto"])[0].lower()
         if sub_lang not in {"it", "en", "auto"}:
-            sub_lang = "it"
+            sub_lang = "auto"
         filename = query.get("filename", ["video.mp4"])[0]
         suffix = Path(filename).suffix.lower()
         if suffix not in {".mp4", ".webm", ".mkv", ".mov", ".m4v"}:
@@ -3097,387 +2264,13 @@ class Handler(BaseHTTPRequestHandler):
             save_job(job)  # piano nel job.json: mai servito dai file (whitelist)
             self.json_response(200, {"ok": True, "schedule": plan})
             return
-        if parsed.path != "/api/jobs":
-            self.json_response(404, {"ok": False, "error": "Endpoint non trovato."})
+        if parsed.path == "/api/jobs":
+            # V21: niente download da link (YouTube blocca gli IP dei
+            # server gratuiti). Solo upload file, con karaoke Whisper.
+            self.json_response(410, {"ok": False, "code": "upload_only",
+                "error": "Il download da link non e' piu' disponibile: carica il file video."})
             return
-        if not self.authorized():
-            self.json_response(401, {"ok": False, "error": "Chiave API non valida."})
-            return
-        if self.rate_limited():
-            self.json_response(429, {"ok": False, "error": "Troppi lavori nell'ultima ora."})
-            return
-        if not self.owner_key_gate():
-            return
-        if not self.credits_gate():
-            return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            length = -1
-        # Content-Length negativo faceva leggere fino a EOF (hang);
-        # un payload non-oggetto faceva crashare payload.get().
-        if length < 0 or length > 64 * 1024:
-            self.json_response(400, {"ok": False, "error": "Dati non validi."})
-            return
-        try:
-            payload = json.loads(self.rfile.read(length) or b"{}")
-        except (ValueError, json.JSONDecodeError):
-            self.json_response(400, {"ok": False, "error": "Dati non validi."})
-            return
-        if not isinstance(payload, dict):
-            self.json_response(400, {"ok": False, "error": "Dati non validi."})
-            return
-
-        url = str(payload.get("url", "")).strip()
-        rights = payload.get("rights_confirmed") is True
-        layout = str(payload.get("layout", "blur")).lower()
-        if layout not in {"blur", "split", "crop"}:
-            layout = "blur"
-        sub_lang = str(payload.get("sub_lang", "it")).lower()
-        if sub_lang not in {"it", "en", "auto"}:
-            sub_lang = "it"
-        if not rights:
-            self.json_response(
-                400,
-                {
-                    "ok": False,
-                    "error": "Conferma che il video è tuo o che hai il permesso di usarlo.",
-                },
-            )
-            return
-        video_id = extract_video_id(url)
-        if not video_id:
-            self.json_response(400, {"ok": False, "error": "Link YouTube non valido."})
-            return
-
-        job = Job(
-            id=str(uuid.uuid4()),
-            video_id=video_id,
-            url=f"https://www.youtube.com/watch?v={video_id}",
-            layout=layout,
-            sub_lang=sub_lang,
-            plan=self.plan_for(),
-            identity=self.identity(),
-            client_ip=self.client_address[0],
-        )
-        # Controllo limite + registrazione atomici (niente race tra POST).
-        with JOBS_LOCK:
-            active = sum(
-                1
-                for existing in JOBS.values()
-                if existing.status in {"queued", "downloading", "analyzing", "rendering"}
-            )
-            if active < MAX_ACTIVE_JOBS:
-                JOBS[job.id] = job
-        if active >= MAX_ACTIVE_JOBS:
-            self.json_response(
-                429,
-                {
-                    "ok": False,
-                    "error": "Il server è già occupato con altri lavori. Riprova tra qualche minuto.",
-                },
-            )
-            return
-        save_job(job)
-        EXECUTOR.submit(process_job, job)
-        self.json_response(202, {"ok": True, "job": job.public()})
-
-
-
-def warp_status() -> dict:
-    """Stato WARP per /health, senza esporre IP o chiavi."""
-    warp_dir = DATA_DIR / "warp"
-    return {
-        "enabled": WARP_ENABLED,
-        "binaries": bool(shutil.which("wgcf") and shutil.which("wireproxy")),
-        "registered": (warp_dir / "wgcf-account.toml").exists(),
-        "alive": bool(WARP_PROC is not None and WARP_PROC.poll() is None
-                      and WARP_OK),
-    }
-
-
-def _warp_proxy_url() -> str:
-    return f"socks5h://127.0.0.1:{WARP_SOCKS_PORT}"
-
-
-def _warp_port_open() -> bool:
-    import socket
-    try:
-        with socket.create_connection(("127.0.0.1", WARP_SOCKS_PORT),
-                                      timeout=2):
-            return True
-    except OSError:
-        return False
-
-
-def _warp_egress_ok() -> bool:
-    """Verifica che l'uscita sia davvero WARP (trace Cloudflare)."""
-    curl = shutil.which("curl")
-    if not curl:
-        return _warp_port_open()
-    try:
-        out = subprocess.run(
-            [curl, "-fsS", "--max-time", "15",
-             "--proxy", _warp_proxy_url(),
-             "https://www.cloudflare.com/cdn-cgi/trace"],
-            capture_output=True, text=True, timeout=25)
-        return out.returncode == 0 and any(
-            line.startswith("warp=") and line.strip() != "warp=off"
-            for line in out.stdout.splitlines())
-    except Exception:
-        return False
-
-
-def ensure_warp() -> str | None:
-    """Avvia WARP userspace se possibile; None = fallback V16.
-
-    Registrazione wgcf una tantum in DATA_DIR/warp (account e
-    profilo WireGuard persistono tra i riavvii dove il disco e'
-    persistente, es. Cloady). wireproxy espone SOCKS5 solo su
-    127.0.0.1: nessun TUN, nessun privilegio, ~10-20MB RAM.
-    Qualsiasi errore -> None e cooldown 10 minuti, il download
-    continua con la rotazione normale.
-    """
-    global WARP_PROC, WARP_OK, WARP_LAST_FAIL
-    if not WARP_ENABLED:
-        return None
-    if WARP_OK and WARP_PROC is not None and WARP_PROC.poll() is None \
-            and _warp_port_open():
-        return _warp_proxy_url()
-    if time.time() - WARP_LAST_FAIL < 600:
-        return None
-    with WARP_LOCK:
-        if WARP_OK and WARP_PROC is not None and WARP_PROC.poll() is None \
-                and _warp_port_open():
-            return _warp_proxy_url()
-        if time.time() - WARP_LAST_FAIL < 600:
-            return None
-        try:
-            wgcf = shutil.which("wgcf")
-            wireproxy = shutil.which("wireproxy")
-            if not wgcf or not wireproxy:
-                print("WARP non disponibile (wgcf/wireproxy mancanti)",
-                      flush=True)
-                WARP_LAST_FAIL = time.time()
-                return None
-            warp_dir = DATA_DIR / "warp"
-            warp_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                warp_dir.chmod(0o700)
-            except OSError:
-                pass
-            account = warp_dir / "wgcf-account.toml"
-            profile = warp_dir / "wgcf-profile.conf"
-            if not account.exists():
-                reg = subprocess.run(
-                    [wgcf, "register", "--accept-tos"],
-                    cwd=str(warp_dir), capture_output=True, text=True,
-                    timeout=90)
-                if reg.returncode != 0 or not account.exists():
-                    print("WARP registrazione fallita, fallback normale",
-                          flush=True)
-                    WARP_LAST_FAIL = time.time()
-                    return None
-                print("WARP registrato (una tantum, salvato su disco)",
-                      flush=True)
-            if not profile.exists():
-                gen = subprocess.run(
-                    [wgcf, "generate"], cwd=str(warp_dir),
-                    capture_output=True, text=True, timeout=60)
-                if gen.returncode != 0 or not profile.exists():
-                    print("WARP profilo non generato, fallback normale",
-                          flush=True)
-                    WARP_LAST_FAIL = time.time()
-                    return None
-            for secret in (account, profile):
-                try:
-                    secret.chmod(0o600)
-                except OSError:
-                    pass
-            conf = profile.read_text()
-            if "PersistentKeepalive" not in conf:
-                conf = conf.rstrip() + "\nPersistentKeepalive = 25\n"
-            conf += (f"\n[Socks5]\nBindAddress = "
-                     f"127.0.0.1:{WARP_SOCKS_PORT}\n")
-            conf_path = warp_dir / "wireproxy.conf"
-            conf_path.write_text(conf)
-            try:
-                conf_path.chmod(0o600)
-            except OSError:
-                pass
-            if WARP_PROC is not None and WARP_PROC.poll() is None:
-                try:
-                    WARP_PROC.terminate()
-                    WARP_PROC.wait(timeout=5)
-                except Exception:
-                    try:
-                        WARP_PROC.kill()
-                    except Exception:
-                        pass
-            WARP_OK = False
-            WARP_PROC = subprocess.Popen(
-                [wireproxy, "-c", str(conf_path)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-            for _ in range(15):
-                if WARP_PROC.poll() is not None:
-                    break
-                if _warp_port_open() and _warp_egress_ok():
-                    WARP_OK = True
-                    print("WARP attivo: download via egress Cloudflare",
-                          flush=True)
-                    return _warp_proxy_url()
-                time.sleep(1)
-            print("WARP non risponde, fallback normale", flush=True)
-            WARP_LAST_FAIL = time.time()
-            return None
-        except Exception as exc:
-            print(f"WARP saltato ({exc}), fallback normale", flush=True)
-            WARP_LAST_FAIL = time.time()
-            return None
-
-
-POT_LOCK = threading.Lock()
-POT_PROC: subprocess.Popen | None = None
-_POT_PING_CACHE = (0.0, False)
-
-
-def pot_provider_alive() -> bool:
-    """Ping bgutil con cache 10s (health viene chiamato spesso)."""
-    global _POT_PING_CACHE, POT_PROVIDER_OK
-    now = time.time()
-    if now - _POT_PING_CACHE[0] < 10:
-        return _POT_PING_CACHE[1]
-    ok = False
-    try:
-        import urllib.request
-        with urllib.request.urlopen(
-                "http://127.0.0.1:4416/ping", timeout=1) as resp:
-            ok = resp.status == 200
-    except Exception:
-        ok = False
-    _POT_PING_CACHE = (now, ok)
-    POT_PROVIDER_OK = ok
-    return ok
-
-
-def ensure_pot_provider() -> None:
-    """V16: bgutil deve essere vivo PRIMA del download.
-
-    V15 lo avviava una volta sola: se moriva o non partiva, restava
-    morto per sempre e i client mweb/tv_simply perdevano il PO token.
-    Ora: ping a ogni download, riavvio automatico se non risponde.
-    Resta lazy (parte solo per i link YouTube): ~140MB RAM idle sono
-    troppi da tenere sempre su Render free da 512MB.
-    """
-    global _POT_PING_CACHE
-    if pot_provider_alive():
-        return
-    with POT_LOCK:
-        _POT_PING_CACHE = (0.0, False)
-        if pot_provider_alive():
-            return
-        start_pot_provider()
-        _POT_PING_CACHE = (0.0, POT_PROVIDER_OK)
-
-
-def start_pot_provider() -> None:
-    """Avvia (o riavvia) bgutil PO-token provider su 127.0.0.1:4416."""
-    global POT_PROVIDER_OK, POT_PROC
-    if POT_PROC is not None and POT_PROC.poll() is None:
-        try:
-            POT_PROC.terminate()
-            POT_PROC.wait(timeout=5)
-        except Exception:
-            try:
-                POT_PROC.kill()
-            except Exception:
-                pass
-    POT_PROVIDER_OK = False
-    deno = shutil.which("deno")
-    entry = BGUTIL_HOME / "src" / "main.ts"
-    if not deno or not entry.exists():
-        print("PO token provider non disponibile (deno o bgutil mancanti)",
-              flush=True)
-        return
-    try:
-        POT_PROC = subprocess.Popen(
-            [deno, "run", "--allow-env", "--allow-net",
-             f"--allow-ffi={BGUTIL_HOME}", f"--allow-read={BGUTIL_HOME}",
-             str(entry)],
-            cwd=str(BGUTIL_HOME),
-            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
-        )
-    except Exception as exc:
-        print(f"PO token provider non avviato: {exc}", flush=True)
-        return
-    for _ in range(20):
-        if POT_PROC.poll() is not None:
-            break
-        if pot_provider_alive():
-            print("PO token provider attivo su 127.0.0.1:4416", flush=True)
-            return
-        time.sleep(1)
-    print("PO token provider non risponde: continuo senza", flush=True)
-
-
-def _ytdlp_version(cmd: list[str], pythonpath: str = "") -> str:
-    try:
-        env = dict(os.environ)
-        if pythonpath:
-            env["PYTHONPATH"] = pythonpath
-        out = subprocess.run(cmd + ["--version"], capture_output=True,
-                             text=True, timeout=30, env=env)
-        return out.stdout.strip().splitlines()[0] if out.returncode == 0 else ""
-    except Exception:
-        return ""
-
-
-def auto_update_ytdlp() -> None:
-    """V16: aggiorna yt-dlp da solo, senza rebuild ne' lavoro di Jack.
-
-    YouTube cambia client/protezioni di continuo e una versione
-    vecchia e' la causa piu' comune di rottura improvvisa. Installa
-    l'ultima yt-dlp[default] in DATA_DIR/pylibs (l'immagine Render e'
-    in sola lettura per l'utente clipforge) e la usa solo se parte
-    davvero; altrimenti resta quella dell'immagine. Il plugin bgutil
-    resta visibile dai site-packages di sistema.
-    """
-    global YTDLP_CMD, YTDLP_PYTHONPATH, YTDLP_VERSION
-    try:
-        YTDLP_VERSION = _ytdlp_version(["yt-dlp"])
-        if not YTDLP_AUTO_UPDATE:
-            return
-        target = DATA_DIR / "pylibs"
-        target.mkdir(parents=True, exist_ok=True)
-        result = subprocess.run(
-            [__import__("sys").executable, "-m", "pip", "install",
-             "--quiet", "--upgrade", "--target", str(target),
-             "--cache-dir", str(DATA_DIR / "pip-cache"),
-             "yt-dlp[default]"],
-            capture_output=True, text=True, timeout=240,
-        )
-        if result.returncode != 0:
-            print("Auto-update yt-dlp fallito, uso versione immagine",
-                  flush=True)
-            return
-        cmd = [__import__("sys").executable, "-m", "yt_dlp"]
-        version = _ytdlp_version(cmd, str(target))
-        if version:
-            with YTDLP_UPDATE_LOCK:
-                YTDLP_CMD = cmd
-                YTDLP_PYTHONPATH = str(target)
-                YTDLP_VERSION = version
-            print(f"yt-dlp aggiornato automaticamente: {version}", flush=True)
-    except Exception as exc:
-        print(f"Auto-update yt-dlp saltato: {exc}", flush=True)
-    finally:
-        YTDLP_UPDATE_DONE.set()
-
-
-def ensure_ytdlp_fresh(wait_seconds: int = 120) -> None:
-    """Al primo download aspetta l'auto-update (max 2 minuti)."""
-    if YTDLP_AUTO_UPDATE and not YTDLP_UPDATE_DONE.is_set():
-        YTDLP_UPDATE_DONE.wait(timeout=wait_seconds)
+        self.json_response(404, {"ok": False, "error": "Endpoint non trovato."})
 
 
 class ClipForgeServer(ThreadingHTTPServer):
@@ -3495,7 +2288,6 @@ def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     restore_jobs()  # V10: recupera job/clip gia su disco
     threading.Thread(target=cleanup_old_jobs, daemon=True).start()
-    threading.Thread(target=auto_update_ytdlp, daemon=True).start()
     print(f"ClipForge Cloud in ascolto su {HOST}:{PORT}, dati in {DATA_DIR}", flush=True)
     ClipForgeServer((HOST, PORT), Handler).serve_forever()
 
