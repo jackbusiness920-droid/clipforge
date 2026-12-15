@@ -105,7 +105,7 @@ MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "1500")) * 1024 * 1024
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v53-programmazione"
+VERSION = "v54-riquadro-streamer"
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base").strip() or "base"
 WHISPER_THREADS = max(1, int(os.getenv("WHISPER_THREADS", str(HEAVY_THREADS))))
@@ -3764,6 +3764,29 @@ def layout_filter(
                      oy + oh - crop_h * 0.82)
         tx = min(max(tx, 0.0), 1.0 - crop_w)
         ty = min(max(ty, 0.0), 1.0 - crop_h)
+        # V54 (feedback Jack): meglio un riquadro streamer piu'
+        # piccolo che uno sgranato a tutta larghezza. La scheda
+        # nitida viene ingrandita al massimo ~1,55x rispetto ai
+        # pixel reali del crop sorgente; intorno resta uno sfondo
+        # sfocato della stessa inquadratura e la fascia superiore
+        # si restringe, lasciando piu' altezza al gameplay. Se la
+        # facecam sorgente e' gia' grande, torna a tutta larghezza.
+        native_w = max(1.0, (source_w or 1920) * crop_w)
+        native_h = max(1.0, (source_h or 1080) * crop_h)
+        max_upscale = 1.55
+        card_w = int(min(width, native_w * max_upscale))
+        card_w = max(2, card_w - (card_w % 2))
+        card_h = int(round(card_w * native_h / native_w))
+        card_h = max(2, card_h - (card_h % 2))
+        if card_h > top_h:
+            card_h = top_h - (top_h % 2)
+            card_w = int(round(card_h * native_w / native_h))
+            card_w = max(2, min(width, card_w - (card_w % 2)))
+        pad = max(24, round(height * 0.022))
+        top_band_h = int(min(top_h, max(round(height * 0.24),
+                                         card_h + pad * 2)))
+        top_band_h -= top_band_h % 2
+        bot_h = height - top_band_h
         # Gameplay sotto: escludi facecam/overlay con margine ampio.
         # V51 partiva subito dopo il volto rilevato (x=0,18 nella
         # clip Jack) mentre l'overlay vero arrivava a x=0,255:
@@ -3828,9 +3851,14 @@ def layout_filter(
         base = (
             "[0:v]split=2[top][bottom];"
             f"[top]crop=w=iw*{crop_w:.4f}:h=ih*{crop_h:.4f}:x=iw*{tx:.4f}:y=ih*{ty:.4f},"
-            "hqdn3d=1.2:1.2:2.0:2.0,"
-            f"scale={width}:{top_h}:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd,crop={width}:{top_h},"
-            "unsharp=5:5:0.30:5:5:0.0[topv];"
+            "split=2[topbg][topfg];"
+            f"[topbg]scale={width//4}:{max(2, top_band_h//4)}:force_original_aspect_ratio=increase{sc},"
+            f"crop={width//4}:{max(2, top_band_h//4)},boxblur=18:6,"
+            f"scale={width}:{top_band_h}{sc},eq=brightness=-0.07:saturation=0.78[topbgb];"
+            "[topfg]hqdn3d=1.2:1.2:2.0:2.0,"
+            f"scale={card_w}:{card_h}:flags=lanczos+accurate_rnd,"
+            "unsharp=5:5:0.18:5:5:0.0[topcard];"
+            "[topbgb][topcard]overlay=(W-w)/2:(H-h)/2[topv];"
             f"[bottom]crop=w=iw*{game_w:.4f}:h=ih*{game_h:.4f}:x=iw*{gx:.4f}:y=ih*{gy:.4f},"
             f"scale={width}:{bot_h}:force_original_aspect_ratio=increase{sc},crop={width}:{bot_h}[bottomv];"
             "[topv][bottomv]vstack=inputs=2[base]"
@@ -3939,7 +3967,7 @@ def render_clip(
         # V11: volume uniforme tra clip + dissolvenze brevi (niente tagli secchi).
         clip_len = max(1.0, float(moment['end']) - float(moment['start']))
         command += ['-af', f'dynaudnorm=f=150:g=15,afade=t=in:st=0:d=0.12,afade=t=out:st={max(0.0, clip_len - 0.25):.2f}:d=0.25']
-    # V52: split con facecam a CRF16 (misurato: +3% tempo, file
+    # V54: split con facecam a CRF16 (misurato: +3% tempo, file
     # +17% su clip test; preset faster costava +40% tempo per un
     # guadagno visivo minimo su facecam sorgente piccola).
     crf = "16" if effective_layout == "split" and facecam else "17"
