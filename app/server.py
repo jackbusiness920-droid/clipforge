@@ -203,6 +203,53 @@ ALLOWED_ORIGIN = os.getenv("ALLOWED_ORIGIN", "").strip()
 # impostare PUBLIC_BASE_URL (gia' obbligatorio per checkout live).
 ALLOWED_HOSTS = os.getenv("ALLOWED_HOSTS", "").strip()
 MAX_DURATION = _env_int("MAX_DURATION_SECONDS",7200,60,86400)
+
+
+def _client_duration_seconds(value, size):
+    """V132 durata dichiarata dal browser: indizio, mai verita'.
+
+    Bug reale (video 26 min / 127 MB): alcuni container fanno
+    leggere al browser una durata assurda (timestamp di inizio
+    stream scambiato per durata, edit-list/timescale rotti) e
+    l'init rispondeva 400 "Durata non leggibile" su un file
+    valido. Ora un valore implausibile diventa durata IGNOTA
+    (None): l'upload parte col percorso gia' esistente per i
+    formati che il browser non legge (cap dimensione piano,
+    riserva disco da durata ignota, gate crediti minimo) e la
+    durata vera la decide il probe server in process_job, che
+    rifiuta >MAX_DURATION con messaggio chiaro e addebita i
+    crediti sulla durata vera. Un valore PLAUSIBILE oltre il
+    massimo resta invece bloccato prima dell'upload
+    (credits_gate too_long): niente upload sprecato per un
+    video davvero oltre 2 ore a bitrate normale.
+
+    Implausibile = non numero/bool/non finito/<=0; oltre
+    MAX_DURATION con bitrate medio < 32 KiB/s (256 kbps: un
+    video vero oltre 2 ore a quel peso e' quasi impossibile,
+    un timestamp container si'); sotto 8s ma file piu' pesante
+    del cap coerenza 4 MB/s (min 64 MB) gia' usato da
+    _upload_size_cap (durata minuscola su file grande =
+    metadata rotta, non un video corto vero)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        duration = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(duration) or duration <= 0:
+        return None
+    try:
+        nbytes = int(size)
+    except (TypeError, ValueError, OverflowError):
+        nbytes = 0
+    if duration > MAX_DURATION and nbytes > 0 \
+            and nbytes / duration < 32 * 1024:
+        return None
+    if duration < 8 and nbytes > max(64 * 1024 * 1024,
+                                     duration * 4 * 1024 * 1024):
+        return None
+    return duration
+
 MAX_CLIPS = _env_int("MAX_CLIPS",40,1,100)
 # V23 qualita' > quantita': 66 clip da 48 min erano troppe (Jack).
 # Soglia effettiva mai sotto 55 anche se un vecchio compose dice 45.
@@ -270,7 +317,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v131-settantasettesimo-passaggio"
+VERSION = "v132-durata-browser"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -16944,7 +16991,7 @@ INDEX_HTML = (
     "function showFile(){const f=droppedFile||fileInput.files[0];const pt=$(\"projecttitle\");window._fileInvalid=cfFileProblem(f);if(f&&pt&&!pt.value.trim())pt.value=f.name.replace(/\\.[^.]+$/,\"\").replace(/[_-]+/g,\" \");$(\"filename\").textContent=f?((window._fileInvalid?\"⚠ \":\"✓ \")+f.name+\" (\"+Math.max(1,Math.round(f.size/1048576))+\" MB)\"):\"\";drop.removeAttribute(\"aria-invalid\");drop.setAttribute(\"aria-label\",f?(\"File scelto: \"+f.name+\". Tocca per cambiarlo\"):\"Scegli il file video da caricare\");if(window._fileInvalid)st(window._fileInvalid,\"err\");\n"
     "window._fileDurationSec=null;window._fileHeight=0;window._fileMetaPending=!!f;if(f)setTimeout(function(){if(window._fileMetaPending&&(droppedFile||fileInput.files[0])===f){window._fileMetaPending=false;if(typeof updateEstimate===\"function\")updateEstimate()}},5000);\n"
     "if(f){try{const v=document.createElement(\"video\");v.preload=\"metadata\";const u=URL.createObjectURL(f);\n"
-    "v.onloadedmetadata=function(){if((droppedFile||fileInput.files[0])===f)window._fileMetaPending=false;try{if((droppedFile||fileInput.files[0])===f&&isFinite(v.duration)&&v.duration>0){window._fileDurationSec=v.duration;window._fileHeight=v.videoHeight||0;if(!window._fileInvalid&&v.duration<8){window._fileInvalid=\"Video troppo corto: servono almeno 8 secondi. Scegli un altro file.\";st(window._fileInvalid,\"err\")}else if(!window._fileInvalid&&v.duration>7200){window._fileInvalid=\"Video troppo lungo: massimo 2 ore. Scegli un file piu' corto.\";st(window._fileInvalid,\"err\")}}}catch(e){}URL.revokeObjectURL(u);if(typeof updateEstimate===\"function\")updateEstimate()};\n"
+    "v.onloadedmetadata=function(){if((droppedFile||fileInput.files[0])===f)window._fileMetaPending=false;try{if((droppedFile||fileInput.files[0])===f&&isFinite(v.duration)&&v.duration>0){window._fileDurationSec=((v.duration>7200&&f.size/v.duration<32768)||(v.duration<8&&f.size>Math.max(67108864,v.duration*4194304)))?null:v.duration;window._fileHeight=v.videoHeight||0;if(!window._fileInvalid&&window._fileDurationSec&&v.duration<8){window._fileInvalid=\"Video troppo corto: servono almeno 8 secondi. Scegli un altro file.\";st(window._fileInvalid,\"err\")}else if(!window._fileInvalid&&window._fileDurationSec&&v.duration>7200){window._fileInvalid=\"Video troppo lungo: massimo 2 ore. Scegli un file piu' corto.\";st(window._fileInvalid,\"err\")}}}catch(e){}URL.revokeObjectURL(u);if(typeof updateEstimate===\"function\")updateEstimate()};\n"
     "v.onerror=function(){if((droppedFile||fileInput.files[0])===f)window._fileMetaPending=false;if((droppedFile||fileInput.files[0])===f){window._fileDurationSec=null;window._fileHeight=0}URL.revokeObjectURL(u);if(typeof updateEstimate===\"function\")updateEstimate()};\n"
     "v.src=u}catch(e){}}\n"
     "if(typeof updateEstimate===\"function\")updateEstimate()}\n"
@@ -17051,7 +17098,7 @@ INDEX_HTML = (
     "// contenuto; upload pre-V82 ripartono con conferma esplicita.\n"
     "let _ckfp=\"\";try{const _sl=131072,_parts=[];for(let _i=0;_i<16;_i++){const _off=Math.min(Math.max(0,file.size-_sl),Math.floor((file.size-_sl)*_i/15));_parts.push(new Uint8Array(await file.slice(Math.max(0,_off),Math.min(file.size,Math.max(0,_off)+_sl)).arrayBuffer()))}const _tot=_parts.reduce((a,b)=>a+b.byteLength,0),_cat=new Uint8Array(_tot);let _pos=0;_parts.forEach(b=>{_cat.set(b,_pos);_pos+=b.byteLength});const _dg=await crypto.subtle.digest(\"SHA-256\",_cat);_ckfp=[...new Uint8Array(_dg)].map(b=>b.toString(16).padStart(2,\"0\")).join(\"\").slice(0,32)}catch(e){}\n"
     "if(!_ckfp)throw Error(\"Controllo integrita' non disponibile in questo browser: apri il sito in HTTPS con un browser aggiornato.\");\n"
-    "const initBody=JSON.stringify({filename:file.name,size:file.size,layout:$(\"layout\").value,sublang:$(\"sublang\").value,project_title:($(\"projecttitle\")?$(\"projecttitle\").value.trim():\"\"),duration_seconds:(window._fileDurationSec||null),source_height:(window._fileHeight||0),client_key:(\"v3|\"+_ckfp+\"|\"+file.size)});\n"
+    "const initBody=JSON.stringify({filename:file.name,size:file.size,layout:$(\"layout\").value,sublang:$(\"sublang\").value,project_title:($(\"projecttitle\")?$(\"projecttitle\").value.trim():\"\"),duration_seconds:((_d=>_d&&isFinite(_d)&&_d>0&&!(_d>7200&&file.size/_d<32768)&&!(_d<8&&file.size>Math.max(67108864,_d*4194304))?_d:null)(window._fileDurationSec)),source_height:(window._fileHeight||0),client_key:(\"v3|\"+_ckfp+\"|\"+file.size)});\n"
     "let init;\n"
     "// V112 Annulla visibile anche durante attesa init busy (fino a ~90min): prima solo dopo init riuscito, unica uscita ricaricare la pagina.\n"
     "{const cb0=$(\"cancelupload\");if(cb0){cb0.style.display=\"\";cb0.disabled=false;cb0.textContent=\"Annulla caricamento\";cb0.onclick=()=>{state.cancelled=true;window._cfUploadCancelled=true;window._cfUploadGen++;abortAll();cb0.style.display=\"none\";st(\"Caricamento annullato.\",\"err\");finishBtn()}}}\n"
@@ -33447,9 +33494,15 @@ def _load_upload_meta(upload_id: str) -> dict[str, Any] | None:
     # non lo cappava. Tetto = riserva ricalcolata da
     # durata/piano/altezza sanificati (stessa formula init/
     # resume, gia' cappata al 55% del disco) o floor prima clip.
-    _dur = _safe_float(data.get("duration_seconds"))
-    data["duration_seconds"] = (
-        min(_dur, float(MAX_DURATION)) if _dur > 0 else None)
+    # V132 stessa sanitizzazione dell'init anche in lettura
+    # meta: una durata salvata implausibile (meta legacy o
+    # MAX_DURATION abbassato tra init e resume) non deve
+    # resuscitare cappata a MAX in resume/finish/ledger.
+    # Niente ricap dopo l'helper: un >MAX plausibile resta
+    # >MAX, cosi' credits_gate risponde too_long; riserva e
+    # cap dimensione sono gia' limitati da piano/MAX_CLIPS.
+    data["duration_seconds"] = _client_duration_seconds(
+        data.get("duration_seconds"), data.get("size"))
     data["source_height"] = max(
         0, min(8640, _safe_int(data.get("source_height"))))
     _reserve_cap = max(
@@ -40773,24 +40826,21 @@ class Handler(BaseHTTPRequestHandler):
         if size > MAX_UPLOAD_BYTES:
             self.json_response(413, {"ok": False, "error": f"File troppo grande (max {MAX_UPLOAD_BYTES // (1024*1024)} MB )."})
             return
-        duration = payload.get("duration_seconds")
-        if duration is not None:
-            if isinstance(duration, bool) \
-                    or not isinstance(duration, (int, float)) \
-                    or not math.isfinite(float(duration)) \
-                    or float(duration) < 0 or float(duration) > MAX_DURATION:
-                self.json_response(400, {"ok": False, "code": "bad_duration",
-                    "error": "Durata non leggibile: ricarica il file o prova un altro video."})
-                return
-            duration = float(duration)
-        source_height = payload.get("source_height", 0)
-        if isinstance(source_height, bool) \
-                or not isinstance(source_height, (int, float)) \
-                or not math.isfinite(float(source_height)) \
-                or float(source_height) < 0 or float(source_height) > 8640:
-            self.json_response(400, {"ok": False, "error": "Dati del video non validi: ricarica la pagina e riprova con lo stesso file."})
-            return
-        source_height = int(source_height)
+        # V132: durata browser implausibile = ignota, mai 400
+        # (vedi _client_duration_seconds). Plausibile oltre il
+        # massimo: credits_gate sotto risponde too_long chiaro
+        # prima dei byte; ignota: decide il probe server.
+        duration = _client_duration_seconds(
+            payload.get("duration_seconds"), size)
+        # V132 stessa regola per l'altezza dichiarata: valore
+        # implausibile = ignota (0), mai blocco upload. La
+        # riserva disco con altezza ignota su piano 4K assume
+        # gia' il tetto 4K; l'altezza vera la legge il probe.
+        _sh = payload.get("source_height", 0)
+        source_height = (int(_sh) if not isinstance(_sh, bool)
+                         and isinstance(_sh, (int, float))
+                         and math.isfinite(float(_sh))
+                         and 0 <= float(_sh) <= 8640 else 0)
         client_key = payload.get("client_key", "")
         if not isinstance(client_key, str) or len(client_key) > 400:
             self.json_response(400, {"ok": False,
