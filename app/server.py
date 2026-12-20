@@ -317,7 +317,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v133-paddle-free5"
+VERSION = "v134-facecam-layout-reale"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -27392,10 +27392,24 @@ def cluster_face_detections(
         _small_stable = bool(
             overlay and spread <= 0.035 and size_ratio <= 1.7
             and seen >= max(4, 0.12 * sampled_frames))
+        # V134 clip reale Jack: facecam piccola a sinistra a
+        # meta' altezza. Se il rettangolo statico sfugge a
+        # Canny (bordo scuro/fuso con HUD), un volto laterale
+        # davvero stabile e frequente non deve morire solo
+        # perche' manca l'overlay: avatar/HUD restano fuori
+        # per frequenza, spread e taglia minima.
+        _edge_small_stable = bool(
+            edge_cam and not central and spread <= 0.035
+            and _seed_spread <= 0.04 and size_ratio <= 1.7
+            and seen >= max(4, 0.12 * sampled_frames)
+            and face_w >= 0.028)
         stable = (spread <= 0.05 and _seed_spread <= 0.05
                   and size_ratio <= 1.9
-                  and (0.016 if _small_stable else 0.02) <= face_w <= 0.45
-                  and face_h >= (0.025 if _small_stable else 0.035)
+                  and (0.016 if (_small_stable or _edge_small_stable)
+                       else 0.02) <= face_w <= 0.45
+                  and face_h >= (0.025 if (_small_stable
+                                           or _edge_small_stable)
+                                 else 0.035)
                   and 0.065 <= cy <= 0.935)
         if not stable:
             continue
@@ -27425,7 +27439,8 @@ def cluster_face_detections(
         # sullo streamer vero). Volto piccolo in overlay piccolo
         # (ratio vero) resta ammesso.
         if face_w < 0.04 and not (
-                overlay and face_w >= 0.22 * float(overlay["w"])):
+                (overlay and face_w >= 0.22 * float(overlay["w"]))
+                or _edge_small_stable):
             continue
         if overlay and face_w < 0.16 * float(overlay["w"]):
             # V101 audit: duo in overlay largo (due volti stabili
@@ -27489,10 +27504,12 @@ def cluster_face_detections(
         # w0,35 seen90% = blur). Restano per i non-centro.
         if face_w > 0.16 and not corner and not _center_cam:
             score -= 0.35
-        if face_w < 0.04:
-            score -= 0.30  # V67 piccolo: avatar/HUD sospetto
-        elif face_w < 0.028:
-            score -= 0.12
+        if face_w < 0.028:
+            score -= 0.30  # minuscolo: avatar/HUD sospetto
+        elif face_w < 0.04:
+            # V134: piccolo ma laterale stabile/frequente =
+            # facecam vera possibile; penalita' contenuta.
+            score -= 0.12 if _edge_small_stable else 0.30
         if face_w > 0.30 and not _center_cam:
             score -= 0.18  # enorme anche in angolo: sospetto
         # V83 ritratto HUD ultra-statico: box Haar IDENTICO in
@@ -27672,14 +27689,14 @@ def cluster_face_detections(
         # V56 ancorato a un bordo qualsiasi (anche alto-centro /
         # lato-centro), non solo angolo; mai box centrale.
         _bcx, _bcy = box["x"] + box["w"] / 2, box["y"] + box["h"] / 2
-        anchored = (box["x"] <= 0.04 or box["x"] + box["w"] >= 0.96
-                    or box["y"] <= 0.04 or box["y"] + box["h"] >= 0.96)
+        anchored = (box["x"] <= 0.10 or box["x"] + box["w"] >= 0.90
+                    or box["y"] <= 0.06 or box["y"] + box["h"] >= 0.94)
         if not anchored or (0.35 < _bcx < 0.65 and 0.35 < _bcy < 0.65):
             continue
         # V102 overlay duo largo (fino a 0,55): singolo stabile
         # rimasto solo nella cam larga non cade in blur.
-        if not (0.13 <= box["w"] <= 0.55
-                and 0.10 <= box["h"] <= 0.32):
+        if not (0.10 <= box["w"] <= 0.55
+                and 0.07 <= box["h"] <= 0.35):
             continue
         inside = [d for d in detections
                   if box["x"] <= d[1] + d[3] / 2 <= box["x"] + box["w"]
@@ -27751,38 +27768,79 @@ def detect_overlay_boxes(gray_frames: list[Any]) -> list[dict[str, Any]]:
         return []
     try:
         height, width = gray_frames[0].shape[:2]
-        accum = np.zeros((height, width), dtype=np.uint16)
-        for gray in gray_frames:
-            if gray.shape[:2] != (height, width):
-                gray = cv2.resize(gray, (width, height))
-            edges = cv2.Canny(cv2.GaussianBlur(gray, (3, 3), 0), 60, 160)
-            accum += (edges > 0).astype(np.uint16)
-        static = (accum >= max(3, int(0.55 * len(gray_frames)))).astype("uint8") * 255
-        # Chiudi piccoli buchi nelle cornici prima dei contorni.
-        static = cv2.morphologyEx(
-            static, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-        contours, _ = cv2.findContours(
-            static, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        boxes: list[dict[str, Any]] = []
-        for contour in contours:
-            x, y, w, h = cv2.boundingRect(contour)
-            area_ratio = (w * h) / float(width * height)
-            if not (0.025 <= area_ratio <= 0.20):
-                continue
-            if w < width * 0.13 or h < height * 0.10:
-                continue
-            aspect = w / max(1, h)
-            if not (0.95 <= aspect <= 3.4):  # V101 anche duo-cam larga
-                continue
-            # Overlay streamer: ancorato a un bordo/angolo, non in mezzo.
-            near_edge = (x <= width * 0.06 or y <= height * 0.06
-                         or x + w >= width * 0.94 or y + h >= height * 0.94)
-            if not near_edge:
-                continue
-            boxes.append({"x": x / width, "y": y / height,
-                          "w": w / width, "h": h / height})
-        boxes.sort(key=lambda b: b["w"] * b["h"], reverse=True)
-        return boxes[:8]
+        frames = [
+            gray if gray.shape[:2] == (height, width)
+            else cv2.resize(gray, (width, height))
+            for gray in gray_frames]
+        # V134: prima soglie storiche, poi un tentativo piu'
+        # sensibile per cornici scure/poco contrastate. I box
+        # da soli non promuovono nessuno: serve sempre un volto
+        # stabile dentro (cluster/fallback), quindi minimappa
+        # e chat restano solo candidati.
+        for canny_lo, canny_hi, persist in (
+                (60, 160, 0.55), (40, 120, 0.45)):
+            accum = np.zeros((height, width), dtype=np.uint16)
+            for gray in frames:
+                edges = cv2.Canny(
+                    cv2.GaussianBlur(gray, (3, 3), 0),
+                    canny_lo, canny_hi)
+                accum += (edges > 0).astype(np.uint16)
+            static = (accum >= max(
+                3, int(persist * len(frames)))).astype("uint8") * 255
+            static = cv2.morphologyEx(
+                static, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+            # RETR_TREE: una cornice facecam dentro un contorno
+            # esterno fuso con HUD/minimappa deve restare
+            # visibile come sottorettangolo.
+            contours, _ = cv2.findContours(
+                static, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+            boxes: list[dict[str, Any]] = []
+            for contour in contours:
+                x, y, w, h = cv2.boundingRect(contour)
+                area_ratio = (w * h) / float(width * height)
+                # V134 cam 16:9 piccola: area=w*h; con w=0,15
+                # e h=0,15 area 0,0225 cadeva sotto il vecchio
+                # gate 0,025 pur essendo una facecam vera.
+                if not (0.012 <= area_ratio <= 0.20):
+                    continue
+                if w < width * 0.10 or h < height * 0.07:
+                    continue
+                aspect = w / max(1, h)
+                if not (0.75 <= aspect <= 3.4):
+                    continue
+                near_edge = (
+                    x <= width * 0.10 or y <= height * 0.08
+                    or x + w >= width * 0.90
+                    or y + h >= height * 0.92)
+                if not near_edge:
+                    continue
+                cand = {"x": x / width, "y": y / height,
+                        "w": w / width, "h": h / height}
+                # Dedupe quasi-identici da contorni annidati:
+                # tieni il piu' specifico (area minore).
+                dup = None
+                for old in boxes:
+                    ix = max(0.0, min(cand["x"] + cand["w"],
+                                      old["x"] + old["w"])
+                             - max(cand["x"], old["x"]))
+                    iy = max(0.0, min(cand["y"] + cand["h"],
+                                      old["y"] + old["h"])
+                             - max(cand["y"], old["y"]))
+                    inter = ix * iy
+                    union = (cand["w"] * cand["h"]
+                             + old["w"] * old["h"] - inter)
+                    if union > 0 and inter / union > 0.82:
+                        dup = old
+                        break
+                if dup is None:
+                    boxes.append(cand)
+                elif cand["w"] * cand["h"] < dup["w"] * dup["h"]:
+                    boxes[boxes.index(dup)] = cand
+            if boxes:
+                boxes.sort(key=lambda b: b["w"] * b["h"],
+                           reverse=True)
+                return boxes[:12]
+        return []
     except Exception:
         return []
 
@@ -27843,6 +27901,69 @@ def _face_cascades(cv2: Any) -> list:
                     loaded.append((name, cascade))
         _FACE_CASCADES = loaded
     return _FACE_CASCADES
+
+
+def _scan_enlarged_edge_tiles(
+        cv2: Any, cascades: list, gray0: Any,
+        frame_idx: int) -> list[tuple[int, float, float, float, float]]:
+    """V134 tile laterali sovrapposti con enhancement locale.
+
+    Clip reale Jack: facecam piccola a sinistra a meta'
+    altezza (centro y circa 0,49). I vecchi quattro quadranti
+    d'angolo 45%x45% la tagliavano in due (alto fino a 0,45,
+    basso da 0,55): il volto non era mai intero in un crop
+    ingrandito. Ora sei tile ai bordi sinistro/destro con
+    y=0/0,275/0,55 coprono tutta l'altezza con overlap.
+    Enhancement CLAHE sul tile grezzo, non sul frame intero
+    dominato dal gameplay: una cam scura non resta schiacciata.
+    Solo passata 2/strong, mai nella probe economica.
+    """
+    found: list[tuple[int, float, float, float, float]] = []
+    try:
+        sh, sw = gray0.shape[:2]
+        cw, ch = int(sw * 0.36), int(sh * 0.42)
+        if cw < 40 or ch < 40:
+            return found
+        clahe = None
+        try:
+            clahe = cv2.createCLAHE(
+                clipLimit=2.5, tileGridSize=(8, 8))
+        except Exception:
+            clahe = None
+        for qx in (0, sw - cw):
+            for qy in (0, int(sh * 0.29), sh - ch):
+                crop = gray0[qy:qy + ch, qx:qx + cw]
+                if crop.size == 0:
+                    continue
+                local = clahe.apply(crop) if clahe is not None \
+                    else cv2.equalizeHist(crop)
+                big = cv2.resize(local, None, fx=1.8, fy=1.8)
+                for name, cascade in cascades:
+                    # Profilo costoso: solo tile centrali,
+                    # dove la vecchia geometria era cieca.
+                    if "profile" in name and qy not in (
+                            int(sh * 0.29),):
+                        continue
+                    images = [big]
+                    if "profile" in name:
+                        images.append(cv2.flip(big, 1))
+                    for image in images:
+                        flipped = image is not big
+                        faces = cascade.detectMultiScale(
+                            image, scaleFactor=1.05,
+                            minNeighbors=2, minSize=(20, 20))
+                        for fx, fy, fw, fh in faces[:24]:
+                            _fx = (big.shape[1] - fx - fw) \
+                                if flipped else fx
+                            found.append((
+                                frame_idx,
+                                (qx + _fx / 1.8) / sw,
+                                (qy + fy / 1.8) / sh,
+                                (fw / 1.8) / sw,
+                                (fh / 1.8) / sh))
+    except Exception:
+        return found
+    return found
 
 
 class _FfmpegFrameCapture:
@@ -28000,6 +28121,7 @@ def detect_facecam_with_diagnostics(
         def scan(pass_no: int) -> tuple[list[tuple[int, float, float, float, float]], int]:
             found: list[tuple[int, float, float, float, float]] = []
             read = 0
+            tile_frames = 0
             target_w = 640 if pass_no == 1 else 800
             use_cascades = cascades[:1] if pass_no == 1 else cascades[:2]
             for frame_idx, moment in enumerate(times):
@@ -28068,36 +28190,14 @@ def detect_facecam_with_diagnostics(
                             for fx, fy, fw, fh in faces[:24]:
                                 x = (sw - fx - fw) / sw if flipped else fx / sw
                                 found.append((frame_idx, x, fy / sh, fw / sw, fh / sh))
-                # V51: angoli ingranditi SEMPRE in seconda passata.
-                # Prima si saltavano se il frame aveva gia' una faccia
-                # qualsiasi: bastava il personaggio gameplay per non
-                # cercare mai lo streamer piccolo in angolo (clip Jack).
-                if pass_no > 1:
-                    cw, ch = int(sw * 0.45), int(sh * 0.45)
-                    for qx, qy in ((0, 0), (sw - cw, 0), (0, sh - ch), (sw - cw, sh - ch)):
-                        crop = variants[-1][qy:qy + ch, qx:qx + cw]
-                        if crop.size == 0:
-                            continue
-                        big = cv2.resize(crop, None, fx=1.8, fy=1.8)
-                        # V55: anche cascade profilo (e flip) negli
-                        # angoli: streamer di profilo che guarda il
-                        # secondo monitor non e' frontale.
-                        for _name, cascade in cascades:
-                            _imgs = [big]
-                            if "profile" in _name:
-                                _imgs.append(cv2.flip(big, 1))
-                            for _img in _imgs:
-                                _flip = _img is not big
-                                faces = cascade.detectMultiScale(
-                                    _img, scaleFactor=1.03,
-                                    minNeighbors=2, minSize=(18, 18))
-                                for fx, fy, fw, fh in faces[:24]:
-                                    _fx = (big.shape[1] - fx - fw) if _flip else fx
-                                    found.append((frame_idx,
-                                                  (qx + _fx / 1.8) / sw,
-                                                  (qy + fy / 1.8) / sh,
-                                                  (fw / 1.8) / sw,
-                                                  (fh / 1.8) / sh))
+                # V134 tile laterali sovrapposti sempre in
+                # seconda passata: coprono anche meta' altezza,
+                # dove i vecchi quadranti d'angolo tagliavano
+                # la facecam in due (clip reale Jack).
+                if pass_no > 1 and tile_frames < 18:
+                    tile_frames += 1
+                    found.extend(_scan_enlarged_edge_tiles(
+                        cv2, cascades, gray0, frame_idx))
                 del gray0, variants
             return _dedupe_detections(found), read
 
@@ -28134,16 +28234,21 @@ def detect_facecam_with_diagnostics(
                              "frames_read": max(sampled, sampled2),
                              "detections": len(detections2),
                              "overlay_boxes": len(overlay_boxes)})
+                # V134 unisci le evidenze: la passata 2 e'
+                # sottocampionata, buttare la passata 1 perdeva
+                # uno streamer intermittente gia' visto.
+                detections = _dedupe_detections(
+                    list(detections) + list(detections2))
                 result2 = (cluster_face_detections(
-                    detections2, sampled2 or sampled, overlay_boxes,
+                    detections, sampled or sampled2, overlay_boxes,
                     source_aspect=_src_aspect)
-                    if (sampled2 or sampled) else None)
-                sampled = sampled2 or sampled
-                detections = detections2
+                    if (sampled or sampled2) else None)
+                sampled = sampled or sampled2
                 if result2 is not None and (
                         result2.get("method") in {
                             "overlay-cluster", "corner-cluster",
-                            "edge-cluster", "overlay-weak-face"}
+                            "edge-cluster", "overlay-weak-face",
+                            "overlay-duo"}
                         or float(result2.get("frames_seen", 0) or 0)
                         >= 0.25 * max(1, sampled)):
                     result = result2
@@ -28159,10 +28264,11 @@ def detect_facecam_with_diagnostics(
             detections2, sampled2 = scan(2)
             diag.update({"passes": 2, "frames_read": max(sampled, sampled2),
                          "detections": len(detections2)})
-            # Denominatore = frame davvero scansionati in passata 2
-            # (sottocampionata), non quelli della passata 1.
-            sampled = sampled2 or sampled
-            detections = detections2
+            # V134 evidenze unite, denominatore = frame unici
+            # della passata 1 (la 2 e' un sottoinsieme).
+            detections = _dedupe_detections(
+                list(detections) + list(detections2))
+            sampled = sampled or sampled2
             overlay_boxes = detect_overlay_boxes(overlay_frames)
             diag["overlay_boxes"] = len(overlay_boxes)
             result = (cluster_face_detections(detections, sampled, overlay_boxes,
@@ -28402,6 +28508,39 @@ def _regime_match(group: dict[str, Any] | None,
                 and 0.5 <= group["w"] / _single_face_w(box, ref[2]) <= 2.0:
             return box
     return None
+
+
+def _fullcam_detections(
+        detections: list[tuple[int, float, float, float, float]],
+        global_box: Any) -> dict[int, tuple[float, float, float, float]]:
+    """V134 frame in cui la sorgente e' facecam piena.
+
+    Volto grande e centrale, con la piccola facecam globale
+    assente in quel frame: e' il cambio scena streamer a
+    tutto schermo (clip reale Jack), non un NPC centrale
+    mentre la facecam piccola resta visibile.
+    """
+    global_frames = (_presence_frames(detections, global_box)
+                     if global_box else set())
+    out: dict[int, tuple[float, float, float, float]] = {}
+    for det in detections or []:
+        try:
+            frame_idx = int(det[0])
+            x, y, w, h = (float(det[1]), float(det[2]),
+                          float(det[3]), float(det[4]))
+        except (TypeError, ValueError, IndexError, OverflowError):
+            continue
+        if frame_idx in global_frames:
+            continue
+        cx, cy = x + w / 2, y + h / 2
+        if not (0.10 <= w <= 0.38 and h >= 0.14
+                and 0.28 <= cx <= 0.72
+                and 0.22 <= cy <= 0.78):
+            continue
+        old = out.get(frame_idx)
+        if old is None or w * h > old[2] * old[3]:
+            out[frame_idx] = (x, y, w, h)
+    return out
 
 
 def choose_segment_facecam(
@@ -28657,7 +28796,6 @@ def _scan_face_times(capture: Any, cv2: Any, cascades: list,
                     tileGridSize=(8, 8)).apply(gray0))
             except Exception:
                 pass
-        del gray0
         for _name, cascade in use_cascades:
             for gray in variants:
                 images = [gray]
@@ -28676,37 +28814,11 @@ def _scan_face_times(capture: Any, cv2: Any, cascades: list,
                         found.append((frame_idx, x, fy / sh,
                                       fw / sw, fh / sh))
         if strong:
-            # Angoli ingranditi come passata 2 globale: volto
-            # piccolo in angolo sotto minSize a frame intero.
-            cw, ch = int(sw * 0.45), int(sh * 0.45)
-            if cw > 0 and ch > 0:
-                for qx, qy in ((0, 0), (sw - cw, 0),
-                               (0, sh - ch),
-                               (sw - cw, sh - ch)):
-                    crop = variants[-1][qy:qy + ch, qx:qx + cw]
-                    if crop.size == 0:
-                        continue
-                    big = cv2.resize(crop, None, fx=1.8, fy=1.8)
-                    for _name, cascade in cascades:
-                        _imgs = [big]
-                        if "profile" in _name:
-                            _imgs.append(cv2.flip(big, 1))
-                        for _img in _imgs:
-                            _flip = _img is not big
-                            faces = cascade.detectMultiScale(
-                                _img, scaleFactor=1.03,
-                                minNeighbors=2,
-                                minSize=(18, 18))
-                            for fx, fy, fw, fh in faces[:24]:
-                                _fx = (big.shape[1] - fx - fw) \
-                                    if _flip else fx
-                                found.append(
-                                    (frame_idx,
-                                     (qx + _fx / 1.8) / sw,
-                                     (qy + fy / 1.8) / sh,
-                                     (fw / 1.8) / sw,
-                                     (fh / 1.8) / sh))
-        del variants
+            # V134 tile laterali sovrapposti come passata 2
+            # globale: anche meta' altezza, enhancement locale.
+            found.extend(_scan_enlarged_edge_tiles(
+                cv2, cascades, gray0, frame_idx))
+        del gray0, variants
     return _dedupe_detections(found), read, overlay_frames, aspect
 
 
@@ -28813,6 +28925,7 @@ def detect_facecams_for_moments(
         # Probe e conferme in ordine di score (ordine dei momenti):
         # se il budget scade, le clip migliori sono gia' valutate.
         order = list(range(n))
+        rescue_no_global = 0
         state_by_idx: dict[int, dict[str, Any]] = {}
         for i in order:
             sampled_times = _segment_sample_times(moments[i] or {}, probe_n)
@@ -28821,6 +28934,8 @@ def detect_facecams_for_moments(
                 continue
             times, probe_idx = sampled_times
             state = {"idx": i, "times": times, "probe_idx": probe_idx,
+                     "start": float((moments[i] or {}).get("start") or 0),
+                     "end": float((moments[i] or {}).get("end") or 0),
                      "probe_dets": [], "probe_read": 0, "action": "keep",
                      "group": None, "done": False,
                      "probe_absent": False}
@@ -28899,6 +29014,15 @@ def detect_facecams_for_moments(
                     state["group"] = None
                     note("duo_second_face_probe_confirm")
                     continue
+                if _fullcam_detections(dets, global_box):
+                    # V134 scena mista: gameplay con facecam
+                    # piccola + tratto facecam piena. Conferma
+                    # sugli 8 tempi per stimare gli intervalli
+                    # fullcam da commutare nel render.
+                    state["action"] = "confirm"
+                    state["fullcam_probe"] = True
+                    note("fullcam_probe_confirm")
+                    continue
                 note("global_present_probe_keep_global")
                 state["done"] = True
                 continue
@@ -28918,6 +29042,16 @@ def detect_facecams_for_moments(
                 state["action"] = "confirm"
                 state["probe_absent"] = True
                 note("global_absent_probe_confirm")
+            elif group is None and not global_box \
+                    and rescue_no_global < 3:
+                # V134 rescue: globale mancato e probe debole
+                # vuota non devono chiudere la clip in blur.
+                # Prime 3 clip: scan forte completo (tile
+                # laterali inclusi) con gate no-global severo.
+                rescue_no_global += 1
+                state["action"] = "confirm"
+                state["rescue_no_global"] = True
+                note("no_global_rescue_strong_confirm")
             elif group is None:
                 note("no_elsewhere_face_keep_global")
                 state["done"] = True
@@ -29167,6 +29301,15 @@ def detect_facecams_for_moments(
                         state["times"])
                     overlay_frames = []
                     aspect = state.get("_veto_aspect") or 16 / 9
+                elif state.get("rescue_no_global"):
+                    diag["strong_scans"] += 1
+                    dets2, read2, overlay_frames, aspect = scan(
+                        [(j, state["times"][j])
+                         for j in range(len(state["times"]))],
+                        True, strong=True)
+                    detections = _dedupe_detections(
+                        list(state["probe_dets"]) + list(dets2))
+                    sampled = max(state["probe_read"], read2)
                 else:
                     dets2, read2, overlay_frames, aspect = scan(
                         [(j, state["times"][j])
@@ -29238,6 +29381,49 @@ def detect_facecams_for_moments(
                 note("confirm_error_fallback_global")
                 continue
             note(reason)
+            # V134 intervalli facecam piena dentro una clip
+            # altrimenti gameplay: il render commuta solo in
+            # quei tratti, il layout scelto resta negli altri.
+            _full = _fullcam_detections(detections, global_box)
+            if box is not None and _full and \
+                    len(_full) < max(2, sampled):
+                _times = state["times"]
+                _gaps = sorted(
+                    _times[j + 1] - _times[j]
+                    for j in range(len(_times) - 1))
+                _half = min(1.25, max(
+                    0.5, (_gaps[len(_gaps) // 2] / 2
+                          if _gaps else 0.75)))
+                _intervals = []
+                for _j in sorted(_full):
+                    if not (0 <= _j < len(_times)):
+                        continue
+                    _a = max(0.0, _times[_j] - state["start"]
+                             - _half)
+                    _b = min(max(0.0, state["end"]
+                                 - state["start"]),
+                             _times[_j] - state["start"]
+                             + _half)
+                    if _intervals and _a <= _intervals[-1][1]:
+                        _intervals[-1][1] = max(
+                            _intervals[-1][1], _b)
+                    else:
+                        _intervals.append([round(_a, 3),
+                                           round(_b, 3)])
+                if _intervals:
+                    _faces = sorted(_full.values())
+                    _mf = _faces[len(_faces) // 2]
+                    box = dict(box)
+                    box["fullcam_intervals"] = _intervals
+                    box["fullcam_face"] = {
+                        "x": round(float(_mf[0]), 4),
+                        "y": round(float(_mf[1]), 4),
+                        "w": round(float(_mf[2]), 4),
+                        "h": round(float(_mf[3]), 4)}
+                    box["_fullcam_only"] = box is not None and \
+                        _face_center(box) == _face_center(global_box)
+                    boxes[i] = box
+                    note("fullcam_intervals_attached")
             if box is None and reason == \
                     "global_absent_segment_blur":
                 absence_confirmed += 1
@@ -29252,7 +29438,8 @@ def detect_facecams_for_moments(
             state["done"] = True
             if box is None:
                 boxes[i] = None  # V116 blur, non globale finto
-            if box is not None and box is not global_box:
+            if box is not None and box is not global_box \
+                    and not box.get("_fullcam_only"):
                 boxes[i] = box
                 diag["overridden"] += 1
                 # Regime solo dopo 2 conferme indipendenti nella
@@ -29692,6 +29879,24 @@ def layout_filter(
                      oy + oh - crop_h * 0.82)
         tx = min(max(tx, 0.0), 1.0 - crop_w)
         ty = min(max(ty, 0.0), 1.0 - crop_h)
+        if has_overlay and not facecam.get("duo") and \
+                float(overlay["w"]) <= 0.30 and \
+                float(overlay["h"]) <= 0.35 and \
+                0.75 <= float(overlay["w"]) * src_aspect / \
+                max(1e-6, float(overlay["h"])) <= 2.2 and \
+                face_w >= 0.18 * float(overlay["w"]) and \
+                float(overlay["x"]) <= fcx <= \
+                float(overlay["x"]) + float(overlay["w"]) and \
+                float(overlay["y"]) <= fcy <= \
+                float(overlay["y"]) + float(overlay["h"]):
+            # V134 overlay piccolo affidabile: ritaglia il
+            # rettangolo facecam esatto. Il crop a aspect
+            # pannello tagliava i lati e includeva gameplay
+            # sopra/sotto; card contenuta max 1,55x sotto.
+            crop_w = min(1.0, float(overlay["w"]))
+            crop_h = min(1.0, float(overlay["h"]))
+            tx = min(max(float(overlay["x"]), 0.0), 1.0 - crop_w)
+            ty = min(max(float(overlay["y"]), 0.0), 1.0 - crop_h)
         if facecam.get("duo") and has_overlay:
             # V101 audit: il moltiplicatore duo espandeva il crop
             # oltre l'overlay (striscia di gameplay duplicata nel
@@ -29736,7 +29941,7 @@ def layout_filter(
                 card_h * _display_native_w / native_h))
             card_w = max(2, min(width, card_w - (card_w % 2)))
         pad = max(24, round(height * 0.022))
-        top_band_h = int(min(top_h, max(round(height * 0.24),
+        top_band_h = int(min(top_h, max(round(height * 0.19),
                                          card_h + pad * 2)))
         top_band_h -= top_band_h % 2
         bot_h = height - top_band_h
@@ -29880,6 +30085,83 @@ def layout_filter(
             f"scale={width}:{bot_h}:force_original_aspect_ratio=increase{sc},crop={width}:{bot_h}[bottomv];"
             "[topv][bottomv]vstack=inputs=2,setsar=1[base]"
         )
+        # V134 scena mista: tratti facecam piena commutati
+        # sopra lo split normale. Streamer resta sopra in
+        # card nitida max 1,55x; sotto sfondo sfocato della
+        # stessa scena (niente gameplay finto, niente bande
+        # enormi). Fuori dagli intervalli torna streamer
+        # sopra/gameplay sotto scelto dall'utente.
+        _fc_intervals = []
+        _fc_face = (facecam.get("fullcam_face")
+                    if isinstance(facecam, dict) else None)
+        if not _force_blur and isinstance(_fc_face, dict):
+            try:
+                _ffx = float(_fc_face["x"]); _ffy = float(_fc_face["y"])
+                _ffw = float(_fc_face["w"]); _ffh = float(_fc_face["h"])
+                for _iv in facecam.get("fullcam_intervals") or []:
+                    _a, _b = float(_iv[0]), float(_iv[1])
+                    if math.isfinite(_a) and math.isfinite(_b) \
+                            and 0 <= _a < _b <= 3600:
+                        _fc_intervals.append((_a, _b))
+            except (KeyError, TypeError, ValueError, IndexError,
+                    OverflowError):
+                _fc_intervals = []
+        if _fc_intervals:
+            _fc_cx = min(max(_ffx + _ffw / 2, 0.0), 1.0)
+            _fc_cy = min(max(_ffy + _ffh / 2, 0.0), 1.0)
+            _fc_crop_h = min(0.96, max(_ffh * 3.6, 0.72))
+            _fc_crop_w = min(0.92, _fc_crop_h * top_aspect
+                             / src_aspect)
+            _fc_crop_h = min(0.92, _fc_crop_w * src_aspect
+                             / top_aspect)
+            _fc_tx = min(max(_fc_cx - _fc_crop_w / 2, 0.0),
+                         1.0 - _fc_crop_w)
+            _fc_ty = min(_ffy - _fc_crop_h * 0.28,
+                         _ffy + _ffh - _fc_crop_h * 0.92)
+            _fc_ty = min(max(_fc_ty, 0.0), 1.0 - _fc_crop_h)
+            _fc_native_w = max(1.0, (source_w or 1920) / _sar
+                               * _fc_crop_w)
+            _fc_native_h = max(1.0, (source_h or 1080)
+                               * _fc_crop_h)
+            _fc_disp_w = _fc_native_w * _sar
+            _fc_card_w = int(min(
+                width, min(_fc_native_w, _fc_disp_w) * 1.55))
+            _fc_card_w = max(2, _fc_card_w - (_fc_card_w % 2))
+            _fc_card_h = int(round(
+                _fc_card_w * _fc_native_h / _fc_disp_w))
+            _fc_card_h = max(2, _fc_card_h - (_fc_card_h % 2))
+            if _fc_card_h > top_band_h:
+                _fc_card_h = top_band_h - (top_band_h % 2)
+                _fc_card_w = int(round(
+                    _fc_card_h * _fc_disp_w / _fc_native_h))
+                _fc_card_w = max(2, min(
+                    width, _fc_card_w - (_fc_card_w % 2)))
+            _enable = "+".join(
+                f"between(t,{_a:.3f},{_b:.3f})"
+                for _a, _b in _fc_intervals[:12])
+            base = base.replace(
+                f"[0:v:{video_index}]split=2[top][bottom];",
+                f"[0:v:{video_index}]split=3[top][bottom][fullin];",
+                1)
+            base = base.replace(
+                "[topv][bottomv]vstack=inputs=2,setsar=1[base]",
+                "[topv][bottomv]vstack=inputs=2,setsar=1[splitbase];"
+                "[fullin]split=2[fulltop][fullbottom];"
+                f"[fulltop]crop=w=iw*{_fc_crop_w:.4f}:h=ih*{_fc_crop_h:.4f}:x=iw*{_fc_tx:.4f}:y=ih*{_fc_ty:.4f},"
+                "split=2[fulltopbg][fulltopfg];"
+                f"[fulltopbg]scale={width//4}:{max(2, top_band_h//4)}:force_original_aspect_ratio=increase{sc},"
+                f"crop={width//4}:{max(2, top_band_h//4)},boxblur=18:6,"
+                f"scale={width}:{top_band_h}{sc},eq=brightness=-0.07:saturation=0.78[fulltopbgb];"
+                "[fulltopfg]hqdn3d=1.2:1.2:2.0:2.0,"
+                f"scale={_fc_card_w}:{_fc_card_h}:flags=lanczos+accurate_rnd,"
+                "unsharp=5:5:0.18:5:5:0.0[fulltopcard];"
+                "[fulltopbgb][fulltopcard]overlay=(W-w)/2:(H-h)/2[fulltopv];"
+                f"[fullbottom]scale={width//4}:{max(2, bot_h//4)}:force_original_aspect_ratio=increase{sc},"
+                f"crop={width//4}:{max(2, bot_h//4)},boxblur=18:6,"
+                f"scale={width}:{bot_h}{sc},eq=brightness=-0.10:saturation=0.72[fullbottomv];"
+                "[fulltopv][fullbottomv]vstack=inputs=2,setsar=1[fullv];"
+                f"[splitbase][fullv]overlay=0:0:enable='{_enable}',setsar=1[base]",
+                1)
     elif layout == "crop":
         # V67 pre-crop all'aspect target: aspect estremo (4096x64)
         # creava intermedi da centinaia di Mpx (OOM/timeout).
