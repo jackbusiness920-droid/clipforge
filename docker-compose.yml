@@ -10,7 +10,7 @@ services:
       HOST: "0.0.0.0"
       PORT: "8080"
       DATA_DIR: "/data"
-      MAX_DURATION_SECONDS: "0"
+      MAX_DURATION_SECONDS: "7200"
       MAX_CLIPS: "40"
       MIN_CLIP_SCORE: "58"
       MAX_WORKERS: "1"
