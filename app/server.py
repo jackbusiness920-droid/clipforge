@@ -317,7 +317,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v132-durata-browser"
+VERSION = "v133-paddle-free5"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -786,10 +786,84 @@ _STRIPE_KEY_OK = bool(re.fullmatch(r"sk_(test|live)_[A-Za-z0-9]{16,}",
                                    STRIPE_SECRET_KEY))
 _STRIPE_WH_OK = bool(re.fullmatch(r"whsec_[A-Za-z0-9]{16,}",
                                   STRIPE_WEBHOOK_SECRET))
-BILLING_ENABLED = bool(_STRIPE_KEY_OK and _STRIPE_WH_OK)
-BILLING_MODE = ("test" if BILLING_ENABLED
-                and STRIPE_SECRET_KEY.startswith("sk_test_")
-                else "live" if BILLING_ENABLED else "off")
+# V133 Paddle Billing e' l'unico checkout utente (merchant of
+# record: vendita, fattura/ricevuta e IVA clienti le gestisce
+# Paddle). Stripe resta solo codice legacy disattivato per non
+# perdere account/progetti e per eventuali webhook storici; UI,
+# checkout e portale non lo usano piu'. Segreti SOLO env Cloady.
+PADDLE_ENV = os.getenv("PADDLE_ENV", "sandbox").strip().lower()
+if PADDLE_ENV not in {"sandbox", "live"}:
+    PADDLE_ENV = "invalid"
+PADDLE_CLIENT_TOKEN = os.getenv("PADDLE_CLIENT_TOKEN", "").strip()
+PADDLE_API_KEY = os.getenv("PADDLE_API_KEY", "").strip()
+PADDLE_WEBHOOK_SECRET = os.getenv("PADDLE_WEBHOOK_SECRET", "").strip()
+PADDLE_PRICE_CREATOR = os.getenv("PADDLE_PRICE_CREATOR", "").strip()
+PADDLE_PRICE_PRO = os.getenv("PADDLE_PRICE_PRO", "").strip()
+PADDLE_PRODUCT_CREATOR = os.getenv(
+    "PADDLE_PRODUCT_CREATOR", "").strip()
+PADDLE_PRODUCT_PRO = os.getenv("PADDLE_PRODUCT_PRO", "").strip()
+def _paddle_config_state() -> dict[str, Any]:
+    """Stato configurazione senza segreti; mismatch = spento.
+
+    Sandbox e live Paddle sono account separati: token client
+    test_/live_, API key pdl_sdbx_apikey_/pdl_live_apikey_,
+    webhook secret pdl_ntfset_ e price pri_ devono appartenere
+    allo stesso ambiente dichiarato da PADDLE_ENV.
+    """
+    env = PADDLE_ENV
+    client_ok = bool(re.fullmatch(
+        r"(test|live)_[A-Za-z0-9]{16,}", PADDLE_CLIENT_TOKEN)) and (
+            PADDLE_CLIENT_TOKEN.startswith("test_")
+            if env == "sandbox" else
+            PADDLE_CLIENT_TOKEN.startswith("live_")
+            if env == "live" else False)
+    api_ok = bool(re.fullmatch(
+        r"pdl_(sdbx|live)_apikey_[A-Za-z0-9_-]{16,}",
+        PADDLE_API_KEY)) and (
+            "_sdbx_" in PADDLE_API_KEY if env == "sandbox" else
+            "_live_" in PADDLE_API_KEY if env == "live" else False)
+    webhook_ok = bool(re.fullmatch(
+        r"pdl_ntfset_[A-Za-z0-9_-]{16,}", PADDLE_WEBHOOK_SECRET))
+    prices_ok = bool(
+        re.fullmatch(r"pri_[a-z0-9]{20,}", PADDLE_PRICE_CREATOR)
+        and re.fullmatch(r"pri_[a-z0-9]{20,}", PADDLE_PRICE_PRO)
+        and PADDLE_PRICE_CREATOR != PADDLE_PRICE_PRO)
+    products_ok = all(
+        not v or re.fullmatch(r"pro_[a-z0-9]{20,}", v)
+        for v in (PADDLE_PRODUCT_CREATOR, PADDLE_PRODUCT_PRO))
+    missing = []
+    if env not in {"sandbox", "live"}:
+        missing.append("PADDLE_ENV")
+    if not client_ok:
+        missing.append("PADDLE_CLIENT_TOKEN")
+    if not api_ok:
+        missing.append("PADDLE_API_KEY")
+    if not webhook_ok:
+        missing.append("PADDLE_WEBHOOK_SECRET")
+    if not prices_ok:
+        missing.append("PADDLE_PRICE_CREATOR/PRO")
+    if not products_ok:
+        missing.append("PADDLE_PRODUCT_CREATOR/PRO")
+    return {"provider": "paddle", "env": env,
+            "configured": not missing, "missing": missing,
+            "client_token": bool(PADDLE_CLIENT_TOKEN),
+            "api_key": bool(PADDLE_API_KEY),
+            "webhook_secret": bool(PADDLE_WEBHOOK_SECRET),
+            "price_creator": bool(PADDLE_PRICE_CREATOR),
+            "price_pro": bool(PADDLE_PRICE_PRO)}
+PADDLE_CONFIG = _paddle_config_state()
+PADDLE_ENABLED = bool(PADDLE_CONFIG["configured"])
+PADDLE_API_BASE = ("https://sandbox-api.paddle.com"
+                   if PADDLE_ENV == "sandbox"
+                   else "https://api.paddle.com")
+BILLING_PROVIDER = "paddle"
+BILLING_ENABLED = PADDLE_ENABLED
+BILLING_MODE = PADDLE_ENV if PADDLE_ENABLED else "off"
+# Compatibilita' interna: il vecchio motore entitlement usa
+# campi stripe_* come stato generico periodo/status. I campi
+# paddle_* sono la fonte provider; gli specchi stripe_* servono
+# solo a riusare scadenze/grazia gia' testate, mai per checkout.
+STRIPE_BILLING_ENABLED = bool(_STRIPE_KEY_OK and _STRIPE_WH_OK)
 
 
 def _live_mode_mismatch(acct: dict[str, Any] | None) -> bool:
@@ -820,17 +894,17 @@ PLANS = {
                 "trial": False, "max_clips_job": 8, "max_clips_total": 10,
                 "zip": False, "calendar_entries": 10,
                 "advanced_titles": False, "priority": False,
-                "youtube_auto": False, "history_days": 7, "uhd_4k": False},
+                "youtube_auto": False, "youtube_free_lifetime": 5, "history_days": 7, "uhd_4k": False},
     "creator": {"name": "Creator", "price_eur": 12, "credits": 300,
                 "trial": False, "max_clips_job": 30, "max_clips_total": 45,
                 "zip": True,  "calendar_entries": 100,
                 "advanced_titles": True, "priority": True,
-                "youtube_auto": False, "history_days": 30, "uhd_4k": False},
+                "youtube_auto": False, "youtube_free_lifetime": 5, "history_days": 30, "uhd_4k": False},
     "pro":     {"name": "Pro",     "price_eur": 24, "credits": 900,
                 "trial": False, "max_clips_job": 40, "max_clips_total": 120,
                 "zip": True,  "calendar_entries": 100,
                 "advanced_titles": True, "priority": True,
-                "youtube_auto": True, "history_days": 90, "uhd_4k": True},
+                "youtube_auto": True, "youtube_free_lifetime": None, "history_days": 90, "uhd_4k": True},
     "owner":   {"name": "Proprietario", "price_eur": 0, "credits": None,
                 "trial": False, "max_clips_job": 100, "max_clips_total": None,
                 "zip": True,  "calendar_entries": 100,
@@ -2292,7 +2366,23 @@ def _deleted_meta(data: dict[str, Any], identity: str) -> dict[str, Any]:
                 # customer_id conservato e ripristinato alla
                 # re-iscrizione stesso Google sub.
                 "stripe_customer_id": _valid_customer_id(
-                    raw.get("stripe_customer_id"))}
+                    raw.get("stripe_customer_id")),
+                "billing_provider": str(
+                    raw.get("billing_provider") or ""),
+                "paddle_status": str(raw.get("paddle_status") or ""),
+                "paddle_plan": str(raw.get("paddle_plan") or ""),
+                "paddle_env": str(raw.get("paddle_env") or ""),
+                "paddle_customer_hash": str(
+                    raw.get("paddle_customer_hash") or ""),
+                "paddle_subscription_hash": str(
+                    raw.get("paddle_subscription_hash") or ""),
+                "free_publish_reservations": (
+                    raw.get("free_publish_reservations")
+                    if isinstance(
+                        raw.get("free_publish_reservations"), dict)
+                    else {}),
+                "free_publish_seeded": bool(
+                    raw.get("free_publish_seeded"))}
     if raw:
         return {"at": _safe_float(raw), "session_version": 0,
                 "used": 0, "clips_used": 0, "period": ""}
@@ -3993,6 +4083,41 @@ def _normalize_account(acct: dict[str, Any]) -> dict[str, Any]:
     else:
         acct["ip_used"] = {str(k): max(0, _safe_int(v))
                            for k, v in acct["ip_used"].items()}
+    # V133 campi Paddle/Free5 sanitizzati a ogni normalize.
+    if acct.get("billing_provider") not in {"paddle", "stripe"}:
+        acct.pop("billing_provider", None)
+    for _pf in ("paddle_customer_id", "paddle_subscription_id"):
+        if not re.fullmatch(r"(?:ctm|sub)_[a-z0-9]{20,}",
+                            str(acct.get(_pf) or "")):
+            acct.pop(_pf, None)
+    if acct.get("paddle_status") not in {
+            "active", "trialing", "past_due", "paused", "canceled",
+            "refunded", "disputed"}:
+        acct.pop("paddle_status", None)
+    if acct.get("paddle_plan") not in {"creator", "pro"}:
+        acct.pop("paddle_plan", None)
+    if acct.get("paddle_env") not in {"sandbox", "live"}:
+        acct.pop("paddle_env", None)
+    for _tf in ("paddle_current_period_end", "paddle_paid_until",
+                "paddle_freeze_until", "paddle_last_event_at"):
+        if acct.get(_tf):
+            acct[_tf] = int(max(0, _safe_float(acct.get(_tf))))
+    for _lf in ("paddle_paid_transaction_ids",
+                "paddle_adjustment_ids"):
+        _lv = acct.get(_lf)
+        acct[_lf] = [str(v)[:80] for v in _lv
+                     if isinstance(v, str) and v][-96:] \
+            if isinstance(_lv, list) else []
+    _pend = acct.get("paddle_checkout_pending")
+    if not isinstance(_pend, dict) or _safe_float(
+            _pend.get("at")) < time.time() - 900:
+        acct.pop("paddle_checkout_pending", None)
+    if "free_publish_reservations" in acct:
+        # _free_publish_clean e' definita piu' sotto: a runtime ok.
+        try:
+            _free_publish_clean(acct)
+        except Exception:
+            acct["free_publish_reservations"] = {}
     now = time.time()
     status = str(acct.get("stripe_status") or "")
     # V57 timestamp assurdi (ms, futuro remoto): non sono scadenze.
@@ -4401,99 +4526,68 @@ def _sub_expired_grace(acct: dict[str, Any],
 
 def _billing_public(acct: dict[str, Any] | None = None) -> dict[str, Any]:
     acct = acct or {}
-    _sub_status = str(acct.get("stripe_status") or "")
     _suspended = _is_suspended(acct)
-    _expired_pub = _sub_expired_grace(acct)
-    # V86 action_required blocca come past_due (create gia' lo
-    # bloccava: UI diceva can_checkout e il click dava 409).
-    # Paused blocca anche se pend scaduto: la sub in pausa e'
-    # viva e riprende, create la blocca sempre.
-    # V122 ma una sub confermata cancellata e' morta, qualunque
-    # status residuo abbia (paused/incomplete/unpaid/active:
-    # outbox cancel riuscito o delete abortita dopo il cancel
-    # lasciano status invariato + confirmed). Prima _active la
-    # contava viva: paused = can_checkout False per sempre e
-    # bottone acquisto verso il Portal di una sub morta, anche
-    # se create_checkout (autorita') la lasciava ricomprare.
-    _active = bool(acct.get("stripe_subscription_id")) \
-        and not acct.get("stripe_sub_canceled_confirmed") \
-        and _sub_status in {
-            "active", "trialing", "past_due", "action_required",
-            "incomplete", "unpaid", "paused"} \
-        and (_sub_status == "paused" or not _expired_pub)
-    # V55: il server dice se si puo' comprare; la UI mostra "sospeso"
-    # invece di un bottone che fallisce al click.
     _live_block = ""
     try:
         _live_block = live_checkout_block_reason()
     except Exception:
         _live_block = ""
-    _mode_mismatch = _live_mode_mismatch(acct)
-    # V74 test->live: freeze/dispute/sub attiva dell'ambiente TEST
-    # non bloccano il checkout LIVE (create_checkout resetta lo
-    # stato test prima del controllo sospensione). Senza questa
-    # esenzione la UI diceva "sospeso" per 365gg dopo una dispute
-    # persa in test, anche se il checkout live era legittimo.
-    _test_to_live_pub = bool(
-        str(acct.get("stripe_mode") or "") == "test"
-        and BILLING_MODE == "live")
-    _suspended_pub = _suspended and not _test_to_live_pub
-    _dispute_blocked_pub = (_dispute_checkout_blocked(acct)
-                            and not _test_to_live_pub)
-    _active_pub = _active and not _test_to_live_pub
-    # V85 cancel_at_period_end con periodo pagato residuo: niente
-    # checkout (crearlo cancellava subito la sub pagata; abbandono
-    # = giorni pagati persi). Riattivazione dal Portal.
+    _paddle_active_pub = _paddle_active(acct)
+    _legacy_active = _legacy_stripe_active(acct)
     _cancel_residual = bool(
-        acct.get("stripe_cancel_at_period_end")
-        and acct.get("stripe_subscription_id")
-        and not acct.get("stripe_sub_canceled_confirmed")
-        and _effective_paid_end(acct) > time.time()
-        and not _test_to_live_pub)
-    _can_checkout = bool(BILLING_ENABLED and not _active_pub
-                         and not _cancel_residual
-                         and not _suspended_pub
-                         and not _dispute_blocked_pub
-                         and not _live_block and not _mode_mismatch)
+        acct.get("paddle_cancel_at_period_end")
+        and _safe_float(acct.get("paddle_paid_until")) > time.time())
+    _can_checkout = bool(
+        PADDLE_ENABLED and not _paddle_active_pub
+        and not _legacy_active and not _cancel_residual
+        and not _suspended and not _dispute_checkout_blocked(acct)
+        and not _live_block)
     _block = ""
-    if _mode_mismatch:
-        _block = "mode_mismatch"
-    elif _suspended_pub or _dispute_blocked_pub:
+    if _suspended or _dispute_checkout_blocked(acct):
         _block = "suspended"
-    elif _active_pub or _cancel_residual:
+    elif _paddle_active_pub or _legacy_active or _cancel_residual:
         _block = "already_subscribed"
-    elif not BILLING_ENABLED:
+    elif not PADDLE_ENABLED:
         _block = "billing_off"
     elif _live_block:
         _block = _live_block
-    return {"billing_enabled": BILLING_ENABLED, "billing_mode": BILLING_MODE,
+    _provider = ("paddle" if acct.get("billing_provider") == "paddle"
+                 or acct.get("paddle_subscription_id")
+                 else "stripe_legacy" if _legacy_active else "paddle")
+    _status = str(acct.get("paddle_status") or "") \
+        if _provider == "paddle" else str(
+            acct.get("stripe_status") or "")
+    _plan = str(acct.get("paddle_plan") or "") \
+        if _provider == "paddle" else str(
+            acct.get("stripe_plan") or "")
+    _period_end = acct.get("paddle_current_period_end") \
+        if _provider == "paddle" else acct.get(
+            "stripe_current_period_end")
+    _has_customer = bool(acct.get("paddle_customer_id")) \
+        if _provider == "paddle" else bool(
+            acct.get("stripe_customer_id"))
+    return {"billing_enabled": PADDLE_ENABLED,
+            "billing_provider": "paddle",
+            "billing_mode": BILLING_MODE,
+            "paddle_env": PADDLE_ENV,
             "can_checkout": _can_checkout,
             "checkout_block_reason": _block,
             "subscription": {
-                "plan": acct.get("stripe_plan") or "",
-                "status": acct.get("stripe_status") or "",
-                "current_period_end": acct.get("stripe_current_period_end"),
+                "provider": _provider,
+                "plan": _plan,
+                "status": _status,
+                "current_period_end": _period_end,
                 "cancel_at_period_end": bool(
+                    acct.get("paddle_cancel_at_period_end")
+                    if _provider == "paddle" else
                     acct.get("stripe_cancel_at_period_end")),
-                "has_customer": bool(acct.get("stripe_customer_id")),
-                # V122 confirmed = sub morta: non attiva (create
-                # usa questo flag: senza, active+confirmed dava
-                # can_checkout vero ma click 409).
-                "active": bool(acct.get("stripe_subscription_id"))
-                and not acct.get("stripe_sub_canceled_confirmed")
-                and (acct.get("stripe_status") in
-                     {"active", "trialing", "past_due",
-                      "action_required"})
-                and not _expired_pub,
+                "has_customer": _has_customer,
+                "active": bool(_paddle_active_pub or _legacy_active),
                 "suspended": _suspended,
-                "paused": bool(acct.get("stripe_pause_collection")
-                               or _sub_status == "paused"),
-                "incomplete": acct.get("stripe_status") in
-                {"incomplete", "action_required", "unpaid", "paused"},
-                # V119: sub senza grant scaduta oltre grazia:
-                # can_checkout e' vero e la UI deve aprire un
-                # nuovo checkout, non il Portal di una sub morta.
-                "expired_grace": bool(_expired_pub),
+                "paused": _status == "paused",
+                "incomplete": _status in {
+                    "incomplete", "action_required", "unpaid"},
+                "expired_grace": False,
             }}
 
 
@@ -4563,6 +4657,7 @@ def account_public(identity: str, ip: str = "", owner: bool = False) -> dict[str
                 "trial": False, "logged_in": logged, "user": user,
                 "identity_key": _identity_key,
                 "period": _period(), **_billing_public(),
+                "free_youtube": free_publish_status(identity, owner=True),
                 "plans": PLANS, "credit_rule": ("1 credito = 1 minuto di video, arrotondato "
                             "per eccesso al minuto intero, minimo 3 crediti")}
     if not str(identity).startswith("google:"):
@@ -4574,7 +4669,9 @@ def account_public(identity: str, ip: str = "", owner: bool = False) -> dict[str
                 "credits_left": 0, "period": _period(),
                 "clips_total": PLANS["free"]["max_clips_total"],
                 "clips_used": 0, "clips_left": 0, "trial": False,
-                **_billing_public(), "plans": PLANS,
+                **_billing_public(),
+                "free_youtube": {"limit": 5, "used": 0, "reserved": 0, "remaining": 5, "unlimited": False},
+                "plans": PLANS,
                 "credit_rule": ("1 credito = 1 minuto di video, arrotondato "
                             "per eccesso al minuto intero, minimo 3 crediti")}
     acct = get_account(identity, ip)
@@ -4601,7 +4698,9 @@ def account_public(identity: str, ip: str = "", owner: bool = False) -> dict[str
             "ip_credits_left": ip_credits_left,
             "ip_clips_left": ip_clips_left,
             "trial": bool(PLANS[plan].get("trial")),
-            **_billing_public(acct), "plans": PLANS,
+            **_billing_public(acct),
+            "free_youtube": free_publish_status(identity),
+            "plans": PLANS,
             "credit_rule": ("1 credito = 1 minuto di video, arrotondato "
                             "per eccesso al minuto intero, minimo 3 crediti")}
 
@@ -5262,6 +5361,1009 @@ def record_cancellation_event(name: str = "", email: str = "",
     """Predisposto per Stripe: da chiamare a cancellazione confermata."""
     return record_event("cancellation", name=name, email=email, plan=plan,
                         detail=detail)
+
+
+
+# --- V133 Paddle Billing + Free 5 pubblicazioni -------------------
+# Paddle e' merchant of record: vende, fattura/ricevuta e IVA
+# clienti sono suoi. Il browser apre solo il checkout overlay;
+# piano/crediti cambiano SOLO da webhook firmato e idempotente.
+# Stripe legacy: nessun checkout/portale utente; eventuali
+# subscription test esistenti scadono a fine periodo registrato
+# (normalize), quelle live restano bloccanti finche' attive.
+FREE_YOUTUBE_LIFETIME = 5
+PADDLE_PLAN_AMOUNTS = {"creator": 1200, "pro": 2400}
+PADDLE_EVENTS = {
+    "subscription.created", "subscription.activated",
+    "subscription.updated", "subscription.canceled",
+    "subscription.past_due", "subscription.paused",
+    "subscription.resumed", "subscription.trialing",
+    "transaction.completed", "transaction.paid",
+    "transaction.payment_failed", "transaction.past_due",
+    "transaction.canceled", "adjustment.created",
+    "adjustment.updated",
+}
+_PADDLE_ID_RE = re.compile(r"^(?:ctm|sub|txn|adj|pri|pro)_[a-z0-9]{20,}$")
+
+
+def _paddle_price_plan(price_id: Any) -> str:
+    pid = str(price_id or "")
+    if pid and pid == PADDLE_PRICE_CREATOR:
+        return "creator"
+    if pid and pid == PADDLE_PRICE_PRO:
+        return "pro"
+    return ""
+
+
+def _paddle_items_plan(obj: dict[str, Any]) -> str:
+    plans = set()
+    items = obj.get("items") if isinstance(obj, dict) else None
+    if isinstance(items, list):
+        for item in items[:20]:
+            if not isinstance(item, dict):
+                continue
+            price = item.get("price")
+            pid = price.get("id") if isinstance(price, dict) else ""
+            pid = pid or item.get("price_id") or ""
+            plan = _paddle_price_plan(pid)
+            if plan:
+                plans.add(plan)
+            elif pid:
+                return ""
+    return plans.pop() if len(plans) == 1 else ""
+
+
+def _paddle_iso_ts(value: Any) -> float:
+    if not isinstance(value, str) or not value:
+        return 0.0
+    try:
+        return datetime.fromisoformat(
+            value.replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError):
+        return 0.0
+
+
+def _paddle_period_end(obj: dict[str, Any]) -> float:
+    period = obj.get("current_billing_period")
+    if isinstance(period, dict):
+        end = _paddle_iso_ts(period.get("ends_at"))
+        if end:
+            return end
+    scheduled = obj.get("scheduled_change")
+    if isinstance(scheduled, dict) and scheduled.get("action") in {
+            "cancel", "pause"}:
+        end = _paddle_iso_ts(scheduled.get("effective_at"))
+        if end:
+            return end
+    return _paddle_iso_ts(obj.get("next_billed_at"))
+
+
+def _paddle_custom_key(obj: dict[str, Any]) -> str:
+    custom = obj.get("custom_data") if isinstance(obj, dict) else None
+    if isinstance(custom, dict):
+        key = str(custom.get("clipforge_user") or "")
+        if re.fullmatch(r"[a-f0-9]{32}", key):
+            return key
+    return ""
+
+
+def _paddle_find_account(data: dict[str, Any],
+                         obj: dict[str, Any]) -> str:
+    """Account da custom_data, poi da subscription/customer noti."""
+    key = _paddle_custom_key(obj)
+    if key and isinstance(data.get(key), dict):
+        return key
+    sub_id = str(obj.get("subscription_id") or "")
+    if str(obj.get("id") or "").startswith("sub_"):
+        sub_id = str(obj.get("id") or "")
+    customer_id = str(obj.get("customer_id") or "")
+    for acct_key, acct in data.items():
+        if not isinstance(acct, dict) or not acct.get("google_sub"):
+            continue
+        if sub_id and acct.get("paddle_subscription_id") == sub_id:
+            return str(acct_key)
+    # Customer da solo solo se univoco e gia' collegato Paddle.
+    matches = [str(k) for k, a in data.items()
+               if isinstance(a, dict) and a.get("google_sub")
+               and customer_id
+               and a.get("paddle_customer_id") == customer_id]
+    return matches[0] if len(matches) == 1 else ""
+
+
+def _paddle_mirror(acct: dict[str, Any]) -> None:
+    """Specchio entitlement generico per scadenze/grazia V132."""
+    acct["billing_provider"] = "paddle"
+    acct["stripe_mode"] = ("live" if acct.get("paddle_env") == "live"
+                           else "test")
+    acct["stripe_customer_id"] = str(
+        acct.get("paddle_customer_id") or "")
+    acct["stripe_subscription_id"] = str(
+        acct.get("paddle_subscription_id") or "")
+    acct["stripe_status"] = str(acct.get("paddle_status") or "")
+    acct["stripe_plan"] = str(acct.get("paddle_plan") or "")
+    acct["stripe_cancel_at_period_end"] = bool(
+        acct.get("paddle_cancel_at_period_end"))
+    end = _safe_float(acct.get("paddle_current_period_end"))
+    if end:
+        acct["stripe_current_period_end"] = int(end)
+    paid = _safe_float(acct.get("paddle_paid_until"))
+    if paid:
+        acct["stripe_paid_until"] = int(paid)
+
+
+def _paddle_reset_cycle(acct: dict[str, Any], plan: str,
+                        cycle_key: str) -> bool:
+    """Reset crediti/clip una volta per transazione di ciclo."""
+    seen = acct.get("paddle_paid_transaction_ids")
+    if not isinstance(seen, list):
+        seen = []
+    if cycle_key and cycle_key in seen:
+        return False
+    acct["used"] = 0
+    acct["clips_used"] = 0
+    acct["period"] = _period()
+    acct["paddle_cycle_plan"] = plan
+    if cycle_key:
+        acct["paddle_paid_transaction_ids"] = (seen + [cycle_key])[-96:]
+    return True
+
+
+def _paddle_grant(acct: dict[str, Any], plan: str, end: float,
+                  cycle_key: str = "", status: str = "active") -> bool:
+    if plan not in {"creator", "pro"}:
+        return False
+    now = time.time()
+    if not end or end <= now:
+        end = now + 32 * 86400
+    previous_plan = str(acct.get("plan") or "free")
+    acct["plan"] = plan
+    acct["paddle_plan"] = plan
+    acct["paddle_status"] = status
+    acct["paddle_current_period_end"] = int(end)
+    acct["paddle_paid_until"] = int(end)
+    acct.pop("stripe_freeze_until", None)
+    acct.pop("stripe_entitlement_until", None)
+    acct.pop("stripe_entitlement_kind", None)
+    # Nuovo ciclo pagato o primo grant: allowance piena una volta.
+    # Upgrade a meta' ciclo: uso conservato (niente doppio pieno).
+    if cycle_key:
+        _paddle_reset_cycle(acct, plan, cycle_key)
+    elif previous_plan == "free":
+        acct["used"] = 0
+        acct["clips_used"] = 0
+        acct["period"] = _period()
+    if plan == "pro":
+        try:
+            globals()["_free_publish_reconcile_account"](acct, release_queued=True)
+        except Exception:
+            pass
+    _paddle_mirror(acct)
+    return True
+
+
+def _paddle_downgrade(acct: dict[str, Any], status: str,
+                      end: float = 0.0) -> None:
+    acct["paddle_status"] = status
+    acct["paddle_cancel_at_period_end"] = False
+    if acct.get("plan") in {"creator", "pro"}:
+        acct["plan"] = "free"
+        _downgrade_usage(acct, end or time.time(),
+                         cap_on_expiry_month=True)
+    _paddle_mirror(acct)
+
+
+def verify_paddle_signature(payload: bytes, header: str,
+                            now: float | None = None) -> bool:
+    """HMAC-SHA256 di Paddle su "{ts}:{raw body}".
+
+    Tolleranza 300s (SDK default 5s e' troppo stretto per retry
+    e clock host; idempotenza event_id copre i replay).
+    """
+    if not PADDLE_WEBHOOK_SECRET or not header:
+        return False
+    ts = ""
+    signatures = []
+    for part in str(header).split(";"):
+        if "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        if name.strip() == "ts":
+            ts = value.strip()
+        elif name.strip() == "h1":
+            signatures.append(value.strip())
+    if not ts.isdigit() or not signatures:
+        return False
+    now = time.time() if now is None else now
+    if abs(now - int(ts)) > 300:
+        return False
+    expected = hmac.new(
+        PADDLE_WEBHOOK_SECRET.encode(),
+        ts.encode() + b":" + payload, hashlib.sha256).hexdigest()
+    return any(_ct_eq(sig, expected) for sig in signatures)
+
+
+def paddle_api(path: str, payload: dict[str, Any] | None = None,
+               method: str = "POST") -> dict[str, Any]:
+    """API Paddle server-side; mai loggare chiave o payload."""
+    if not PADDLE_ENABLED:
+        raise RuntimeError("paddle_not_configured")
+    body = json.dumps(payload or {}).encode() if method != "GET" else None
+    req = urllib.request.Request(
+        PADDLE_API_BASE + path, data=body, method=method,
+        headers={"Authorization": "Bearer " + PADDLE_API_KEY,
+                 "Content-Type": "application/json",
+                 "Paddle-Version": "1",
+                 "User-Agent": "ClipForge/133"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = _read_capped(resp)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"paddle_http_{exc.code}") from None
+    except Exception:
+        raise RuntimeError("paddle_unreachable") from None
+    data = safe_json_loads(raw) if raw else {}
+    if not isinstance(data, dict):
+        raise RuntimeError("paddle_bad_response")
+    inner = data.get("data")
+    return inner if isinstance(inner, dict) else data
+
+
+def paddle_portal_url(acct: dict[str, Any]) -> str:
+    customer_id = str(acct.get("paddle_customer_id") or "")
+    if not _PADDLE_ID_RE.fullmatch(customer_id):
+        raise RuntimeError("no_subscription")
+    payload: dict[str, Any] = {}
+    sub_id = str(acct.get("paddle_subscription_id") or "")
+    if _PADDLE_ID_RE.fullmatch(sub_id):
+        payload["subscription_ids"] = [sub_id]
+    session = paddle_api(
+        f"/customers/{customer_id}/portal-sessions", payload)
+    urls = session.get("urls")
+    general = urls.get("general") if isinstance(urls, dict) else None
+    url = str(general.get("overview") or "") \
+        if isinstance(general, dict) else ""
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not (
+            parsed.hostname or "").endswith(".paddle.com"):
+        raise RuntimeError("paddle_bad_portal_url")
+    return url
+
+
+def paddle_cancel_subscription(subscription_id: str) -> None:
+    if not _PADDLE_ID_RE.fullmatch(str(subscription_id or "")):
+        raise RuntimeError("paddle_bad_subscription")
+    try:
+        paddle_api(f"/subscriptions/{subscription_id}/cancel",
+                   {"effective_from": "immediately"})
+    except RuntimeError as exc:
+        if str(exc) != "paddle_http_404":
+            raise
+
+
+def _paddle_active(acct: dict[str, Any]) -> bool:
+    return bool(acct.get("paddle_subscription_id")) and str(
+        acct.get("paddle_status") or "") in {
+            "active", "trialing", "past_due", "paused"}
+
+
+def _legacy_stripe_active(acct: dict[str, Any]) -> bool:
+    if acct.get("billing_provider") == "paddle":
+        return False
+    return bool(acct.get("stripe_subscription_id")) and str(
+        acct.get("stripe_status") or "") in {
+            "active", "trialing", "past_due", "action_required",
+            "incomplete", "unpaid", "paused"}
+
+
+def create_paddle_checkout(identity: str, plan_wanted: str,
+                           origin: str) -> tuple[int, dict[str, Any]]:
+    """Config overlay Paddle.js; nessun piano attivato qui."""
+    if plan_wanted not in {"creator", "pro"}:
+        return 400, {"ok": False, "error": "Piano non valido."}
+    if not PADDLE_ENABLED:
+        return 503, {"ok": False, "code": "billing_not_active",
+                     "error": ("Pagamenti Paddle non ancora "
+                               "configurati. Nessun addebito.")}
+    block = live_checkout_block_reason()
+    if block:
+        return 503, {"ok": False, "code": block,
+                     "error": ("Pagamenti non ancora attivi per il "
+                               "lancio pubblico. Nessun addebito.")}
+    key = _anon_key(identity)
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        acct = data.get(key)
+        if not isinstance(acct, dict) or _is_deleted_identity(
+                data, identity):
+            return 401, {"ok": False, "code": "login_required",
+                         "error": "Accedi con Google per continuare."}
+        _normalize_account(acct)
+        if _is_suspended(acct) or _dispute_checkout_blocked(acct):
+            return 409, {"ok": False, "code": "suspended",
+                         "error": ("Account sospeso per rimborso o "
+                                   "contestazione: checkout bloccato.")}
+        if _legacy_stripe_active(acct):
+            return 409, {"ok": False, "code": "already_subscribed",
+                         "error": ("Hai gia' un abbonamento attivo: "
+                                   "gestiscilo prima di cambiarlo.")}
+        if _paddle_active(acct):
+            return 409, {"ok": False, "code": "already_subscribed",
+                         "error": ("Hai gia' un abbonamento Paddle: "
+                                   "cambia piano o carta da Gestisci "
+                                   "abbonamento.")}
+        pending = acct.get("paddle_checkout_pending")
+        now = time.time()
+        if isinstance(pending, dict) and _safe_float(
+                pending.get("at")) > now - 900:
+            return 409, {"ok": False, "code": "checkout_pending",
+                         "error": ("Checkout gia' aperto: completalo "
+                                   "o chiudilo e riprova.")}
+        token = uuid.uuid4().hex
+        acct["paddle_checkout_pending"] = {
+            "plan": plan_wanted, "at": now, "token": token,
+            "env": PADDLE_ENV}
+        acct["paddle_env"] = PADDLE_ENV
+        try:
+            _save_accounts(data, strict=True)
+        except OSError:
+            return 507, {"ok": False, "code": "disk_full",
+                         "error": ("Salvataggio non riuscito: "
+                                   "pagamento non partito.")}
+        email = str(acct.get("email") or "")
+    return 200, {
+        "ok": True, "provider": "paddle", "env": PADDLE_ENV,
+        "client_token": PADDLE_CLIENT_TOKEN,
+        "price_id": (PADDLE_PRICE_CREATOR
+                     if plan_wanted == "creator" else PADDLE_PRICE_PRO),
+        "plan": plan_wanted, "email": email,
+        "custom_data": {"clipforge_user": key,
+                        "clipforge_plan": plan_wanted},
+        "checkout_token": token,
+        "success_url": origin.rstrip("/") + "/?billing=success#piani",
+    }
+
+
+def close_paddle_checkout(identity: str, token: str) -> bool:
+    key = _anon_key(identity)
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        acct = data.get(key)
+        if not isinstance(acct, dict):
+            return False
+        pending = acct.get("paddle_checkout_pending")
+        if isinstance(pending, dict) and token and _ct_eq(
+                str(pending.get("token") or ""), token):
+            acct.pop("paddle_checkout_pending", None)
+            try:
+                _save_accounts(data, strict=True)
+            except OSError:
+                return False
+            return True
+    return False
+
+
+def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Webhook Paddle idempotente e tollerante fuori ordine."""
+    if not isinstance(event, dict):
+        return {"ok": False, "account_found": False}
+    event_id = str(event.get("event_id") or "")
+    event_type = str(event.get("event_type") or "")
+    obj = event.get("data")
+    if not event_id or not isinstance(obj, dict):
+        return {"ok": False, "account_found": False}
+    if event_type not in PADDLE_EVENTS:
+        return {"ok": True, "account_found": True, "ignored": True}
+    occurred = _paddle_iso_ts(event.get("occurred_at")) or time.time()
+    record: dict[str, Any] | None = None
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        processed = data.get("_paddle_processed_events")
+        if not isinstance(processed, dict):
+            processed = {}
+        # Prune 90 giorni / tetto: retry Paddle molto piu' brevi.
+        cutoff = time.time() - 90 * 86400
+        processed = {str(k): _safe_float(v) for k, v in
+                     processed.items() if _safe_float(v) >= cutoff}
+        if event_id in processed:
+            return {"ok": True, "account_found": True,
+                    "duplicate": True}
+        key = _paddle_find_account(data, obj)
+        if not key:
+            # Transazione senza account noto: 500, Paddle riprova
+            # (subscription/custom_data possono arrivare dopo).
+            return {"ok": False, "account_found": False}
+        acct = data[key]
+        if _is_deleted_identity(data, "google:" + str(
+                acct.get("google_sub") or "")):
+            processed[event_id] = time.time()
+            data["_paddle_processed_events"] = processed
+            _save_accounts(data, strict=True)
+            return {"ok": True, "account_found": True,
+                    "deleted": True}
+        _normalize_account(acct)
+        last_occurred = _safe_float(acct.get("paddle_last_event_at"))
+        # Fuori ordine: un evento vecchio non deve far regredire
+        # stato/piano. Le transazioni pagate restano idempotenti
+        # per transaction id e possono solo concedere il ciclo.
+        stale = bool(last_occurred and occurred < last_occurred - 1)
+        customer_id = str(obj.get("customer_id") or "")
+        sub_id = str(obj.get("subscription_id") or "")
+        if str(obj.get("id") or "").startswith("sub_"):
+            sub_id = str(obj.get("id") or "")
+        if customer_id and _PADDLE_ID_RE.fullmatch(customer_id):
+            acct["paddle_customer_id"] = customer_id
+        if sub_id and _PADDLE_ID_RE.fullmatch(sub_id):
+            acct["paddle_subscription_id"] = sub_id
+        acct["paddle_env"] = PADDLE_ENV
+        plan = _paddle_items_plan(obj) or str(
+            (obj.get("custom_data") or {}).get("clipforge_plan")
+            if isinstance(obj.get("custom_data"), dict) else "")
+        if plan not in {"creator", "pro"}:
+            plan = str(acct.get("paddle_plan") or "")
+        end = _paddle_period_end(obj)
+        status = str(obj.get("status") or "")
+        scheduled = obj.get("scheduled_change")
+        cancel_scheduled = bool(
+            isinstance(scheduled, dict)
+            and scheduled.get("action") == "cancel")
+        pause_scheduled = bool(
+            isinstance(scheduled, dict)
+            and scheduled.get("action") == "pause")
+        name = str(acct.get("name") or "")
+        email = str(acct.get("email") or "")
+
+        if event_type.startswith("subscription."):
+            if stale and event_type != "subscription.canceled":
+                pass
+            elif status in {"active", "trialing"} or event_type in {
+                    "subscription.activated", "subscription.resumed",
+                    "subscription.trialing"}:
+                # Subscription creata/attiva da sola NON basta se
+                # non c'e' prova pagamento: transaction.completed
+                # concede il ciclo. Trial senza carta non venduto:
+                # trialing concede solo fino a fine periodo noto.
+                paid_until = _safe_float(acct.get("paddle_paid_until"))
+                if status == "trialing" and end > time.time():
+                    _paddle_grant(acct, plan, end, status="trialing")
+                elif paid_until > time.time() and plan in {
+                        "creator", "pro"}:
+                    _paddle_grant(acct, plan, max(end, paid_until),
+                                  status="active")
+                else:
+                    acct["paddle_status"] = status or "active"
+                    acct["paddle_plan"] = plan
+                    if end:
+                        acct["paddle_current_period_end"] = int(end)
+                    _paddle_mirror(acct)
+                acct["paddle_cancel_at_period_end"] = cancel_scheduled
+                if pause_scheduled:
+                    acct["paddle_pause_scheduled"] = True
+                _paddle_mirror(acct)
+            elif status == "past_due" or event_type == \
+                    "subscription.past_due":
+                acct["paddle_status"] = "past_due"
+                acct["paddle_cancel_at_period_end"] = cancel_scheduled
+                _paddle_mirror(acct)
+                record = {"kind": "payment_failed", "name": name,
+                          "email": email, "plan": plan,
+                          "detail": "Paddle: pagamento non riuscito"}
+            elif status == "paused" or event_type == \
+                    "subscription.paused":
+                paid_until = _safe_float(acct.get("paddle_paid_until"))
+                if paid_until > time.time():
+                    acct["paddle_status"] = "paused"
+                    acct["paddle_cancel_at_period_end"] = True
+                    _paddle_mirror(acct)
+                else:
+                    _paddle_downgrade(acct, "paused", paid_until)
+            elif status == "canceled" or event_type == \
+                    "subscription.canceled":
+                paid_until = _safe_float(acct.get("paddle_paid_until"))
+                # Cancel immediato: fine ora. Cancel a fine periodo
+                # arriva come scheduled_change prima, canceled alla
+                # scadenza: paid_until nel passato = downgrade.
+                _paddle_downgrade(acct, "canceled",
+                                  min(paid_until, time.time())
+                                  if paid_until else time.time())
+                record = {"kind": "cancellation", "name": name,
+                          "email": email, "plan": plan,
+                          "detail": "Paddle: abbonamento cancellato"}
+            else:
+                acct["paddle_status"] = status or acct.get(
+                    "paddle_status") or ""
+                acct["paddle_cancel_at_period_end"] = cancel_scheduled
+                _paddle_mirror(acct)
+            if cancel_scheduled and not record:
+                record = {"kind": "cancellation", "name": name,
+                          "email": email, "plan": plan,
+                          "detail": ("Paddle: cancellazione a fine "
+                                     "periodo programmata")}
+        elif event_type.startswith("transaction."):
+            txn_id = str(obj.get("id") or "")
+            currency = str(obj.get("currency_code") or "")
+            details = obj.get("details")
+            totals = details.get("totals") \
+                if isinstance(details, dict) else None
+            total_raw = ""
+            if isinstance(totals, dict):
+                total_raw = str(totals.get("grand_total")
+                                or totals.get("total") or "")
+            try:
+                total = int(total_raw)
+            except (TypeError, ValueError):
+                total = -1
+            expected = PADDLE_PLAN_AMOUNTS.get(plan, -1)
+            # Prezzi EUR IVA inclusa 12/24. Valuta diversa da EUR
+            # puo' essere conversione Paddle: accetta solo se il
+            # price ID e' quello configurato (plan noto da items).
+            amount_ok = bool(plan in {"creator", "pro"} and (
+                currency != "EUR" or total == expected
+                or (0 < total <= expected
+                    and str(obj.get("origin") or "") in {
+                        "subscription_update",
+                        "subscription_recurring"})))
+            if event_type in {"transaction.completed",
+                              "transaction.paid"} and status in {
+                                  "completed", "paid"}:
+                # Piano solo da price ID configurato negli items:
+                # custom_data da solo non basta a concedere un piano.
+                if _paddle_items_plan(obj) not in {"creator", "pro"}:
+                    return {"ok": False, "account_found": True,
+                            "price_mismatch": True}
+                if not amount_ok:
+                    return {"ok": False, "account_found": True,
+                            "price_mismatch": True}
+                cycle_end = end or (
+                    _safe_float(acct.get("paddle_current_period_end"))
+                    if _safe_float(
+                        acct.get("paddle_current_period_end"))
+                    > time.time() else time.time() + 32 * 86400)
+                was_paid = txn_id in (
+                    acct.get("paddle_paid_transaction_ids") or [])
+                _paddle_grant(acct, plan, cycle_end,
+                              cycle_key=txn_id, status="active")
+                acct.pop("paddle_checkout_pending", None)
+                if not was_paid:
+                    record = {"kind": "payment", "name": name,
+                              "email": email, "plan": plan,
+                              "detail": "Paddle: pagamento confermato"}
+            elif event_type in {"transaction.payment_failed",
+                                "transaction.past_due"}:
+                if acct.get("plan") in {"creator", "pro"}:
+                    acct["paddle_status"] = "past_due"
+                    _paddle_mirror(acct)
+                record = {"kind": "payment_failed", "name": name,
+                          "email": email, "plan": plan,
+                          "detail": "Paddle: pagamento non riuscito"}
+        elif event_type.startswith("adjustment."):
+            action = str(obj.get("action") or "")
+            adj_status = str(obj.get("status") or "")
+            adj_id = str(obj.get("id") or "")
+            seen_adj = acct.get("paddle_adjustment_ids")
+            if not isinstance(seen_adj, list):
+                seen_adj = []
+            already = adj_id in seen_adj
+            if adj_id and not already:
+                acct["paddle_adjustment_ids"] = (seen_adj + [adj_id])[-96:]
+            if action == "refund" and adj_status == "approved":
+                _adj_totals = obj.get("totals") if isinstance(obj.get("totals"), dict) else {}
+                _adj_raw = str((_adj_totals or {}).get("grand_total") or (_adj_totals or {}).get("total") or "")
+                try:
+                    _adj_total = abs(int(_adj_raw))
+                except (TypeError, ValueError):
+                    _adj_total = -1
+                _expected_refund = PADDLE_PLAN_AMOUNTS.get(plan, -1)
+                if (str(obj.get("currency_code") or "") == "EUR"
+                        and 0 < _adj_total < _expected_refund):
+                    # Rimborso parziale: registra, non revocare il
+                    # periodo pagato. Eventuale downgrade arriva da
+                    # subscription.updated/transaction di proration.
+                    if not already:
+                        record = {"kind": "refund", "name": name,
+                                  "email": email, "plan": plan,
+                                  "detail": "Paddle: rimborso parziale approvato"}
+                else:
+                    # Rimborso pieno/approvato: piano interrotto e
+                  # freeze allowance fino a fine periodo rimborsato
+                  # (niente Free pieno nello stesso ciclo).
+                  paid_until = _safe_float(acct.get("paddle_paid_until"))
+                  freeze_until = int(max(paid_until,
+                                         time.time() + 86400))
+                  acct["plan"] = "free"
+                  acct["paddle_status"] = "refunded"
+                  acct["stripe_status"] = "refunded"
+                  acct["stripe_freeze_until"] = freeze_until
+                  acct["paddle_freeze_until"] = freeze_until
+                  _freeze_allowance_zero(acct)
+                  _paddle_mirror(acct)
+                  acct["stripe_status"] = "refunded"
+                  if not already:
+                      record = {"kind": "refund", "name": name,
+                                "email": email, "plan": plan,
+                                "detail": "Paddle: rimborso approvato"}
+            elif action == "chargeback" and adj_status in {
+                    "approved", "pending_approval"}:
+                paid_until = _safe_float(acct.get("paddle_paid_until"))
+                freeze_until = int(max(paid_until,
+                                       time.time() + 30 * 86400))
+                acct["plan"] = "free"
+                acct["paddle_status"] = "disputed"
+                acct["paddle_freeze_until"] = freeze_until
+                acct["stripe_dispute_count"] = max(
+                    0, _safe_int(acct.get("stripe_dispute_count"))) + (
+                        0 if already else 1)
+                _freeze_allowance_zero(acct)
+                _paddle_mirror(acct)
+                acct["stripe_status"] = "disputed"
+                acct["stripe_freeze_until"] = freeze_until
+                if not already:
+                    record = {"kind": "dispute", "name": name,
+                              "email": email, "plan": plan,
+                              "detail": "Paddle: contestazione banca"}
+            elif action == "chargeback_reverse" and adj_status == \
+                    "approved":
+                # Chargeback vinto: ripristina solo periodo pagato
+                # ancora futuro, mai un ciclo nuovo gratis.
+                paid_until = _safe_float(acct.get("paddle_paid_until"))
+                acct.pop("paddle_freeze_until", None)
+                acct.pop("stripe_freeze_until", None)
+                if plan in {"creator", "pro"} and \
+                        paid_until > time.time():
+                    _paddle_grant(acct, plan, paid_until,
+                                  status="active")
+                else:
+                    _paddle_downgrade(acct, "canceled", paid_until)
+                if not already:
+                    record = {"kind": "dispute_won", "name": name,
+                              "email": email, "plan": plan,
+                              "detail": "Paddle: contestazione vinta"}
+            elif action == "chargeback_warning":
+                if not already:
+                    record = {"kind": "dispute", "name": name,
+                              "email": email, "plan": plan,
+                              "detail": "Paddle: avviso contestazione"}
+        acct["paddle_last_event_at"] = max(last_occurred, occurred)
+        acct["paddle_last_event_type"] = event_type
+        processed[event_id] = time.time()
+        data["_paddle_processed_events"] = dict(
+            list(processed.items())[-2000:])
+        try:
+            _save_accounts(data, strict=True)
+        except OSError:
+            return {"ok": False, "account_found": True,
+                    "save_failed": True}
+    if record:
+        try:
+            record_event(record["kind"], name=record["name"],
+                         email=record["email"], plan=record["plan"],
+                         detail=record["detail"])
+        except Exception:
+            pass
+    return {"ok": True, "account_found": True,
+            "event_type": event_type}
+
+
+# --- Free/Creator: 5 pubblicazioni YouTube lifetime --------------
+# Decisione V133: Free ha esattamente 5 clip pubblicabili via
+# calendario nella vita dell'account. Creator condivide lo
+# stesso contatore lifetime (mai peggio del Free, nessun extra
+# abusabile tornando Free); Pro/proprietario illimitati.
+def _free_publish_clean(acct: dict[str, Any]) -> dict[str, Any]:
+    raw = acct.get("free_publish_reservations")
+    clean: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        for res_id, rec in list(raw.items())[-64:]:
+            if not isinstance(rec, dict):
+                continue
+            state = str(rec.get("state") or "")
+            if state not in {"reserved", "consumed"}:
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", str(res_id)):
+                continue
+            clean[str(res_id)] = {
+                "state": state,
+                "job_id": str(rec.get("job_id") or "")[:64],
+                "filename": str(rec.get("filename") or "")[:120],
+                "claim_id": str(rec.get("claim_id") or "")[:80],
+                "youtube_id": str(rec.get("youtube_id") or "")[:40],
+                "at": _safe_float(rec.get("at")),
+            }
+    # Tetto duro anche su dati corrotti/manomessi su disco.
+    if len(clean) > FREE_YOUTUBE_LIFETIME:
+        ordered = sorted(clean.items(),
+                         key=lambda kv: kv[1].get("at") or 0)
+        clean = dict(ordered[:FREE_YOUTUBE_LIFETIME])
+    acct["free_publish_reservations"] = clean
+    return clean
+
+
+def _free_publish_seed_legacy(data: dict[str, Any], key: str,
+                              acct: dict[str, Any]) -> None:
+    """Conta pubblicazioni gia' riuscite nei job esistenti.
+
+    Una volta sola: youtube_id presenti nei progetti dell'utente
+    diventano consumate, cosi' chi ha gia' pubblicato non riceve
+    altre 5 oltre il totale. Job gia' eliminati/scaduti non sono
+    ricostruibili: limite dichiarato in nota.
+    """
+    if acct.get("free_publish_seeded"):
+        return
+    identity = "google:" + str(acct.get("google_sub") or "")
+    reservations = _free_publish_clean(acct)
+    found: list[tuple[float, str, str, str]] = []
+    try:
+        jobs_dir = DATA_DIR / "jobs"
+        for job_dir in jobs_dir.iterdir():
+            job_file = job_dir / "job.json"
+            if not job_file.is_file():
+                continue
+            try:
+                raw = _read_json_dict(job_file)
+            except Exception:
+                raw = None
+            if not isinstance(raw, dict) or raw.get("identity") != identity:
+                continue
+            schedule = raw.get("schedule")
+            if not isinstance(schedule, list):
+                continue
+            for entry in schedule:
+                if isinstance(entry, dict) and entry.get("youtube_id"):
+                    found.append((_safe_float(raw.get("created_at")),
+                                  str(raw.get("id") or job_dir.name),
+                                  str(entry.get("filename") or ""),
+                                  str(entry.get("youtube_id") or "")))
+    except OSError:
+        pass
+    for at, job_id, filename, youtube_id in sorted(found):
+        if len(reservations) >= FREE_YOUTUBE_LIFETIME:
+            break
+        res_id = "legacy-" + hashlib.sha256(
+            f"{job_id}:{filename}:{youtube_id}".encode()
+        ).hexdigest()[:32]
+        reservations.setdefault(res_id, {
+            "state": "consumed", "job_id": job_id,
+            "filename": filename, "claim_id": "",
+            "youtube_id": youtube_id, "at": at or time.time()})
+    acct["free_publish_reservations"] = reservations
+    acct["free_publish_seeded"] = True
+
+
+
+def _free_publish_job_entries(acct):
+    identity = "google:" + str(acct.get("google_sub") or "")
+    entries = {}
+    try:
+        jobs_dir = DATA_DIR / "jobs"
+        for job_dir in jobs_dir.iterdir():
+            job_file = job_dir / "job.json"
+            if not job_file.is_file():
+                continue
+            try:
+                raw = _read_json_dict(job_file)
+            except Exception:
+                raw = None
+            if not isinstance(raw, dict) or raw.get("identity") != identity:
+                continue
+            job_id = str(raw.get("id") or job_dir.name)
+            schedule = raw.get("schedule")
+            if not isinstance(schedule, list):
+                continue
+            for entry in schedule:
+                if isinstance(entry, dict):
+                    entries[(job_id, str(entry.get("filename") or ""))] = entry
+    except OSError:
+        pass
+    return entries
+
+
+def _free_publish_reconcile_account(acct, release_queued=False):
+    """Sweeper prenotazioni: youtube_id consuma, claim attivo tiene,
+    orfana senza claim/id libera, queued libera solo su upgrade Pro."""
+    reservations = _free_publish_clean(acct)
+    if not reservations:
+        return reservations
+    entries = _free_publish_job_entries(acct)
+    now = time.time()
+    for res_id, rec in list(reservations.items()):
+        if rec.get("state") != "reserved":
+            continue
+        entry = entries.get((rec.get("job_id"), rec.get("filename")))
+        if entry is None:
+            # Job scaduto/cancellato: se c'era un claim potrebbe essere
+            # ambiguo, non regalare. Senza claim e vecchia: orfana.
+            if not rec.get("claim_id") and now - _safe_float(rec.get("at")) > 3600:
+                reservations.pop(res_id, None)
+            continue
+        if entry.get("youtube_id"):
+            rec["state"] = "consumed"
+            rec["youtube_id"] = str(entry.get("youtube_id"))[:40]
+            continue
+        claim = entry.get("youtube_claim") if isinstance(entry.get("youtube_claim"), dict) else {}
+        state = str(claim.get("state") or "")
+        if state == "queued" and release_queued:
+            reservations.pop(res_id, None)
+        elif not claim and not entry.get("youtube_id"):
+            # Programmazione annullata/fallita prima del claim.
+            if str(entry.get("free_reservation_id") or "") in {"", res_id}:
+                reservations.pop(res_id, None)
+    acct["free_publish_reservations"] = reservations
+    return reservations
+
+def free_publish_status(identity: str,
+                        owner: bool = False) -> dict[str, Any]:
+    if owner or identity == "owner:clipforge":
+        return {"limit": None, "used": 0, "reserved": 0,
+                "remaining": None, "unlimited": True}
+    if not str(identity).startswith("google:"):
+        return {"limit": FREE_YOUTUBE_LIFETIME, "used": 0,
+                "reserved": 0, "remaining": 0, "unlimited": False}
+    plan = current_plan_for_identity(identity, "free")
+    if plan == "pro":
+        # Contatore lifetime resta salvato per un ritorno a Free.
+        return {"limit": None, "used": 0, "reserved": 0,
+                "remaining": None, "unlimited": True}
+    key = _anon_key(identity)
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        acct = data.get(key)
+        if not isinstance(acct, dict):
+            return {"limit": FREE_YOUTUBE_LIFETIME, "used": 0,
+                    "reserved": 0,
+                    "remaining": FREE_YOUTUBE_LIFETIME,
+                    "unlimited": False}
+        before = json.dumps(acct, sort_keys=True, default=str)
+        _free_publish_seed_legacy(data, key, acct)
+        reservations = _free_publish_reconcile_account(acct)
+        if json.dumps(acct, sort_keys=True, default=str) != before:
+            try:
+                _save_accounts(data, strict=True)
+            except OSError:
+                pass
+    consumed = sum(1 for r in reservations.values()
+                   if r["state"] == "consumed")
+    reserved = sum(1 for r in reservations.values()
+                   if r["state"] == "reserved")
+    return {"limit": FREE_YOUTUBE_LIFETIME, "used": consumed,
+            "reserved": reserved,
+            "remaining": max(0, FREE_YOUTUBE_LIFETIME
+                             - consumed - reserved),
+            "unlimited": False}
+
+
+def free_publish_reserve(identity: str, job_id: str,
+                         filenames: list[str]
+                         ) -> tuple[bool, dict[str, str], dict[str, Any]]:
+    """Riserva atomica all-or-nothing per un batch Free/Creator.
+
+    Stessa clip gia' riservata/consumata = idempotente, nessun
+    secondo posto. Sesta clip = rifiuto intero batch.
+    """
+    plan = current_plan_for_identity(identity, "free")
+    if plan in {"pro", "owner"} or identity == "owner:clipforge":
+        return True, {}, {"unlimited": True, "remaining": None}
+    key = _anon_key(identity)
+    wanted = list(dict.fromkeys(str(f) for f in filenames if f))
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        acct = data.get(key)
+        if not isinstance(acct, dict) or _is_deleted_identity(
+                data, identity):
+            return False, {}, {"remaining": 0}
+        _normalize_account(acct)
+        if acct.get("plan") == "pro":
+            return True, {}, {"unlimited": True, "remaining": None}
+        _free_publish_seed_legacy(data, key, acct)
+        reservations = _free_publish_reconcile_account(acct)
+        by_clip = {(r["job_id"], r["filename"]): res_id
+                   for res_id, r in reservations.items()}
+        result: dict[str, str] = {}
+        new_names = []
+        for filename in wanted:
+            existing = by_clip.get((job_id, filename))
+            if existing:
+                result[filename] = existing
+            else:
+                new_names.append(filename)
+        remaining = FREE_YOUTUBE_LIFETIME - len(reservations)
+        if len(new_names) > remaining:
+            return False, {}, {
+                "limit": FREE_YOUTUBE_LIFETIME,
+                "used": sum(1 for r in reservations.values()
+                            if r["state"] == "consumed"),
+                "reserved": sum(1 for r in reservations.values()
+                                if r["state"] == "reserved"),
+                "remaining": max(0, remaining), "unlimited": False}
+        now = time.time()
+        for filename in new_names:
+            res_id = "fp-" + uuid.uuid4().hex
+            reservations[res_id] = {
+                "state": "reserved", "job_id": job_id,
+                "filename": filename, "claim_id": "",
+                "youtube_id": "", "at": now}
+            result[filename] = res_id
+        acct["free_publish_reservations"] = reservations
+        try:
+            _save_accounts(data, strict=True)
+        except OSError:
+            return False, {}, {"remaining": max(0, remaining),
+                               "save_failed": True}
+        return True, result, {
+            "limit": FREE_YOUTUBE_LIFETIME,
+            "remaining": FREE_YOUTUBE_LIFETIME - len(reservations),
+            "new_filenames": new_names, "unlimited": False}
+
+
+def _free_publish_update(identity: str, reservation_id: str,
+                         action: str, youtube_id: str = "",
+                         claim_id: str = "") -> bool:
+    if not reservation_id or not str(identity).startswith("google:"):
+        return False
+    key = _anon_key(identity)
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        acct = data.get(key)
+        if not isinstance(acct, dict):
+            return False
+        reservations = _free_publish_clean(acct)
+        rec = reservations.get(reservation_id)
+        if not isinstance(rec, dict):
+            return False
+        if claim_id and rec.get("claim_id") and \
+                rec.get("claim_id") != claim_id:
+            return False
+        changed = False
+        if action == "bind_claim" and claim_id and \
+                rec.get("claim_id") != claim_id:
+            rec["claim_id"] = claim_id
+            changed = True
+        elif action == "consume" and rec.get("state") != "consumed":
+            rec["state"] = "consumed"
+            if youtube_id:
+                rec["youtube_id"] = youtube_id[:40]
+            changed = True
+        elif action == "release" and rec.get("state") == "reserved":
+            reservations.pop(reservation_id, None)
+            changed = True
+        if not changed:
+            # Release di una consumata = falso: il consumo e' definitivo.
+            return not (action == "release"
+                        and rec.get("state") == "consumed")
+        acct["free_publish_reservations"] = reservations
+        try:
+            _save_accounts(data, strict=True)
+        except OSError:
+            return False
+        return True
+
+
+def free_publish_bind_claim(identity: str, reservation_id: str,
+                            claim_id: str) -> bool:
+    return _free_publish_update(identity, reservation_id,
+                                "bind_claim", claim_id=claim_id)
+
+
+def free_publish_consume(identity: str, reservation_id: str,
+                         youtube_id: str = "") -> bool:
+    return _free_publish_update(identity, reservation_id, "consume",
+                                youtube_id=youtube_id)
+
+
+def free_publish_release(identity: str, reservation_id: str,
+                         claim_id: str = "") -> bool:
+    return _free_publish_update(identity, reservation_id, "release",
+                                claim_id=claim_id)
+
+
+def free_publish_can_connect(identity: str,
+                             owner: bool = False) -> bool:
+    if owner or identity == "owner:clipforge":
+        return True
+    plan = current_plan_for_identity(identity, "free")
+    if plan == "pro":
+        return True
+    if plan in {"free", "creator"}:
+        return free_publish_status(identity)["remaining"] > 0
+    return False
 
 
 
@@ -13434,7 +14536,7 @@ def handle_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
                     # in pausa le fatture void/draft non sono
                     # un mancato pagamento da inseguire
                 else:
-                    # Grazia: piano mantenuto mentre Stripe riprova /
+                    # Grazia: piano mantenuto mentre Paddle riprova /
                     # l'utente completa l'autenticazione (3DS).
                     _prev_status_pf = str(
                         acct.get("stripe_status") or "")
@@ -14720,7 +15822,17 @@ def owner_summary() -> dict[str, Any]:
             "jobs_active": _active, "jobs_queued": _queued,
             "legal_ready": legal_ready(),
             "last_save_error": dict(LAST_SAVE_ERROR),
-            "billing_mode": BILLING_MODE}
+            "billing_provider": "paddle",
+            "billing_mode": BILLING_MODE,
+            "paddle": _paddle_config_state(),
+            "paddle_subscriptions": sum(
+                1 for a in _load_accounts().values()
+                if isinstance(a, dict)
+                and a.get("billing_provider") == "paddle"
+                and a.get("paddle_subscription_id")),
+            "legacy_stripe_subscriptions": sum(
+                1 for a in _load_accounts().values()
+                if isinstance(a, dict) and _legacy_stripe_active(a))}
 
 
 def _publish_active_for_identity(identity: str) -> bool:
@@ -14931,9 +16043,15 @@ def _delete_google_account_inner(identity: str,
             if not isinstance(acct, dict) or not acct.get("google_sub"):
                 return "not_found"
             email = str(acct.get("email", "")).strip().lower()
-            sub_id = str(acct.get("stripe_subscription_id") or "")
-            sub_status = str(acct.get("stripe_status") or "")
-            pending_id = str(acct.get("stripe_pending_checkout_id") or "")
+            _provider = str(acct.get("billing_provider") or "")
+            sub_id = str(acct.get("paddle_subscription_id") or "") \
+                if _provider == "paddle" else str(
+                    acct.get("stripe_subscription_id") or "")
+            sub_status = str(acct.get("paddle_status") or "") \
+                if _provider == "paddle" else str(
+                    acct.get("stripe_status") or "")
+            pending_id = "" if _provider == "paddle" else str(
+                acct.get("stripe_pending_checkout_id") or "")
             # V73 audit: status locale "canceled" puo' venire da
             # _normalize (scadenza/grazia) con sub ancora viva su
             # Stripe: si salta il cancel solo se confermato
@@ -14946,22 +16064,34 @@ def _delete_google_account_inner(identity: str,
                 return "stripe_failed"
             _need_cancel = bool(
                 sub_id
-                and not acct.get("stripe_sub_canceled_confirmed"))
+                and not acct.get("stripe_sub_canceled_confirmed")
+                and (_provider != "paddle" or sub_status in {
+                    "active", "trialing", "past_due", "paused"}))
             _need_expire = bool(pending_id)
             # V68 test->live: una subscription TEST non addebita
             # soldi veri e le chiavi live non possono cancellarla:
             # delete consentita senza chiamate Stripe. Inverso
             # (account live, billing test/off) resta bloccato:
             # l'abbonamento vero potrebbe continuare ad addebitare.
-            _test_to_live = bool(acct.get("stripe_mode") == "test"
-                                 and BILLING_MODE == "live")
+            _test_to_live = bool(
+                (acct.get("stripe_mode") == "test"
+                 and BILLING_MODE == "live")
+                or (_provider == "paddle"
+                    and acct.get("paddle_env") == "sandbox"
+                    and PADDLE_ENV == "live"))
             if _test_to_live:
                 _need_cancel = False
                 _need_expire = False
-            elif (_need_cancel or _need_expire) and (
-                    not BILLING_ENABLED
+            elif _provider == "paddle" and _need_cancel and (
+                    not PADDLE_ENABLED
+                    or acct.get("paddle_env") != PADDLE_ENV):
+                return "stripe_failed"
+            elif (_need_cancel or _need_expire) and _provider != "paddle" and (
+                    not STRIPE_BILLING_ENABLED
                     or (acct.get("stripe_mode")
-                        and acct["stripe_mode"] != BILLING_MODE)):
+                        and acct["stripe_mode"] not in {
+                            "test" if BILLING_MODE == "sandbox"
+                            else BILLING_MODE})):
                 # Chiavi assenti o di altro ambiente (test/live):
                 # NON eliminiamo, l'abbonamento potrebbe addebitare.
                 return "stripe_failed"
@@ -15005,7 +16135,10 @@ def _delete_google_account_inner(identity: str,
                 # risposta si perde ma Stripe ha cancellato, il
                 # wrapper preserva il periodo (senza confermare).
                 state["cancel_attempted"] = True
-                stripe_cancel_subscription(sub_id)
+                if _provider == "paddle":
+                    paddle_cancel_subscription(sub_id)
+                else:
+                    stripe_cancel_subscription(sub_id)
                 state["cancel_done"] = True
             if _need_expire:
                 try:
@@ -15343,7 +16476,20 @@ def _delete_google_account_inner(identity: str,
                 # re-iscrizione riaccodano la restituzione.
                 "stripe_reaccredit_actions":
                     _valid_reaccredit_actions(
-                        acct.get("stripe_reaccredit_actions"))}
+                        acct.get("stripe_reaccredit_actions")),
+                "billing_provider": str(
+                    acct.get("billing_provider") or ""),
+                "paddle_status": str(acct.get("paddle_status") or ""),
+                "paddle_plan": str(acct.get("paddle_plan") or ""),
+                "paddle_env": str(acct.get("paddle_env") or ""),
+                "paddle_customer_hash": _id_hash(
+                    acct.get("paddle_customer_id")),
+                "paddle_subscription_hash": _id_hash(
+                    acct.get("paddle_subscription_id")),
+                "free_publish_reservations": copy.deepcopy(
+                    _free_publish_clean(acct)),
+                "free_publish_seeded": bool(
+                    acct.get("free_publish_seeded"))}
             data.pop(key, None)
             deleted = data.setdefault("_deleted", {})
             if not isinstance(deleted, dict):
@@ -15512,7 +16658,7 @@ if LEGAL_OWNER_EMAIL and not re.fullmatch(
     LEGAL_OWNER_EMAIL = ""  # mai pubblicare un contatto rotto/inventato
 LEGAL_OWNER_VAT = os.getenv("LEGAL_OWNER_VAT", "").strip()[:40]
 LEGAL_OWNER_ADDRESS = os.getenv("LEGAL_OWNER_ADDRESS", "").strip()[:200]
-LEGAL_UPDATED = "16 dicembre 2026"
+LEGAL_UPDATED = "20 dicembre 2026"
 FAVICON_SVG = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
                "<rect width='64' height='64' rx='12' fill='#faf6ee'/>"
                "<text x='32' y='43' font-family='Arial' font-size='27' "
@@ -15907,15 +17053,17 @@ per video</b> (esempio: un video di 61 secondi costa 3 crediti).</li>
 (60 crediti, si rinnovano ogni mese di calendario e non si
 accumulano), massimo 8 clip per video e <b>massimo 10 clip al
 mese</b>, qualità 1080p, calendario per preparare le uscite
-(pubblicazione automatica su YouTube solo Pro, ZIP solo
+(5 pubblicazioni YouTube di prova in totale, ZIP solo
 Creator/Pro).</li>
 <li><b>Creator</b> €12 al mese IVA inclusa: fino a 300 minuti di video
 per periodo di abbonamento (300 crediti), massimo 30 clip per video e
-massimo 45 clip per periodo di abbonamento.</li>
+massimo 45 clip per periodo di abbonamento, stesse 5
+pubblicazioni YouTube di prova lifetime del Free.</li>
 <li><b>Pro</b> €24 al mese IVA inclusa: fino a 900 minuti di video per
 periodo di abbonamento (900 crediti), massimo 40 clip per video e
 massimo 120 clip per periodo di abbonamento, 4K quando il video sorgente lo
-consente, pubblicazione automatica su YouTube.</li>
+consente, pubblicazione automatica su YouTube senza limite
+dedicato, entro tetti clip e quota giornaliera condivisa.</li>
 </ul>
 <p>Per i piani a pagamento crediti e tetti clip valgono per
 <b>periodo di abbonamento</b> (dal giorno del pagamento al rinnovo
@@ -15930,10 +17078,22 @@ accumulano; anche i crediti Free si rinnovano ogni mese e non si
 accumulano. I progetti salvati restano
 disponibili 7 giorni nel piano Free, 30 giorni in Creator e 90 giorni in
 Pro; scaduto il periodo vengono eliminati.</p>
+<p>Free e Creator includono in totale <b>5 pubblicazioni YouTube di
+prova</b> per account, da usare sulle clip che scegli tu tramite il
+calendario. Sono 5 in tutto, non 5 al mese e non si azzerano cambiando
+piano. Una pubblicazione conta quando la clip viene programmata su
+YouTube; se annulli prima della programmazione o la pubblicazione
+fallisce prima dell'accettazione da parte di YouTube, il posto viene
+liberato. In Pro la pubblicazione automatica non ha questo limite,
+ferma restando la quota giornaliera condivisa della piattaforma.</p>
 <h2>Pagamenti, rinnovo e cancellazione</h2>
-<p>I prezzi mostrati sono <b>IVA inclusa</b>: il totale addebitato è
-€12 al mese per Creator e €24 al mese per Pro, senza IVA aggiunta in
-fase di pagamento. Gli abbonamenti a pagamento si rinnovano
+<p>La vendita degli abbonamenti è gestita da <b>Paddle</b> come
+merchant of record: Paddle emette fattura/ricevuta, gestisce IVA e
+tasse sulla vendita e i pagamenti. I prezzi mostrati sono
+<b>IVA inclusa</b>: il totale addebitato è €12 al mese per Creator e
+€24 al mese per Pro, senza IVA aggiunta in fase di pagamento.
+Ricevute e fatture sono disponibili dal portale Paddle collegato al
+tuo account. Gli abbonamenti a pagamento si rinnovano
 automaticamente ogni mese fino a cancellazione. Puoi cancellare in
 qualsiasi momento: la cancellazione ferma i rinnovi futuri e il piano
 resta attivo fino alla fine del periodo già pagato. Il prezzo mostrato
@@ -16021,10 +17181,11 @@ consenso, unicamente per avvisarti quando i pagamenti saranno attivi.
 Nessun altro uso, nessuna pubblicità.</li>
 <li><b>Dati tecnici essenziali:</b> registri di sicurezza e prevenzione
 abusi, in particolare contro account gratuiti multipli.</li>
-<li><b>Pagamenti</b> (quando attivi): gestiti da Stripe; ClipForge non
-conserva i numeri completi delle carte. Registriamo gli esiti degli
-addebiti (pagamento, cancellazione, rimborso, contestazione) per
-gestire piano e assistenza.</li>
+<li><b>Pagamenti</b> (quando attivi): gestiti da Paddle come merchant
+of record per vendita, fattura/ricevuta e IVA; ClipForge non conserva
+i numeri completi delle carte. Registriamo gli esiti degli addebiti
+(pagamento, cancellazione, rimborso, contestazione) per gestire piano
+e assistenza.</li>
 <li><b>Copie di sicurezza tecniche:</b> una copia precedente dei dati
 account viene conservata sullo stesso server per ripristino in caso
 di corruzione dei file; viene rimossa quando elimini l'account.</li>
@@ -16083,7 +17244,8 @@ vecchie sessioni tornino valide e che i crediti Free già consumati
 nel mese vengano azzerati registrandosi di nuovo, conserviamo per un
 massimo di 400 giorni un registro ridotto: identificativo Google in
 forma di hash, data di eliminazione, versione di sessione e
-crediti/clip già consumati nel periodo. Non contiene nome, email,
+crediti/clip già consumati nel periodo e numero di pubblicazioni
+YouTube di prova già usate o riservate. Non contiene nome, email,
 progetti o clip. Se ti registri di nuovo prima, il registro viene
 rimosso e l'uso già consumato nel mese corrente resta
 conteggiato.</li>
@@ -16098,7 +17260,8 @@ controllo competente (in Italia, il Garante per la protezione dei dati
 personali).</p>
 <h2>Fornitori tecnici</h2>
 <p>Per erogare il servizio usiamo fornitori tecnici: hosting del sito,
-Google per accesso e YouTube, e Stripe per i pagamenti quando attivi.
+Google per accesso e YouTube, e Paddle per pagamenti, fatture e IVA
+quando attivi.
 Trattano i dati solo per le finalità indicate in questa pagina.</p>
 """
     _base = base or (PUBLIC_BASE_URL
@@ -16800,7 +17963,7 @@ INDEX_HTML = (
     "  <span class=\"badge\">Momenti forti · Facecam automatica · Sottotitoli parola per parola</span>\n"
     "  <h1>Un video lungo. <em>Short pronti.</em> Zero montaggio.</h1>\n"
     "  <p>Carica il video. Momenti forti, streamer inquadrato, sottotitoli pronti. Fino a 60 minuti gratis al mese. Minimo 3 crediti per video. Zero watermark.</p>\n"
-    "  <div class=\"pills\"><span class=\"pill\">Fino a 60 minuti gratis</span><span class=\"pill\">Video fino a 2 ore · Creator/Pro</span><span class=\"pill\">Solo le migliori</span><span class=\"pill\">1080p · 9:16</span><span class=\"pill\">Sottotitoli max 4 parole</span><span class=\"pill\">Titoli pronti</span><span class=\"pill\">Programma su YouTube · Pro</span></div>\n"
+    "  <div class=\"pills\"><span class=\"pill\">Fino a 60 minuti gratis</span><span class=\"pill\">Video fino a 2 ore · Creator/Pro</span><span class=\"pill\">Solo le migliori</span><span class=\"pill\">1080p · 9:16</span><span class=\"pill\">Sottotitoli max 4 parole</span><span class=\"pill\">Titoli pronti</span><span class=\"pill\">Programma su YouTube · 5 gratis Free/Creator</span></div>\n"
     "  <div style=\"display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:28px\"><a class=\"btn primary\" href=\"/api/auth/login\">Inizia gratis con Google</a><a class=\"btn\" href=\"#piani\">Vedi i piani</a><span class=\"meta\">Nessuna carta per il Free.</span></div>\n"
     "  <div class=\"goldline\" aria-hidden=\"true\"></div>\n"
     "</header>\n"
@@ -16872,11 +18035,11 @@ INDEX_HTML = (
     "  <p class=\"cal-tz\">Data e ora sono <b>ora italiana (Europe/Rome)</b>, anche se il tuo dispositivo e' in un altro fuso orario.</p>\n"
     "  <div class=\"ytbox\" id=\"ytbox\">\n"
     "    <div class=\"ytchan\"><img id=\"yt-avatar\" alt=\"\" width=\"52\" height=\"52\" decoding=\"async\">\n"
-    "      <div><b id=\"yt-title\">Il tuo canale YouTube</b> <span class=\"pill\">Pubblicazione automatica · Pro</span><span id=\"yt-status\">Controllo collegamento…</span>\n"
-    "      <div class=\"yt-note\" id=\"yt-note\"></div></div>\n"
+    "      <div><b id=\"yt-title\">Il tuo canale YouTube</b> <span class=\"pill\">Pubblicazione automatica</span><span id=\"yt-status\">Controllo collegamento…</span>\n"
+    "      <div class=\"yt-note\" id=\"yt-note\"></div><div class=\"yt-note\" id=\"yt-free\" role=\"status\" aria-live=\"polite\"></div></div>\n"
     "    </div>\n"
     "    <div class=\"yt-actions\">\n"
-    "      <a class=\"btn primary yt-big\" id=\"yt-connect\" href=\"/api/youtube/connect\" aria-describedby=\"yt-status yt-note\">Collega canale YouTube · Pro</a>\n"
+    "      <a class=\"btn primary yt-big\" id=\"yt-connect\" href=\"/api/youtube/connect\" aria-describedby=\"yt-status yt-note\">Collega canale YouTube</a>\n"
     "      <button class=\"btn\" id=\"yt-switch\" type=\"button\" style=\"display:none\">Cambia canale</button>\n"
     "      <button class=\"btn\" id=\"yt-disconnect\" type=\"button\" style=\"display:none\">Scollega</button>\n"
     "    </div>\n"
@@ -16884,7 +18047,7 @@ INDEX_HTML = (
     "    <label class=\"yt-kids\" for=\"yt-category\">Categoria YouTube <select id=\"yt-category\" aria-label=\"Categoria YouTube\"><option value=\"20\" selected>Gaming</option><option value=\"24\">Intrattenimento</option><option value=\"22\">Persone e blog</option><option value=\"23\">Commedia</option><option value=\"10\">Musica</option><option value=\"17\">Sport</option><option value=\"27\">Istruzione</option><option value=\"28\">Scienza e tecnologia</option><option value=\"1\">Film e animazione</option><option value=\"25\">Notizie</option></select></label>\n"
     "  </div>\n"
     "  <div class=\"cal-msg\" id=\"cal-save-msg\" role=\"status\" aria-live=\"polite\"></div>\n"
-    "  <div id=\"cal-list\"><p class=\"cal-empty\">Crea le clip: qui scegli data, ora italiana, titolo e descrizione di ogni uscita. La pubblicazione automatica su YouTube e' Pro.</p></div>\n"
+    "  <div id=\"cal-list\"><p class=\"cal-empty\">Crea le clip: qui scegli data, ora italiana, titolo e descrizione di ogni uscita. Free e Creator includono 5 pubblicazioni YouTube di prova in totale. Pro: senza limite.</p></div>\n"
     "</section>\n"
     "\n"
     "\n"
@@ -16894,7 +18057,7 @@ INDEX_HTML = (
     "  <div class=\"cards\">\n"
     "    <div class=\"card\"><div class=\"stepnum\">PASSO 1</div><div class=\"ico\" aria-hidden=\"true\">1</div><h3>Accedi</h3><p>Con Google. Crediti e clip restano tuoi.</p></div>\n"
     "    <div class=\"card\"><div class=\"stepnum\">PASSO 2</div><div class=\"ico\" aria-hidden=\"true\">2</div><h3>Carica</h3><p>Trascina il file. Troviamo i momenti forti.</p></div>\n"
-    "    <div class=\"card\"><div class=\"stepnum\">PASSO 3</div><div class=\"ico\" aria-hidden=\"true\">3</div><h3>Scarica o programma</h3><p>Clip 9:16 pronte. Pubblicazione automatica su YouTube: Pro.</p></div>\n"
+    "    <div class=\"card\"><div class=\"stepnum\">PASSO 3</div><div class=\"ico\" aria-hidden=\"true\">3</div><h3>Scarica o programma</h3><p>Clip 9:16 pronte. 5 pubblicazioni YouTube di prova incluse. Pro: senza limite.</p></div>\n"
     "  </div>\n"
     "</section>\n"
     "\n"
@@ -16910,7 +18073,7 @@ INDEX_HTML = (
     "\n"
     "<section class=\"block\" id=\"piani\" tabindex=\"-1\" aria-labelledby=\"piani-title\">\n"
     "<h2 id=\"piani-title\">Piani</h2>\n"
-    "<div class=\"plans3\"><div class=\"plan free\"><h3>Free</h3><div class=\"price\">€0</div><div class=\"plan-numbers\"><div><b>60</b><span>minuti di video<br>gratis max al mese</span></div><div><b>10</b><span>MASSIMO clip<br>al mese</span></div></div><ul class=\"feat\"><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Massimo <b>8 clip</b> per video</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Qualità <b>1080p</b>, niente watermark</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> ZIP con tutte le clip</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Calendario per preparare le uscite</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Pubblica da solo su YouTube</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Progetti salvati · <b>7 giorni</b></li></ul><a class=\"btn\" href=\"#studio\">Inizia gratis</a></div><div class=\"plan creator\"><h3>Creator</h3><div class=\"price\">€12<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>300</b><span>minuti di video<br>max per periodo</span></div><div><b>45</b><span>MASSIMO clip<br>per periodo</span></div></div><ul class=\"feat\"><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Massimo <b>30 clip</b> per video</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Qualità <b>1080p</b>, niente watermark</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> ZIP con tutte le clip</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Calendario per preparare le uscite</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Pubblica da solo su YouTube</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Progetti salvati · <b>30 giorni</b></li></ul><button class=\"btn primary\" type=\"button\" data-wait=\"creator\" data-buy=\"creator\">Entra in lista d'attesa</button></div><div class=\"plan pro\"><span class=\"tag\">PIÙ COMPLETO</span><h3>Pro</h3><div class=\"price\">€24<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>900</b><span>minuti di video<br>max per periodo</span></div><div><b>120</b><span>MASSIMO clip<br>per periodo</span></div></div><ul class=\"feat\"><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Massimo <b>40 clip</b> per video</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Qualità <b>4K</b> se il video è 4K, niente watermark</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> ZIP con tutte le clip</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Calendario per preparare le uscite</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Pubblica da solo su YouTube, data e ora scelte da te</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Progetti salvati · <b>90 giorni</b></li></ul><button class=\"btn primary\" type=\"button\" data-wait=\"pro\" data-buy=\"pro\">Entra in lista d'attesa</button></div></div>\n"
+    "<div class=\"plans3\"><div class=\"plan free\"><h3>Free</h3><div class=\"price\">€0</div><div class=\"plan-numbers\"><div><b>60</b><span>minuti di video<br>gratis max al mese</span></div><div><b>10</b><span>MASSIMO clip<br>al mese</span></div></div><ul class=\"feat\"><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Massimo <b>8 clip</b> per video</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Qualità <b>1080p</b>, niente watermark</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> ZIP con tutte le clip</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Calendario per preparare le uscite</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> <b>5 pubblicazioni YouTube</b> di prova in totale</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Progetti salvati · <b>7 giorni</b></li></ul><a class=\"btn\" href=\"#studio\">Inizia gratis</a></div><div class=\"plan creator\"><h3>Creator</h3><div class=\"price\">€12<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>300</b><span>minuti di video<br>max per periodo</span></div><div><b>45</b><span>MASSIMO clip<br>per periodo</span></div></div><ul class=\"feat\"><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Massimo <b>30 clip</b> per video</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Qualità <b>1080p</b>, niente watermark</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> ZIP con tutte le clip</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Calendario per preparare le uscite</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> <b>5 pubblicazioni YouTube</b> di prova in totale</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Progetti salvati · <b>30 giorni</b></li></ul><button class=\"btn primary\" type=\"button\" data-wait=\"creator\" data-buy=\"creator\">Entra in lista d'attesa</button></div><div class=\"plan pro\"><span class=\"tag\">PIÙ COMPLETO</span><h3>Pro</h3><div class=\"price\">€24<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>900</b><span>minuti di video<br>max per periodo</span></div><div><b>120</b><span>MASSIMO clip<br>per periodo</span></div></div><ul class=\"feat\"><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Massimo <b>40 clip</b> per video</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Qualità <b>4K</b> se il video è 4K, niente watermark</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> ZIP con tutte le clip</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Calendario per preparare le uscite</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Pubblica da solo su YouTube senza limite, data e ora scelte da te</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Progetti salvati · <b>90 giorni</b></li></ul><button class=\"btn primary\" type=\"button\" data-wait=\"pro\" data-buy=\"pro\">Entra in lista d'attesa</button></div></div>\n"
     "<p class=\"lead\" style=\"text-align:center;font-size:14px;margin-top:18px\">Le clip sono un massimo, non garantite: dipendono dai momenti forti del video. 1 credito = 1 minuto arrotondato per eccesso, minimo 3 crediti per video anche se dura meno di 3 minuti: i minuti dei piani sono il massimo con video lunghi. Creator e Pro hanno coda prioritaria e titoli dalla frase vera. La pubblicazione YouTube Pro è soggetta a quota giornaliera condivisa della piattaforma: fino a circa le programmazioni indicate nel calendario, senza garanzia.</p>\n"
     "<label class=\"checkout-consent\" id=\"checkoutconsentwrap\" style=\"display:none\"><input type=\"checkbox\" id=\"checkoutconsent\" aria-describedby=\"billingmsg\"> <span>Accetto i <a href=\"/termini\">Termini di servizio</a> e la <a href=\"/privacy\">Privacy</a> e chiedo l'erogazione immediata del servizio digitale, consapevole che il diritto di recesso si perde per la parte gia' erogata. Prezzo IVA inclusa, rinnovo mensile automatico, cancellabile quando vuoi.</span></label>\n"
     "<div class=\"cal-msg\" id=\"billingmsg\" role=\"status\" aria-live=\"polite\" style=\"text-align:center;margin-top:22px\"></div><p class=\"lead\" style=\"text-align:center;font-size:14px\">Prezzi IVA inclusa. Abbonamento mensile con rinnovo automatico, cancellabile quando vuoi dal tuo account. Crediti e clip dei piani a pagamento valgono per periodo di abbonamento, non per mese di calendario. <a href=\"/termini\">Termini</a> · <a href=\"/privacy\">Privacy</a></p><p class=\"lead\" id=\"waitlead\" style=\"margin-top:22px;display:none\">Pagamenti in arrivo. Lascia l'email con il tuo consenso: la salviamo solo per avvisarti al lancio.</p>\n"
@@ -17270,8 +18433,8 @@ INDEX_HTML = (
     "const _focusSel=_ae&&_list.contains(_ae)&&_ae.dataset?_ae.dataset.calselected:null;\n"
     "const _focusYt=_ae&&_list.contains(_ae)&&_ae.getAttribute&&(_ae.getAttribute(\"href\")||\"\").indexOf(\"youtube.com/shorts/\")>=0?_ae.getAttribute(\"href\"):null;\n"
     "const _hadFocusInList=!!(_ae&&_list.contains(_ae));\n"
-    "if(!calPlan.length){_list.innerHTML='<p class=\"cal-empty\">Crea le clip: qui scegli data, ora italiana, titolo e descrizione di ogni uscita. La pubblicazione automatica su YouTube e\\' Pro.</p>';return}\n"
-    "const _a=window._account;const _canPub=!!(_a&&(_a.owner||_a.plan===\"pro\"));const _minD=calRomeToday(),_maxD=(calMaxDate&&calMaxDate<calAddDays(_minD,730))?calMaxDate:calAddDays(_minD,730);\n"
+    "if(!calPlan.length){_list.innerHTML='<p class=\"cal-empty\">Crea le clip: qui scegli data, ora italiana, titolo e descrizione di ogni uscita. Free e Creator includono 5 pubblicazioni YouTube di prova in totale. Pro: senza limite.</p>';return}\n"
+    "const _a=window._account;const _canPub=!!(_a&&(_a.owner||_a.plan===\"pro\"||((_a.free_youtube||{}).remaining>0)));window.__cfFreeYtSync&&window.__cfFreeYtSync();const _minD=calRomeToday(),_maxD=(calMaxDate&&calMaxDate<calAddDays(_minD,730))?calMaxDate:calAddDays(_minD,730);\n"
     "$(\"cal-list\").innerHTML=calPlan.map((e,i)=>{const st=calStatus(e);\n"
     "const claim=e.youtube_claim||null;\n"
     "const ambiguous=!e.youtube_id&&((claim&&claim.state===\"ambiguous\")||String(e.youtube_status||\"\").indexOf(\"verifica\")===0);\n"
@@ -17292,7 +18455,7 @@ INDEX_HTML = (
     "+(st[0]?'<span class=\"cal-status '+st[1]+'\">'+esc(st[0])+'</span>':\"\")\n"
     "+(e.youtube_id?'<a class=\"btn\" href=\"https://youtube.com/shorts/'+esc(e.youtube_id)+'\" target=\"_blank\" rel=\"noopener\" aria-label=\"Vedi su YouTube: '+esc(e.title)+' (si apre in una nuova scheda)\">Vedi su YouTube</a>'\n"
     ":ambiguous?'<button class=\"btn primary\" type=\"button\" data-calresolve=\"published\" data-i=\"'+i+'\" aria-label=\"È su YouTube: '+esc(e.title)+'\">\\u00c8 su YouTube</button><button class=\"btn\" type=\"button\" data-calresolve=\"not_found\" data-i=\"'+i+'\" aria-label=\"Non c’è, riprova: '+esc(e.title)+'\">Non c\\u2019\\u00e8: riprova</button>'\n"
-    ":'<label><input type=\"checkbox\" data-calselected=\"'+i+'\" aria-label=\"Selezionata per la programmazione: '+esc(e.title)+'\"'+(e.selected!==false?\" checked\":\"\")+(locked?\" disabled\":\"\")+'> Selezionata</label><button class=\"btn primary\" type=\"button\" data-calpub=\"'+i+'\" aria-label=\"Programma su YouTube: '+esc(e.title)+'\"'+(busy||e.selected===false?\" disabled\":\"\")+'>'+(busy?\"Programmo…\":(_canPub?\"Programma\":\"Programma · Pro\"))+'</button>')\n"
+    ":(claim&&claim.state===\"queued\"?'<button class=\"btn\" type=\"button\" data-calcancel=\"'+i+'\" aria-label=\"Annulla programmazione: '+esc(e.title)+'\">Annulla programmazione</button>':'<label><input type=\"checkbox\" data-calselected=\"'+i+'\" aria-label=\"Selezionata per la programmazione: '+esc(e.title)+'\"'+(e.selected!==false?\" checked\":\"\")+(locked?\" disabled\":\"\")+'> Selezionata</label><button class=\"btn primary\" type=\"button\" data-calpub=\"'+i+'\" aria-label=\"Programma su YouTube: '+esc(e.title)+'\"'+(busy||e.selected===false?\" disabled\":\"\")+'>'+(busy?\"Programmo…\":((_canPub||e.free_reservation_id)?\"Programma\":\"Programma · Pro\"))+'</button>'))\n"
     "+'</span></div></div></article>'}).join(\"\");\n"
     "document.querySelectorAll(\"#cal-list [data-f]\").forEach(el=>{const _apply=()=>{const e=calPlan[+el.dataset.i];if(!e)return null;el.removeAttribute(\"aria-invalid\");el.removeAttribute(\"aria-describedby\");e[el.dataset.f]=el.value;if(el.dataset.f===\"description\")e.hashtags=\"\";window.__cfCalDirty=true;(window.__cfCalModified=window.__cfCalModified||{})[e.filename]=true;return e};el.addEventListener(\"input\",_apply);el.addEventListener(\"change\",()=>{if(_apply())calSave()})});\n"
     "document.querySelectorAll(\"[data-calselected]\").forEach(el=>el.addEventListener(\"change\",()=>{\n"
@@ -17305,11 +18468,12 @@ INDEX_HTML = (
     "const d=_fr.d;if(!r.ok||!d||!d.ok)throw Error((d&&d.error)||\"Verifica non salvata.\");\n"
     "if(jobAtClick===calJob&&jobAtClick===currentJob){if(d.schedule)calMergeServer(d.schedule,jobAtClick);calRender();const msg=$(\"cal-save-msg\");if(msg)msg.textContent=action===\"published\"?\"Programmata \\u2713\":\"Puoi riprogrammare la clip.\"}else if(window.__cfAnnounce)window.__cfAnnounce(action===\"published\"?\"Clip segnata come programmata nel progetto precedente.\":\"Puoi riprogrammare la clip nel progetto precedente.\",false)}\n"
     "catch(err){if(err&&err.__cfTimeout){try{await calRefresh();calRender()}catch(_e){}}calError(err.message);if(document.body.contains(b)){b.disabled=false;b.focus()}}});\n"
+    "document.querySelectorAll(\"[data-calcancel]\").forEach(b=>b.onclick=async()=>{const e=calPlan[+b.dataset.calcancel];if(!e||!calJob)return;if(!confirm(\"Annullare la programmazione di questa clip? Se era una delle 5 gratuite, il posto si libera.\"))return;b.disabled=true;b.textContent=\"Annullo…\";try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+calJob+\"/youtube-cancel\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({filename:e.filename})},30000),r=_fr.r,d=_fr.d||{};if(!r.ok||!d.ok)throw Error(d.error||\"Annullamento non riuscito.\");if(d.schedule)calMergeServer(d.schedule,calJob);if(d.free_youtube&&window._account)window._account.free_youtube=d.free_youtube;window.__cfFreeYtSync&&window.__cfFreeYtSync();calRender();const msg=$(\"cal-save-msg\");if(msg)msg.textContent=d.message||\"Programmazione annullata.\";if(typeof loadAccount===\"function\")loadAccount()}catch(err){calError(err.message||\"Annullamento non riuscito.\");if(document.body.contains(b)){b.disabled=false;b.textContent=\"Annulla programmazione\";b.focus()}}});\n"
     "document.querySelectorAll(\"[data-calpub]\").forEach(b=>b.onclick=async()=>{\n"
     "const e=calPlan[+b.dataset.calpub];\n"
     "const a=window._account;\n"
-    "if(!(a&&(a.owner||a.plan===\"pro\"))){calError(\"La pubblicazione automatica su YouTube e' del piano Pro. Il calendario resta tuo per preparare le uscite.\");\n"
-    "  if(window.showUpsell)showUpsell(\"Programmare su YouTube in automatico e' Pro: data e ora scelte da te, senza caricare a mano.\");return}\n"
+    "if(!(a&&(a.owner||a.plan===\"pro\"||((a.free_youtube||{}).remaining>0)||(e&&e.free_reservation_id)))){calError(\"Hai usato le 5 pubblicazioni gratuite: passa a Pro per continuare.\");\n"
+    "  if(window.showUpsell)showUpsell(\"Hai usato le 5 pubblicazioni gratuite. Con Pro programmi su YouTube senza limite.\");return}\n"
     "b.disabled=true;b.textContent=\"Programmo…\";window.__cfPublishStarting=true; // V121 beforeunload anche durante refresh canale\n"
     "try{if(!e)throw new Error(\"Clip non trovata nel calendario. Ricarica la pagina.\");\n"
     "if(typeof window.ytPublish!==\"function\")throw new Error(\"Programmazione non caricata. Ricarica la pagina e riprova.\");\n"
@@ -17476,7 +18640,7 @@ INDEX_HTML = (
     "let ownerToken=\"\";window.__cfSetOwnerToken=function(t){ownerToken=t||\"\"};window.__cfClearOwnerToken=function(){ownerToken=\"\"};\n"
     "window.__cfOwnerLogout=async function(){let _ok=false,_msg=\"\";try{const _fr=await window.__cfFetchJson(\"/api/owner/logout\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:\"{}\",keepalive:true},10000);_ok=!!(_fr.r&&_fr.r.ok&&_fr.d&&_fr.d.ok);if(!_ok)_msg=(_fr.d&&_fr.d.error)||\"Revoca non confermata dal server.\"}catch(e){_msg=e.message||\"Revoca non confermata dal server.\"}finally{ownerToken=\"\";if(window.__cfOwnerPanelSync)window.__cfOwnerPanelSync(false)}if(!_ok)alert(\"Uscita proprietario non confermata: \"+_msg+\" Il token resta valido al massimo 2 ore: chiudi la pagina e reinserisci il codice per riprovare.\");return _ok};\n"
     "window.addEventListener(\"pagehide\",function(){var _ok=document.getElementById(\"ownerkey\");if(_ok)_ok.value=\"\";if(!ownerToken||window.__cfSuppressOwnerLogout)return;try{fetch(\"/api/owner/logout\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\",\"X-Owner-Token\":ownerToken},body:\"{}\",keepalive:true})}catch(e){}ownerToken=\"\"});\n"
-    "window.addEventListener(\"pageshow\",function(ev){if(ev.persisted){if(ownerToken){try{fetch(\"/api/owner/logout\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\",\"X-Owner-Token\":ownerToken},body:\"{}\",keepalive:true})}catch(e){}}ownerToken=\"\";var _ok2=document.getElementById(\"ownerkey\");if(_ok2)_ok2.value=\"\";window.__cfSuppressOwnerLogout=false;window.__cfYtConnecting=false;var _yc=document.getElementById(\"yt-connect\");if(_yc)_yc.removeAttribute(\"aria-disabled\");var _ys=document.getElementById(\"yt-switch\");if(_ys)_ys.disabled=false;window._billingBusy=false;var _bp=document.getElementById(\"billingportal\");if(_bp)_bp.disabled=false;var _bm=document.getElementById(\"billingmsg\");if(_bm&&_bm.textContent.indexOf(\"Ti porto alla pagina sicura di Stripe\")===0)_bm.textContent=\"\";if(typeof billingSync===\"function\")billingSync();if(window.__cfOwnerPanelSync)window.__cfOwnerPanelSync(false);if(typeof loadAccount===\"function\")loadAccount()}});\n"
+    "window.addEventListener(\"pageshow\",function(ev){if(ev.persisted){if(ownerToken){try{fetch(\"/api/owner/logout\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\",\"X-Owner-Token\":ownerToken},body:\"{}\",keepalive:true})}catch(e){}}ownerToken=\"\";var _ok2=document.getElementById(\"ownerkey\");if(_ok2)_ok2.value=\"\";window.__cfSuppressOwnerLogout=false;window.__cfYtConnecting=false;var _yc=document.getElementById(\"yt-connect\");if(_yc)_yc.removeAttribute(\"aria-disabled\");var _ys=document.getElementById(\"yt-switch\");if(_ys)_ys.disabled=false;window._billingBusy=false;var _bp=document.getElementById(\"billingportal\");if(_bp)_bp.disabled=false;var _bm=document.getElementById(\"billingmsg\");if(_bm&&_bm.textContent.indexOf(\"Apro il pagamento sicuro Paddle\")===0)_bm.textContent=\"\";if(typeof billingSync===\"function\")billingSync();if(window.__cfOwnerPanelSync)window.__cfOwnerPanelSync(false);if(typeof loadAccount===\"function\")loadAccount()}});\n"
     "const origFetch=window.fetch.bind(window);\n"
     "window.fetch=async function(u,o){o=o||{};const url=String(u);\n"
     "if(url.startsWith(\"/api/\")){o.headers=Object.assign({},o.headers||{},{\"X-ClipForge-Id\":cid});if(ownerToken)o.headers[\"X-Owner-Token\"]=ownerToken}\n"
@@ -17573,7 +18737,7 @@ INDEX_HTML = (
     "setHTML(bar,(a.user?\"<span>\"+(a.user.picture?\"<img src='\"+esc(a.user.picture)+\"' alt='' width='26' height='26' decoding='async' style='width:26px;height:26px;border-radius:50%;vertical-align:middle'> \":\"\")+\"<b>\"+esc(a.user.name||\"\")+\"</b> \"+esc(a.user.email||\"\")+\"</span>\":\"\")+\"<span>🪙 Piano <b>\"+esc(a.plan_name)+\"</b></span><span class='bar2'><i style='width:\"+pct+\"%'></i></span>\"\n"
     "+\"<span><b>\"+a.credits_left+\"</b> / \"+a.credits_total+\" crediti\"+\" rimasti in questo periodo\"+\" · <b>\"+a.clips_left+\"</b> clip rimaste</span>\"\n"
     "+(a.subscription&&a.subscription.has_customer?\"<button class='btn' type='button' id='billingportal'>Gestisci abbonamento</button>\":\"\")+(a.subscription&&a.subscription.status===\"refunded\"?\"<span><b>Rimborso registrato:</b> il piano a pagamento è interrotto e sei tornato Free. Se l'abbonamento si rinnova e viene pagato, il piano riparte.</span>\":\"\")+(a.subscription&&(a.subscription.status===\"disputed\"||a.subscription.status===\"dispute_lost\")?\"<span><b>Pagamento contestato con la banca:</b> il piano a pagamento è sospeso fino all'esito della contestazione.</span>\":\"\")+(a.subscription&&!a.can_checkout&&[\"incomplete\",\"action_required\",\"unpaid\",\"paused\"].indexOf(a.subscription.status)>=0?\"<span><b>Pagamento non completato:</b> il piano a pagamento non e' attivo. Completa o aggiorna il pagamento da Gestisci abbonamento.</span>\":\"\")\n"
-    "+(a.subscription&&a.subscription.status===\"past_due\"?\"<span><b>Pagamento non riuscito:</b> aggiorna la carta da Gestisci abbonamento, il piano resta attivo mentre Stripe riprova.</span>\":\"\")+(a.subscription&&a.subscription.cancel_at_period_end?\"<span>Abbonamento in cancellazione: piano attivo fino a fine periodo pagato\"+(a.subscription.current_period_end?\" (\"+new Date(a.subscription.current_period_end*1000).toLocaleDateString(\"it-IT\")+\")\":\"\")+\".</span>\":\"\")+(pct<=20&&a.plan===\"free\"?\"<a class='btn primary' href='#piani'>Passa a Creator</a>\":\"\"));const bp=$(\"billingportal\");if(bp)bp.onclick=async()=>{if(bp.disabled)return;bp.disabled=true;let _going=false;try{const _fr=await window.__cfFetchJson(\"/api/billing/portal\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:\"{}\"},30000),r=_fr.r,d=_fr.d||{};if(r.ok&&d.url){_going=true;location.href=d.url}else{alert(d.error||\"Portale non disponibile.\");bp.focus()}}catch(e){alert(\"Portale non disponibile. \"+e.message);bp.focus()}finally{if(!_going)bp.disabled=false}}}\n"
+    "+(a.subscription&&a.subscription.status===\"past_due\"?\"<span><b>Pagamento non riuscito:</b> aggiorna la carta da Gestisci abbonamento, il piano resta attivo mentre Paddle riprova.</span>\":\"\")+(a.subscription&&a.subscription.cancel_at_period_end?\"<span>Abbonamento in cancellazione: piano attivo fino a fine periodo pagato\"+(a.subscription.current_period_end?\" (\"+new Date(a.subscription.current_period_end*1000).toLocaleDateString(\"it-IT\")+\")\":\"\")+\".</span>\":\"\")+(pct<=20&&a.plan===\"free\"?\"<a class='btn primary' href='#piani'>Passa a Creator</a>\":\"\"));const bp=$(\"billingportal\");if(bp)bp.onclick=async()=>{if(bp.disabled)return;bp.disabled=true;let _going=false;try{const _fr=await window.__cfFetchJson(\"/api/billing/portal\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:\"{}\"},30000),r=_fr.r,d=_fr.d||{};if(r.ok&&d.url){_going=true;location.href=d.url}else{alert(d.error||\"Portale non disponibile.\");bp.focus()}}catch(e){alert(\"Portale non disponibile. \"+e.message);bp.focus()}finally{if(!_going)bp.disabled=false}}}\n"
     "updateEstimate();if(_focusId&&document.activeElement===document.body){const fe=document.getElementById(_focusId);if(fe)fe.focus()}}catch(e){if(!window._account){const _go=$(\"go\");if(_go){_go.disabled=true;_go.textContent=\"Carico…\"}const _fi=$(\"file\");if(_fi)_fi.disabled=true;drop.setAttribute(\"aria-disabled\",\"true\")}if(bar.dataset.cfHtml!==\"err\"){bar.dataset.cfHtml=\"err\";bar.textContent=\"Crediti non caricati: ricarica la pagina.\";window.__cfAnnounce(\"Crediti non caricati: ricarica la pagina.\",true)}}}\n"
     "function updateEstimate(){const a=window._account;const fc=$(\"filecost\");{const _f=(typeof droppedFile!==\"undefined\"&&droppedFile)||(typeof fileInput!==\"undefined\"&&fileInput.files&&fileInput.files[0]);if(_f&&typeof cfFileProblem===\"function\"){const _p=cfFileProblem(_f);if(_p)window._fileInvalid=_p;else if(/^File (vuoto|troppo grande)|^Questo non sembra/.test(window._fileInvalid||\"\"))window._fileInvalid=\"\"}const _dur0=window._fileDurationSec;if(_f&&a&&!a.owner&&a.logged_in&&_dur0&&_f.size>Math.max(64*1024*1024,_dur0*4*1024*1024)&&!window._fileInvalid){if(fc){fc.style.display=\"\";fc.innerHTML=\"<b>File troppo pesante per la sua durata: massimo circa \"+Math.max(64,Math.floor(_dur0*4))+\" MB per questo video. Comprimilo e riprova.</b>\"}const _go0=$(\"go\");if(_go0&&_go0.textContent.indexOf(\"Lavoro in corso\")!==0){_go0.disabled=true;_go0.textContent=\"File troppo pesante\"}return}}const setFC=h=>{if(fc&&fc.dataset.cfHtml!==h){fc.innerHTML=h;fc.dataset.cfHtml=h}};const dur=window._fileDurationSec;\n"
     "const mins=dur?Math.max(1,Math.round(dur/60)):null;const cost=dur?Math.max(3,Math.ceil(dur/60)):null;\n"
@@ -17600,7 +18764,8 @@ INDEX_HTML = (
     "// V58: piani gia' completi in HTML statico (SEO + niente\n"
     "// re-render identico via JS: -5,9KB e zero CLS da innerHTML).\n"
     "let waitPlan=\"creator\";\n"
-    "function billingSync(){const a=window._account;const msg=$(\"billingmsg\");const un=$(\"upsell-note\");const _um=$(\"upsell\");if(un&&!(_um&&_um.classList.contains(\"open\")&&_um.dataset.kind===\"login\"))window.__cfSetText(un,(a&&a.billing_enabled)?\"Si attiva subito dal sito. Prezzo IVA inclusa, rinnovo mensile, cancelli quando vuoi.\":\"Pagamenti in arrivo. Entra in lista d'attesa.\");if(window._billingBusy)return;\n"
+    "window.__cfFreeYtSync=function(){const a=window._account;const el=document.getElementById(\"yt-free\");if(!el)return;if(!a||(!a.logged_in&&!a.owner)){el.textContent=\"Pubblicazioni gratuite rimaste: 5/5 dopo l'accesso con Google.\";return}const f=a.free_youtube||{};el.textContent=(a.owner||a.plan===\"pro\"||f.unlimited)?\"Pubblicazione YouTube: senza limite nel tuo piano.\":\"Pubblicazioni gratuite rimaste: \"+Math.max(0,+f.remaining||0)+\"/5\"+((+f.remaining||0)<=0?\". Hai usato le 5 pubblicazioni gratuite: passa a Pro per continuare.\":\". Scegli tu quali clip programmare.\")};\n"
+    "function billingSync(){const a=window._account;window.__cfFreeYtSync();const msg=$(\"billingmsg\");const un=$(\"upsell-note\");const _um=$(\"upsell\");if(un&&!(_um&&_um.classList.contains(\"open\")&&_um.dataset.kind===\"login\"))window.__cfSetText(un,(a&&a.billing_enabled)?\"Si attiva subito dal sito. Prezzo IVA inclusa, rinnovo mensile, cancelli quando vuoi.\":\"Pagamenti in arrivo. Entra in lista d'attesa.\");if(window._billingBusy)return;\n"
     "document.querySelectorAll(\"[data-buy]\").forEach(b=>{const setBtn=(txt,dis)=>{if(b.textContent!==txt)b.textContent=txt;if(b.disabled!==dis)b.disabled=dis};const plan=b.dataset.buy;\n"
     "const name=plan===\"creator\"?\"Creator\":\"Pro\";\n"
     "if(a&&a.owner){setBtn(\"Proprietario illimitato\",true)}\n"
@@ -17617,7 +18782,7 @@ INDEX_HTML = (
     "if(cw)cw.style.display=(a&&a.billing_enabled&&a.logged_in&&!a.owner)?\"flex\":\"none\";\n"
     "if(a&&a.billing_enabled){if(wl)wl.style.display=\"none\";if(wf)wf.style.display=\"none\";\n"
     "if(msg&&a.subscription&&!a.can_checkout&&[\"incomplete\",\"action_required\"].indexOf(a.subscription.status)>=0)window.__cfSetText(msg,\"Pagamento non completato: il piano non e' attivo finche' non completi il pagamento.\");\n"
-    "else if(msg&&a.can_checkout===false&&a.logged_in&&!a.owner&&!(a.subscription&&(a.subscription.active||a.subscription.suspended))){window.__cfSetText(msg,\"Pagamenti momentaneamente sospesi: nessun addebito possibile ora. Riprova tra poco; il piano Free resta attivo.\")}else if(msg&&!msg.textContent)window.__cfSetText(msg,a.billing_mode===\"test\"?\"Pagamenti in modalità test: nessun soldo vero.\":\"Pagamento sicuro con Stripe, prezzo IVA inclusa. Rinnovo mensile, cancelli quando vuoi.\")}\n"
+    "else if(msg&&a.can_checkout===false&&a.logged_in&&!a.owner&&!(a.subscription&&(a.subscription.active||a.subscription.suspended))){window.__cfSetText(msg,\"Pagamenti momentaneamente sospesi: nessun addebito possibile ora. Riprova tra poco; il piano Free resta attivo.\")}else if(msg&&!msg.textContent)window.__cfSetText(msg,a.billing_mode===\"sandbox\"?\"Pagamenti Paddle in modalità sandbox: nessun soldo vero.\":\"Pagamento con Paddle: fattura, ricevuta e IVA gestite da Paddle. Prezzo IVA inclusa. Rinnovo mensile, cancelli quando vuoi.\")}\n"
     "else if(a){if(wl)wl.style.display=\"\";if(wf)wf.style.display=\"\"}}\n"
     "billingSync();\n"
     "document.querySelectorAll(\"[data-wait]\").forEach(b=>b.onclick=async()=>{if(window._billingBusy)return;const a=window._account;\n"
@@ -17628,16 +18793,17 @@ INDEX_HTML = (
     " const endpoint=(a.subscription&&!a.can_checkout&&(a.subscription.active||a.subscription.suspended||a.subscription.has_customer&&[\"incomplete\",\"action_required\",\"unpaid\",\"paused\"].indexOf(a.subscription.status)>=0))?\"/api/billing/portal\":\"/api/billing/checkout\";\n"
     " const consentEl=$(\"checkoutconsent\");\n"
     " if(endpoint===\"/api/billing/checkout\"&&!(consentEl&&consentEl.checked)){if(msg)msg.textContent=\"Spunta la casella di accettazione dei Termini e di richiesta di erogazione immediata (recesso) per continuare.\";window.__cfAnnounce(\"Spunta la casella di accettazione dei Termini per continuare.\",true);if(consentEl){consentEl.setAttribute(\"aria-invalid\",\"true\");consentEl.focus()}window._billingBusy=false;billingSync();return}\n"
-    " if(msg)msg.textContent=\"Ti porto alla pagina sicura di Stripe…\";\n"
+    " if(msg)msg.textContent=\"Apro il pagamento sicuro Paddle…\";\n"
     " let _going=false;try{const _fr=await window.__cfFetchJson(endpoint,{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({plan:b.dataset.buy,consent:endpoint===\"/api/billing/checkout\"?true:undefined})},30000),r=_fr.r;\n"
     " const d=_fr.d||{};\n"
-    " if(r.ok&&d.url){_going=true;location.href=d.url;return}\n"
+    " if(r.ok&&d.url&&endpoint===\"/api/billing/portal\"){_going=true;location.href=d.url;return}\n"
+    " if(r.ok&&d.provider===\"paddle\"&&d.price_id&&d.client_token){_going=true;const _tok=d.checkout_token||\"\";const _unlock=()=>{window._billingBusy=false;document.querySelectorAll(\"[data-buy]\").forEach(x=>x.disabled=false);billingSync()};const _closePending=()=>{if(_tok)fetch(\"/api/billing/checkout-close\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({checkout_token:_tok}),keepalive:true}).catch(()=>{})};try{if(!window.Paddle){await new Promise((res,rej)=>{const sc=document.createElement(\"script\");sc.src=\"https://cdn.paddle.com/paddle/v2/paddle.js\";sc.onload=res;sc.onerror=()=>rej(new Error(\"Paddle non caricato\"));document.head.appendChild(sc)})}if(d.env===\"sandbox\")window.Paddle.Environment.set(\"sandbox\");window.Paddle.Initialize({token:d.client_token,eventCallback:function(ev){if(!ev)return;if(ev.name===\"checkout.completed\"){if(msg)msg.textContent=\"Pagamento ricevuto: attivo il piano appena Paddle conferma…\";let _t=0;const _iv=setInterval(async()=>{_t++;try{await loadAccount();const _a=window._account;if(_a&&(_a.plan===\"creator\"||_a.plan===\"pro\")){clearInterval(_iv);if(msg)msg.textContent=\"Piano \"+_a.plan_name+\" attivo. Crediti aggiornati.\";_unlock();return}}catch(e){}if(_t>=15){clearInterval(_iv);if(msg)msg.textContent=\"Pagamento ricevuto. Se il piano non compare tra un minuto, ricarica la pagina.\";_unlock()}},2000)}else if(ev.name===\"checkout.closed\"){_closePending();if(msg&&msg.textContent.indexOf(\"Pagamento ricevuto\")!==0)msg.textContent=\"Pagamento chiuso. Nessun piano attivato dal browser.\";_unlock()}}});const _opts={items:[{priceId:d.price_id,quantity:1}],customData:d.custom_data||{},settings:{displayMode:\"overlay\",theme:\"light\",locale:\"it\"}};if(d.email)_opts.customer={email:d.email};if(d.success_url)_opts.settings.successUrl=d.success_url;window.Paddle.Checkout.open(_opts);if(msg)msg.textContent=\"Pagamento sicuro Paddle aperto: fattura, ricevuta e IVA gestite da Paddle.\";return}catch(e){_closePending();_going=false;throw e}}\n"
     " if(msg)msg.textContent=d.error||\"Pagamento non partito. Nessun addebito: riprova.\";window.__cfAnnounce(msg?msg.textContent:\"Pagamento non partito.\",true)}\n"
     " catch(e){if(msg)msg.textContent=\"Pagamento non partito. Nessun addebito: riprova.\";window.__cfAnnounce(\"Pagamento non partito. Nessun addebito: riprova.\",true)}finally{if(!_going){b.disabled=false;window._billingBusy=false;billingSync();if(document.activeElement===document.body)b.focus()}}return}\n"
     " // riabilitazione nel finally qui sopra (V71)\n"
     "waitPlan=b.dataset.wait;\n"
     "$(\"waitemail\").focus();$(\"waitmsg\").textContent=\"Piano scelto: \"+(waitPlan===\"pro\"?\"Pro\":\"Creator\")+\". Lascia l'email e spunta il consenso: la salviamo solo per avvisarti al lancio.\"});\n"
-    "// Ritorno da Stripe Checkout: il piano si attiva solo col webhook,\n"
+    "// Ritorno da Paddle Checkout: il piano si attiva solo col webhook,\n"
     "// quindi qui diciamo \"in corso\" e controlliamo l'account.\n"
     "(function(){const q=new URLSearchParams(location.search);const v=q.get(\"billing\");\n"
     "if(!v)return;const msg=$(\"billingmsg\");\n"
@@ -17783,7 +18949,7 @@ INDEX_HTML = (
     "   title.textContent=y.channel_title||\"Il tuo canale YouTube\";\n"
     "   var _own=window._account&&window._account.owner;\n"
     "   st.textContent=_own?\"Proprietario: collegamento scaduto. Ricollega il canale con lo stesso account Google: clip e calendario restano.\":\"Collegamento scaduto: ricollega il canale con lo stesso account Google.\";\n"
-    "   conn.textContent=\"Ricollega canale YouTube · Pro\";\n"
+    "   conn.textContent=\"Ricollega canale YouTube\";\n"
     "   avatar.style.display=\"none\";conn.style.display=\"\";disc.style.display=\"\";sw.style.display=\"none\";return _loaded}\n"
     "  if(connected){\n"
     "   title.textContent=y.channel_title||\"Canale collegato\";\n"
@@ -17792,7 +18958,7 @@ INDEX_HTML = (
     "   conn.style.display=\"none\";disc.style.display=\"\";sw.style.display=\"\";\n"
     "  }else{\n"
     "   title.textContent=\"Il tuo canale YouTube\";\n"
-    "   var _a2=window._account;st.textContent=(_a2&&_a2.logged_in&&!_a2.owner&&_a2.plan!==\"pro\")?\"Collegamento e pubblicazione automatica: piano Pro.\":\"\";\n"
+    "   var _a2=window._account;st.textContent=(_a2&&_a2.logged_in&&!_a2.owner&&_a2.plan!==\"pro\"&&((_a2.free_youtube||{}).remaining<=0))?\"Hai usato le 5 pubblicazioni gratuite: passa a Pro per continuare.\":\"\";window.__cfFreeYtSync&&window.__cfFreeYtSync();\n"
     "   avatar.style.display=\"none\";\n"
     "   conn.style.display=\"\";disc.style.display=\"none\";sw.style.display=\"none\";\n"
     "  }\n"
@@ -17804,11 +18970,11 @@ INDEX_HTML = (
     "if(q===\"connected\")ytBanner(\"Canale YouTube collegato \\u2713 Ora puoi programmare le clip dal calendario.\");\n"
     "if(q===\"error\")ytBanner(\"Collegamento YouTube non riuscito. Riprova dal pulsante qui sopra.\");\n"
     "if(q===\"setup\")ytBanner(\"Collegamento YouTube non ancora disponibile. Puoi comunque creare e scaricare le clip.\");\n"
-    "if(q===\"pro\"){ytBanner(\"Collegare il canale e pubblicare in automatico su YouTube: piano Pro.\");if(window.showUpsell)showUpsell(\"Programmare su YouTube in automatico e' Pro: data e ora scelte da te, senza caricare a mano.\")}\n"
+    "if(q===\"pro\"){ytBanner(\"Hai usato le 5 pubblicazioni gratuite: passa a Pro per continuare.\");if(window.showUpsell)showUpsell(\"Hai usato le 5 pubblicazioni gratuite. Con Pro programmi su YouTube senza limite.\")}\n"
     "if(q){try{history.replaceState(null,\"\",location.pathname+location.hash)}catch(e){}}\n"
     "window.__cfYtRefresh=refresh;\n"
     "async function goConnect(ev){if(ev)ev.preventDefault();if(window.__cfYtConnecting)return;window.__cfYtConnecting=true;var _going=false;conn.setAttribute(\"aria-disabled\",\"true\");sw.disabled=true;try{if(!(await refresh())){st.textContent=\"Stato YouTube non caricato: controlla la connessione e riprova.\";if(window.calError)calError(st.textContent);return}\n"
-    " var _ac=window._account;if(_ac&&_ac.logged_in&&!_ac.owner&&_ac.plan!==\"pro\"){if(window.showUpsell)showUpsell(\"Programmare su YouTube in automatico e' Pro: data e ora scelte da te, senza caricare a mano.\");st.textContent=\"Collegamento canale: piano Pro.\";if(window.calError)calError(\"Collegare il canale e pubblicare in automatico su YouTube: piano Pro.\");return}\n"
+    " var _ac=window._account;if(_ac&&_ac.logged_in&&!_ac.owner&&_ac.plan!==\"pro\"&&((_ac.free_youtube||{}).remaining<=0)){if(window.showUpsell)showUpsell(\"Hai usato le 5 pubblicazioni gratuite. Con Pro programmi su YouTube senza limite.\");st.textContent=\"Hai usato le 5 pubblicazioni gratuite: passa a Pro.\";if(window.calError)calError(st.textContent);return}\n"
     " if(!configured){note.textContent=\"Collegamento YouTube non ancora configurato sul server.\";return}\n"
     " st.textContent=\"Apro il collegamento YouTube…\";\n"
     " try{var _fr=await window.__cfFetchJson(\"/api/youtube/connect-url\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:\"{}\"},30000),r=_fr.r;\n"
@@ -17823,9 +18989,7 @@ INDEX_HTML = (
     "     ytFail(\"Programmazione di un altro progetto in corso: aspetta qualche secondo, poi riprova qui.\");\n"
     "   ytFail(\"Programmazione gia' in corso: aspetta qualche secondo.\")}\n"
     " var _a=window._account;\n"
-    " if(!(_a&&(_a.owner||_a.plan===\"pro\"))){\n"
-    "   if(window.showUpsell)showUpsell(\"Programmare su YouTube in automatico e' Pro: data e ora scelte da te, senza caricare a mano.\");\n"
-    "   ytFail(\"La pubblicazione automatica su YouTube e' del piano Pro.\")}\n"
+    " if(!(_a&&(_a.owner||_a.plan===\"pro\"||_a.logged_in))){ytFail(\"Accedi con Google per programmare su YouTube.\")}\n"
     " window.__cfYtError=\"\";window.__cfYtBanner=\"\";\n"
     " var jobAtStart=(typeof currentJob!==\"undefined\")?currentJob:null;\n"
     " if(_busyRetryJob&&jobAtStart!==_busyRetryJob)ytFail(\"Hai cambiato progetto: programmazione fermata. Riapri il progetto e riprova.\");\n"
@@ -17865,10 +19029,10 @@ INDEX_HTML = (
     "  // d gia' letto da __cfFetchJson (timeout incluso body)\n"
     "  if(!r.ok&&d.code===\"busy\"&&!_busyRetryJob&&(+d.retry_after||0)<=5){st.textContent=\"Calendario occupato: riprovo tra poco…\";var _retryNames=chosen.map(function(e){return e.filename});setTimeout(function(){if(typeof currentJob===\"undefined\"||currentJob!==job){clearPublishing();st.textContent=\"Hai cambiato progetto: programmazione fermata. Riapri il progetto e riprova.\";if(window.__cfAnnounce)window.__cfAnnounce(st.textContent,true);return}clearPublishing();ytPublish(_retryNames,job).catch(function(){})},Math.max(1000,(+d.retry_after||2)*1000+500));return}\n"
     "  if(!r.ok){clearPublishing();\n"
-    "   var _msg=d.error||\"Programmazione non partita.\";\n"
+    "   if(d.free_youtube&&window._account){window._account.free_youtube=d.free_youtube;window.__cfFreeYtSync&&window.__cfFreeYtSync()}var _msg=d.error||\"Programmazione non partita.\";\n"
     "   if(stillCurrent()){if(typeof calRefresh===\"function\")await calRefresh();if(typeof calRender===\"function\")calRender()}\n"
     "   ytFail(_msg)}\n"
-    "  st.textContent=d.message||\"Programmazione in corso…\";\n"
+    "  if(d.free_youtube&&window._account){window._account.free_youtube=d.free_youtube;window.__cfFreeYtSync&&window.__cfFreeYtSync()}st.textContent=d.message||\"Programmazione in corso…\";\n"
     "  var names=(Array.isArray(d.filenames)&&d.filenames.length)?d.filenames:chosen.map(function(e){return e.filename});\n"
     "  if(stillCurrent()){if(typeof calRefresh===\"function\")await calRefresh();if(typeof calRender===\"function\")calRender()}\n"
     "  var delay=3000,fails=0,pollStarted=Date.now();\n"
@@ -18002,7 +19166,7 @@ INDEX_HTML = (
     "   +\"<div class='stat'><b>\"+s.new_today+\"</b><span>nuovi oggi</span></div>\"\n"
     "   +\"<div class='stat'><b>\"+s.new_week+\"</b><span>nuovi in 7 giorni</span></div>\"\n"
     "   +\"<div class='stat'><b>\"+s.total_logins+\"</b><span>accessi totali</span></div>\"\n"
-    "   +\"<div class='stat'><b>\"+(s.total_payments||0)+\"</b><span>pagamenti</span></div><div class='stat'><b>\"+(s.total_refunds||0)+\"</b><span>rimborsi</span></div><div class='stat'><b>\"+(s.total_disputes||0)+\"</b><span>contestazioni</span></div><div class='stat'><b>\"+esc2(s.billing_mode||'-')+\"</b><span>billing</span></div>\"\n"
+    "   +\"<div class='stat'><b>\"+(s.total_payments||0)+\"</b><span>pagamenti</span></div><div class='stat'><b>\"+(s.total_refunds||0)+\"</b><span>rimborsi</span></div><div class='stat'><b>\"+(s.total_disputes||0)+\"</b><span>contestazioni</span></div><div class='stat'><b>\"+esc2('Paddle '+(s.billing_mode||'off'))+\"</b><span>billing</span></div>\"\n"
     "   +(s.capacity?\"<div class='stat'><b>\"+s.capacity.jobs_active+\"+\"+s.capacity.jobs_queued+\"</b><span>lavori attivi+in coda</span></div>\"\n"
     "   +\"<div class='stat'><b>\"+s.capacity.disk_free_mb+\" MB</b><span>disco libero (\"+s.capacity.disk_status+\")</span></div>\"\n"
     "   +\"<div class='stat'><b>~\"+s.capacity.est_jobs_per_hour+\"/h</b><span>lavori stimati (\"+s.capacity.workers+\" worker)</span></div>\":\"\"));}\n"
@@ -20477,6 +21641,9 @@ def _sanitize_claim(raw: Any) -> dict[str, Any] | None:
     _cat = str(raw.get("category_id") or "")
     if _cat in YT_CATEGORIES:
         out["category_id"] = _cat
+    _res = str(raw.get("reservation_id") or "")
+    if re.fullmatch(r"(?:fp|legacy)-[A-Za-z0-9_-]{8,64}", _res):
+        out["reservation_id"] = _res
     return out
 
 
@@ -20659,6 +21826,9 @@ def _sanitize_schedule_detailed(
         }
         if prev_claim:
             entry_out["youtube_claim"] = prev_claim
+        _res_id = str(prev.get("free_reservation_id") or "")
+        if re.fullmatch(r"(?:fp|legacy)-[A-Za-z0-9_-]{8,64}", _res_id):
+            entry_out["free_reservation_id"] = _res_id
         out.append(entry_out)
     # Riaggiungi protette omesse/invalide, sanitizzate dai dati server.
     present = {e["filename"] for e in out}
@@ -20696,6 +21866,9 @@ def _sanitize_schedule_detailed(
         }
         if prev_claim:
             entry_out["youtube_claim"] = prev_claim
+        _res_id = str(prev.get("free_reservation_id") or "")
+        if re.fullmatch(r"(?:fp|legacy)-[A-Za-z0-9_-]{8,64}", _res_id):
+            entry_out["free_reservation_id"] = _res_id
         out.append(entry_out)
     out.sort(key=lambda e: (e["date"], e["time"], -e["score"]))
     return out, invalid
@@ -20827,7 +22000,7 @@ def _merge_schedule_fields_result(
             if entry is None:
                 continue
             for key in ("youtube_id", "youtube_status", "published",
-                        "youtube_claim"):
+                        "youtube_claim", "free_reservation_id"):
                 if key in fields:
                     if fields[key] is None:
                         entry.pop(key, None)
@@ -35189,8 +36362,7 @@ def _yt_exchange_authorized(identity: str, link_identity: str = "",
                 or _safe_int(_acct.get("session_version")) \
                 != extra["session_version"]:
             return False
-        plan = current_plan_for_identity(identity, "free")
-        return bool(PLANS.get(plan, PLANS["free"]).get("youtube_auto"))
+        return free_publish_can_connect(identity)
     return False
 
 
@@ -36466,11 +37638,13 @@ def _yt_publish_authorized(identity: str,
                        "reinserisci il codice e riprogramma")
     if str(identity).startswith("google:"):
         plan = current_plan_for_identity(identity, "free")
-        if PLANS.get(plan, PLANS["free"]).get("youtube_auto"):
+        if plan in {"free", "creator", "pro"}:
+            # Free/Creator: il tetto lifetime 5 e' verificato
+            # per-clip dalla prenotazione atomica, non qui.
             return True, ""
         return False, ("pubblicazione automatica YouTube non inclusa "
-                       "nel piano attuale (serve Pro): "
-                       "programmazione fermata, nessuna clip caricata")
+                       "nel piano attuale: programmazione fermata, "
+                       "nessuna clip caricata")
     return False, ("accesso non valido: accedi con Google "
                    "e riprogramma")
 
@@ -36529,6 +37703,43 @@ def _yt_upload_with_slot(*args: Any, **kwargs: Any) -> str:
         return yt_upload(*args, **kwargs)
 
 
+
+def _free_publish_reconcile_job(job: "Job", identity: str,
+                                names: Any) -> None:
+    """Consuma/libera prenotazioni secondo esito persistito.
+
+    youtube_id = consumata per sempre. Claim queued/uploading/
+    ambiguous = resta riservata. Nessun claim e nessun id dopo
+    un tentativo = fallimento certo/annullamento: libera.
+    """
+    if not str(identity).startswith("google:"):
+        return
+    if current_plan_for_identity(identity, "free") == "pro":
+        return
+    wanted = {str(n) for n in (names or []) if n}
+    if not wanted:
+        return
+    with _schedule_lock(job.id):
+        current = sanitize_schedule(job.schedule, job) or []
+    for entry in current:
+        if entry.get("filename") not in wanted:
+            continue
+        claim = _sanitize_claim(entry.get("youtube_claim"))
+        res_id = str(entry.get("free_reservation_id") or "")
+        if claim and claim.get("reservation_id"):
+            res_id = str(claim["reservation_id"])
+        if not res_id:
+            continue
+        if entry.get("youtube_id"):
+            free_publish_consume(identity, res_id,
+                                 str(entry["youtube_id"]))
+        elif claim and claim["state"] in {
+                "queued", "uploading", "ambiguous"}:
+            continue
+        else:
+            free_publish_release(identity, res_id)
+
+
 def yt_publish_job(job: "Job", identity: str, made_for_kids: bool = False,
                    category_id: str = "20",
                    only_filenames: set[str] | None = None,
@@ -36569,11 +37780,16 @@ def yt_publish_job(job: "Job", identity: str, made_for_kids: bool = False,
             # DOPO il lock per-job: due batch sullo stesso job in
             # attesa del lock non occupano slot globali (V99) e
             # un batch lungo non li occupa per l'intero batch.
-            return _yt_publish_job_locked(
+            _result = _yt_publish_job_locked(
                 job, identity, identity_key, made_for_kids,
                 category_id, only_filenames, expected_channel_id,
                 expected_generation, owner_session,
                 queued_claim_ids)
+            _free_publish_reconcile_job(
+                job, identity, only_filenames or [])
+            if isinstance(_result, dict):
+                _result["free_youtube"] = free_publish_status(identity)
+            return _result
     finally:
         _publish_unregister(job.id, token=str(registered))
 
@@ -36823,6 +38039,21 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
             desc = _truncate_utf8_bytes(
                 desc, max(0, 5000 - len(suffix.encode()))) + suffix
         desc = _truncate_utf8_bytes(desc, 5000)
+        # V133 difesa esecuzione: Free/Creator senza prenotazione
+        # valida (legacy/downgrade) riserva ora o non pubblica.
+        _res_id = str(entry.get("free_reservation_id") or "")
+        if str(identity).startswith("google:") and \
+                current_plan_for_identity(identity, "free") != "pro":
+            _ok_res, _res_map, _res_status = free_publish_reserve(
+                identity, job.id, [filename])
+            if not _ok_res:
+                _merge_schedule_fields(job, {filename: {
+                    "youtube_status": (
+                        "errore: hai usato le 5 pubblicazioni "
+                        "gratuite: passa a Pro per continuare")}})
+                failed.append(filename)
+                continue
+            _res_id = _res_map.get(filename, _res_id)
         claim = {"id": uuid.uuid4().hex, "at": time.time(),
                  "state": "queued", "identity_key": identity_key,
                  "generation": generation, "identity": identity,
@@ -36832,8 +38063,12 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
                  "boot": _BOOT_ID}
         if _YT_CHANNEL_RE.fullmatch(channel_id):
             claim["channel_id"] = channel_id
+        if _res_id:
+            claim["reservation_id"] = _res_id
+            free_publish_bind_claim(identity, _res_id, claim["id"])
         _merge_schedule_fields(job, {filename: {
             "youtube_claim": claim,
+            "free_reservation_id": _res_id or None,
             "youtube_status": "programmazione in coda"}})
         # Verifica persistenza claim: se non e' su disco, niente upload.
         with _schedule_lock(job.id):
@@ -37260,6 +38495,15 @@ def _yt_resolve_ambiguous_locked(job: "Job", filename: str,
     if entry is None:
         raise YtUploadError(
             "save_failed", "Verifica non salvata: riprova tra poco.")
+    _res_id = str(entry.get("free_reservation_id") or
+                  claim.get("reservation_id") or "")
+    _ident = str(claim.get("identity") or job.identity or "")
+    if _res_id and _ident.startswith("google:"):
+        if action == "published":
+            free_publish_consume(_ident, _res_id,
+                                 str(entry.get("youtube_id") or ""))
+        elif action in {"not_found", "retry"}:
+            free_publish_release(_ident, _res_id)
     return entry
 
 # --- V38 accesso Google obbligatorio -----------------------------------
@@ -37675,6 +38919,20 @@ def upsert_google_account(profile: dict[str, Any],
                         tomb["stripe_customer_id"]
                     acct["stripe_customer_hash"] = _id_hash(
                         tomb["stripe_customer_id"])
+                if tomb.get("free_publish_reservations"):
+                    acct["free_publish_reservations"] = copy.deepcopy(
+                        tomb["free_publish_reservations"])
+                    _free_publish_clean(acct)
+                if tomb.get("free_publish_seeded"):
+                    acct["free_publish_seeded"] = True
+                if tomb.get("billing_provider") == "paddle":
+                    acct["billing_provider"] = "paddle"
+                    if tomb.get("paddle_status"):
+                        acct["paddle_status"] = tomb["paddle_status"]
+                    if tomb.get("paddle_plan") in {"creator", "pro"}:
+                        acct["paddle_plan"] = tomb["paddle_plan"]
+                    if tomb.get("paddle_env") in {"sandbox", "live"}:
+                        acct["paddle_env"] = tomb["paddle_env"]
                 if tomb.get("stripe_dispute_lost_count"):
                     acct["stripe_dispute_lost_count"] = int(
                         tomb["stripe_dispute_lost_count"])
@@ -38012,13 +39270,15 @@ def _csp_header() -> str:
             INDEX_HTML, re.S):
         digest = hashlib.sha256(match.group(1).encode()).digest()
         hashes.append("'sha256-" + base64.b64encode(digest).decode() + "'")
-    script_src = " ".join(["'self'"] + hashes)
+    script_src = " ".join(["'self'", "https://cdn.paddle.com"] + hashes)
     return ("default-src 'self'; "
             f"script-src {script_src}; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: https:; media-src 'self' blob:; "
-            "connect-src 'self'; font-src 'self'; object-src 'none'; "
-            "base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
+            "connect-src 'self' https://*.paddle.com; font-src 'self'; "
+            "frame-src https://*.paddle.com; object-src 'none'; "
+            "base-uri 'self'; frame-ancestors 'none'; "
+            "form-action 'self' https://*.paddle.com")
 
 
 _CSP = _csp_header()
@@ -40004,7 +41264,9 @@ class Handler(BaseHTTPRequestHandler):
                 "service": "clipforge-cloud",
                 "version": VERSION,
                 "billing_enabled": BILLING_ENABLED,
+                "billing_provider": "paddle",
                 "billing_mode": BILLING_MODE,
+                "paddle": _paddle_config_state(),
                 "owner_key_weak": OWNER_KEY_WEAK,
                 "google_login_configured": auth_configured(),
                 "youtube_configured": yt_configured(),
@@ -40306,8 +41568,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.oauth_navigation_gate(initiation=True):
                 return
             if not self.is_owner() and self.google_sub() and not \
-                    PLANS.get(self.plan_for(),
-                              PLANS["free"]).get("youtube_auto"):
+                    free_publish_can_connect(self.identity()):
                 self.send_response(302); self.cors()
                 self.send_header("Location", "/?youtube=pro#calendario")
                 self.send_header("Content-Length", "0")
@@ -42405,7 +43666,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         # V55 CSRF su tutti i POST tranne webhook Stripe (firma) e
         # chunk grezzi (Origin/Sec-Fetch comunque controllati).
-        if parsed.path != "/api/stripe/webhook":
+        if parsed.path not in {"/api/stripe/webhook", "/api/paddle/webhook"}:
             _is_chunk = bool(re.fullmatch(
                 r"/api/uploads/[a-f0-9-]{36}/chunk", parsed.path))
             if not self.csrf_gate(json_required=not _is_chunk):
@@ -42528,9 +43789,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if result == "stripe_failed":
                 self.json_response(502, {"ok": False,
-                    "code": "stripe_cancel_failed",
+                    "code": "paddle_cancel_failed",
                     "error": ("Non sono riuscito ad annullare l'abbonamento "
-                              "su Stripe, quindi l'account NON è stato "
+                              "su Paddle, quindi l'account NON è stato "
                               "eliminato e nessun addebito nuovo partira' "
                               "da qui. Riprova tra poco o annulla prima da "
                               "Gestisci abbonamento.")})
@@ -42738,6 +43999,42 @@ class Handler(BaseHTTPRequestHandler):
             with JOBS_LOCK:
                 JOBS.pop(job.id, None)
             self.json_response(200, {"ok": True, "message": "Progetto eliminato."}); return
+        if parsed.path == "/api/paddle/webhook":
+            if not PADDLE_ENABLED:
+                self.json_response(503, {"ok": False, "code": "billing_not_active"})
+                return
+            _wh_key = ("paddle-webhook-ip:" + _normalize_ip_for_trial(self.client_ip()))
+            if _rate_bucket(_wh_key, 600, 3600):
+                _ra = max(1, _rate_bucket_retry_after(_wh_key, 600))
+                self.json_response(429, {"ok": False, "code": "rate_limited", "retry_after": _ra}, extra_headers=[("Retry-After", str(_ra))])
+                return
+            _raw_len = self.headers.get("Content-Length", "0").strip()
+            length = int(_raw_len) if _raw_len.isdigit() and len(_raw_len) <= 12 else -1
+            if length < 0 or length > 1024 * 1024:
+                self.json_response(400, {"ok": False, "error": "Payload non valido."})
+                return
+            try:
+                raw = self._read_body_deadline(length, 30.0, webhook=True)
+            except OSError:
+                self._body_consumed = True
+                self.close_connection = True
+                self.json_response(400, {"ok": False, "error": "Evento non valido."})
+                return
+            self._body_consumed = True
+            if not verify_paddle_signature(raw, self.headers.get("Paddle-Signature", "")):
+                self.json_response(400, {"ok": False, "code": "bad_signature"})
+                return
+            try:
+                event = safe_json_loads(raw)
+            except Exception:
+                self.json_response(400, {"ok": False, "error": "Evento non valido."})
+                return
+            result = handle_paddle_event(event if isinstance(event, dict) else {})
+            if not result.get("ok"):
+                self.json_response(500, {"received": False, **result})
+                return
+            self.json_response(200, {"received": True, **result})
+            return
         if parsed.path == "/api/stripe/webhook":
             # Webhook Stripe: corpo grezzo + firma verificata. Mai
             # fidarsi del browser: il piano si attiva solo qui.
@@ -42745,7 +44042,7 @@ class Handler(BaseHTTPRequestHandler):
             # body: prima un anonimo teneva il thread fino a 30s
             # con 1MB a gocce anche a billing spento, senza bucket.
             # 600/ora IP e' largo per burst/retry Stripe veri.
-            if not BILLING_ENABLED:
+            if not STRIPE_BILLING_ENABLED:
                 # json_response drena il body con tetto 3s: niente
                 # lettura 30s, niente RST che perde la risposta.
                 self.json_response(503, {"ok": False, "code": "billing_not_active"})
@@ -42791,7 +44088,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(200, {"received": True, **result})
             return
         if parsed.path in {"/api/waitlist", "/api/billing/checkout",
-                           "/api/billing/portal"}:
+                           "/api/billing/portal",
+                           "/api/billing/checkout-close"}:
             # V89 bucket PRIMA del payload (slow-body fuori dai
             # bucket prima teneva il thread senza consumarli);
             # JSON invalido rimborsa gli hit di questo tentativo.
@@ -42855,91 +44153,53 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if parsed.path.startswith("/api/billing/"):
                 acct = get_account(self.identity(), self.client_ip())
-                # V72 rollback live->test/off: 409 mode_mismatch
-                # per checkout E portale, ID live preservati, anche
-                # con billing spento (mai customer azzerato/reset).
-                if _live_mode_mismatch(acct):
-                    self.json_response(409, {"ok": False,
-                        "code": "mode_mismatch",
-                        "error": ("Abbonamento attivo in un altro "
-                                  "ambiente di pagamento: non lo "
-                                  "tocco da qui. Riprova tra poco.")})
+                if parsed.path == "/api/billing/checkout-close":
+                    _tok = str(payload.get("checkout_token") or "")
+                    close_paddle_checkout(self.identity(), _tok)
+                    self.json_response(200, {"ok": True})
                     return
-                if not BILLING_ENABLED:
+                if not PADDLE_ENABLED:
                     self.json_response(503, {"ok": False, "code": "billing_not_active",
-                        "error": ("I pagamenti non sono ancora attivi. Lascia l'email "
-                                  "nella lista d'attesa e sarai tra i primi a saperlo.")})
+                        "error": ("Pagamenti Paddle non ancora configurati. "
+                                  "Nessun addebito: lascia l'email in lista d'attesa.")})
                     return
                 origin = public_origin(self.headers.get("Host", "localhost"))
                 try:
                     if parsed.path == "/api/billing/portal":
-                        # Solo test->live: customer test non vale in
-                        # live. Live->test/off e' 409 sopra (V72).
-                        if acct.get("stripe_mode") == "test" \
-                                and BILLING_MODE == "live":
-                            acct = {**acct, "stripe_customer_id": ""}
-                        if not acct.get("stripe_customer_id"):
+                        if not acct.get("paddle_customer_id"):
+                            _legacy = _legacy_stripe_active(acct)
                             self.json_response(400, {"ok": False,
-                                "code": "no_subscription",
-                                "error": "Nessun abbonamento da gestire: scegli un piano qui sopra."})
+                                "code": "legacy_subscription" if _legacy else "no_subscription",
+                                "error": ("Hai un vecchio abbonamento di prova ancora attivo fino a fine periodo: "
+                                          "non si rinnova da qui e non puoi comprare Paddle finche' non scade. "
+                                          "Progetti e piano restano tuoi.") if _legacy else
+                                         "Nessun abbonamento Paddle da gestire: scegli un piano qui sopra."})
                             return
-                        try:
-                            session = stripe_api(
-                                "/billing_portal/sessions",
-                                stripe_portal_params(acct, origin))
-                        except RuntimeError as _exc:
-                            # V102 customer cancellato in Dashboard:
-                            # azzera e rispondi no_subscription,
-                            # mai 502 eterno.
-                            _dead = str(acct.get(
-                                "stripe_customer_id") or "")
-                            if _dead and "resource_missing" in str(_exc) \
-                                    and _stripe_customer_gone(_dead):
-                                with _checkout_lock(self.identity()):
-                                    _now_acct = get_account(
-                                        self.identity())
-                                    _cleared = not _now_acct.get(
-                                        "stripe_customer_id") or \
-                                        _clear_stripe_customer(
-                                            self.identity(), _dead)
-                                if _cleared:
-                                    self.json_response(400, {
-                                        "ok": False,
-                                        "code": "no_subscription",
-                                        "error": "Nessun abbonamento da gestire: scegli un piano qui sopra."})
-                                    return
-                            raise
-                    else:
-                        plan_wanted = str(payload.get("plan", "")).lower()
-                        if plan_wanted not in {"creator", "pro"}:
-                            self.json_response(400, {"ok": False,
-                                "error": "Piano non valido."})
-                            return
-                        if payload.get("consent") is not True:
-                            # V57 D: consenso esplicito prima di Stripe:
-                            # Termini + erogazione immediata/recesso.
-                            self.json_response(400, {"ok": False,
-                                "code": "consent_required",
-                                "error": ("Per pagare spunta la casella di "
-                                          "accettazione dei Termini e di "
-                                          "richiesta di erogazione "
-                                          "immediata (recesso).")})
-                            return
-                        _status, _payload = create_checkout_for_account(
-                            self.identity(), plan_wanted, origin)
-                        self.json_response(_status, _payload)
+                        url = paddle_portal_url(acct)
+                        self.json_response(200, {"ok": True, "url": url,
+                                                 "provider": "paddle"})
                         return
+                    plan_wanted = str(payload.get("plan", "")).lower()
+                    if plan_wanted not in {"creator", "pro"}:
+                        self.json_response(400, {"ok": False,
+                            "error": "Piano non valido."})
+                        return
+                    if payload.get("consent") is not True:
+                        self.json_response(400, {"ok": False,
+                            "code": "consent_required",
+                            "error": ("Per pagare spunta la casella di "
+                                      "accettazione dei Termini e di "
+                                      "richiesta di erogazione "
+                                      "immediata (recesso).")})
+                        return
+                    _status, _payload = create_paddle_checkout(
+                        self.identity(), plan_wanted, origin)
+                    self.json_response(_status, _payload)
+                    return
                 except RuntimeError:
-                    self.json_response(502, {"ok": False, "code": "stripe_error",
+                    self.json_response(502, {"ok": False, "code": "paddle_error",
                         "error": "Pagamento non partito. Nessun addebito: riprova."})
                     return
-                url = str(session.get("url") or "")
-                if not _stripe_redirect_ok(url, "billing.stripe.com"):
-                    self.json_response(502, {"ok": False, "code": "stripe_error",
-                        "error": "Pagamento non partito. Nessun addebito: riprova."})
-                    return
-                self.json_response(200, {"ok": True, "url": url})
-                return
             # V82/V89 bucket dedicato waitlist gia' preso sopra,
             # prima del payload, con refund su validazione.
             # V57 D waitlist onesta: salviamo l'email vera SOLO col
@@ -43030,12 +44290,13 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/youtube/connect-url":
             if not self.login_gate():
                 return
-            if not self.is_owner() and not PLANS.get(
-                    self.plan_for(), PLANS["free"]).get("youtube_auto"):
+            if not self.is_owner() and not free_publish_can_connect(
+                    self.identity()):
                 self.json_response(402, {"ok": False,
-                    "code": "plan_required",
-                    "error": "Collegare il canale e pubblicare in "
-                             "automatico su YouTube: piano Pro."})
+                    "code": "free_youtube_exhausted",
+                    "free_youtube": free_publish_status(self.identity()),
+                    "error": ("Hai usato le 5 pubblicazioni gratuite: "
+                              "passa a Pro per continuare.")})
                 return
             if not yt_configured():
                 self.json_response(503, {"ok": False, "code": "youtube_not_configured",
@@ -43150,6 +44411,54 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(200, {"ok": True, "entry": entry,
                 "schedule": sanitize_schedule(job.schedule, job) or []})
             return
+
+        match = re.fullmatch(r"/api/jobs/([a-f0-9-]{36})/youtube-cancel", parsed.path)
+        if match:
+            if not self.login_gate():
+                return
+            with JOBS_LOCK:
+                job = JOBS.get(match.group(1))
+            job = job or load_job_from_disk(match.group(1))
+            if not job or not self.publish_gate(job):
+                if job:
+                    return
+                self.json_response(404, {"ok": False, "error": "Lavoro non trovato o scaduto."}); return
+            payload = self.read_json(max_bytes=8192)
+            if payload is None:
+                self.json_response(400, {"ok": False, "error": "Dati non validi."}); return
+            filename = str(payload.get("filename") or "")
+            with _schedule_lock(job.id):
+                current = sanitize_schedule(job.schedule, job) or []
+                entry = next((e for e in current
+                              if e["filename"] == filename), None)
+                claim = _sanitize_claim(
+                    entry.get("youtube_claim")) if entry else None
+                if not entry or entry.get("youtube_id") or not claim \
+                        or claim["state"] != "queued":
+                    self.json_response(409, {"ok": False,
+                        "code": "not_queued",
+                        "error": "Questa clip non e' in coda: non posso annullarla da qui."})
+                    return
+                res_id = str(entry.get("free_reservation_id") or
+                             claim.get("reservation_id") or "")
+                entry.pop("youtube_claim", None)
+                entry["youtube_status"] = ""
+                previous = job.schedule
+                job.schedule = current
+                if not save_job(job):
+                    job.schedule = previous
+                    self.json_response(507, {"ok": False,
+                        "error": "Annullamento non salvato: riprova."})
+                    return
+            if res_id and not self.is_owner():
+                free_publish_release(self.identity(), res_id,
+                                     claim_id=claim["id"])
+            self.json_response(200, {"ok": True,
+                "message": "Programmazione annullata: pubblicazione gratuita liberata.",
+                "free_youtube": free_publish_status(
+                    self.identity(), owner=self.is_owner()),
+                "schedule": sanitize_schedule(job.schedule, job) or []})
+            return
         match = re.fullmatch(r"/api/jobs/([a-f0-9-]{36})/publish-youtube", parsed.path)
         if match:
             # V82 login prima di tutto: anonimi non consumano
@@ -43163,9 +44472,6 @@ class Handler(BaseHTTPRequestHandler):
             # e bloccavano un Pro sulla stessa NAT.
             if not self.login_gate():
                 return
-            if not self.is_owner() and not PLANS.get(self.plan_for(), PLANS["free"]).get("youtube_auto"):
-                self.json_response(402, {"ok": False, "code": "plan_required",
-                    "error": "Pubblicazione automatica YouTube: piano Pro."}); return
             if not yt_configured():
                 self.json_response(503, {"ok": False, "code": "youtube_not_configured",
                     "error": "Collegamento YouTube non ancora configurato sul server."}); return
@@ -43449,6 +44755,27 @@ class Handler(BaseHTTPRequestHandler):
             # claim aperti hanno gia' il loro stato, conteggi veri.
             _chosen_names = [e["filename"] for e in _valid_now]
             _unclaimed_names: list[str] = []
+            _free_res_map: dict[str, str] = {}
+            _free_res_new: list[str] = []
+            if not self.is_owner():
+                _ok_res, _free_res_map, _res_status = \
+                    free_publish_reserve(
+                        identity, job.id, _chosen_names)
+                if not _ok_res:
+                    _rate_bucket_refund(_pub_key, _pub_rate_token)
+                    _rate_bucket_refund(_pub_ip_key, _pub_rate_token)
+                    _left = _res_status.get("remaining", 0)
+                    self.json_response(402, {
+                        "ok": False,
+                        "code": "free_youtube_exhausted",
+                        "free_youtube": free_publish_status(identity),
+                        "error": (
+                            f"Pubblicazioni gratuite rimaste: {_left}/5. "
+                            "Scegli al massimo quelle clip oppure "
+                            "passa a Pro per pubblicare senza limite.")})
+                    return
+                _free_res_new = list(
+                    _res_status.get("new_filenames") or [])
             _pub_token = _publish_register(
                 job.id, _identity_key, _chosen_names, queued=True)
             if not _pub_token:
@@ -43519,6 +44846,11 @@ class Handler(BaseHTTPRequestHandler):
                                 "boot": _BOOT_ID}
                             if _YT_CHANNEL_RE.fullmatch(_pub_channel):
                                 _qc["channel_id"] = _pub_channel
+                            _res_id = _free_res_map.get(
+                                _e["filename"], "")
+                            if _res_id:
+                                _qc["reservation_id"] = _res_id
+                                _e["free_reservation_id"] = _res_id
                             _e["youtube_claim"] = _qc
                             _queued_claim_ids[_e["filename"]] = \
                                 _qc["id"]
@@ -43530,6 +44862,10 @@ class Handler(BaseHTTPRequestHandler):
                             "code": "disk_full",
                             "error": "Salvataggio non riuscito: programmazione non partita. Riprova tra poco."})
                         return
+                for _name, _claim_id in _queued_claim_ids.items():
+                    if _free_res_map.get(_name):
+                        free_publish_bind_claim(
+                            identity, _free_res_map[_name], _claim_id)
                 # V74 conteggi veri: in coda solo le clip con claim
                 # queued davvero creato. Deselezionate nel race =
                 # errore visibile, mai 202 con queued gonfiato.
@@ -43705,6 +45041,9 @@ class Handler(BaseHTTPRequestHandler):
                 "already": len(_claim_now),
                 "deselected": len(_unclaimed_names),
                 "filenames": list(_chosen_names),
+                "free_youtube": (free_publish_status(identity)
+                                 if not self.is_owner() else
+                                 free_publish_status(identity, owner=True)),
                 "quota": _quota,
                 "message": _msg202}); return
         match = re.fullmatch(r"/api/jobs/([a-f0-9-]{36})/schedule", parsed.path)
