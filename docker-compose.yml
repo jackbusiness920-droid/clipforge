@@ -26,6 +26,14 @@ services:
       STRIPE_WEBHOOK_SECRET: "${STRIPE_WEBHOOK_SECRET:-}"
       STRIPE_PRICE_CREATOR: "${STRIPE_PRICE_CREATOR:-}"
       STRIPE_PRICE_PRO: "${STRIPE_PRICE_PRO:-}"
+      PADDLE_ENV: "${PADDLE_ENV:-sandbox}"
+      PADDLE_CLIENT_TOKEN: "${PADDLE_CLIENT_TOKEN:-}"
+      PADDLE_API_KEY: "${PADDLE_API_KEY:-}"
+      PADDLE_WEBHOOK_SECRET: "${PADDLE_WEBHOOK_SECRET:-}"
+      PADDLE_PRICE_CREATOR: "${PADDLE_PRICE_CREATOR:-}"
+      PADDLE_PRICE_PRO: "${PADDLE_PRICE_PRO:-}"
+      PADDLE_PRODUCT_CREATOR: "${PADDLE_PRODUCT_CREATOR:-}"
+      PADDLE_PRODUCT_PRO: "${PADDLE_PRODUCT_PRO:-}"
       PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
     volumes:
       - clipforge-data:/data
@@ -43,3 +51,5 @@ volumes:
 # YouTube collegato 13-12-2026
 
 # Stripe test collegato 14-12-2026
+
+# Paddle sandbox collegato 20-12-2026
