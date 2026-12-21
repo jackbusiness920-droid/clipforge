@@ -317,7 +317,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v146-verifica-google"
+VERSION = "v147-verifica-home"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -17313,6 +17313,7 @@ INDEX_HTML = (
     "<html lang=\"it\">\n"
     "<head>\n"
     "<meta charset=\"utf-8\">\n"
+    "<meta name=\"google-site-verification\" content=\"fq-yzAXfYAjeARjGkwnvtMmcKOEudPjeNVB1iHZ7T_E\">\n"
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
     "<title>ClipForge — Short pronti. Zero montaggio.</title>\n"
     "<meta name=\"description\" content=\"Carica un video. ClipForge trova i momenti forti e crea Short 9:16 con facecam automatica e sottotitoli parola per parola.\">\n"
