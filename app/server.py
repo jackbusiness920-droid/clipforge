@@ -317,7 +317,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v145-calendario-pubblica-subito"
+VERSION = "v146-verifica-google"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -17268,7 +17268,7 @@ Trattano i dati solo per le finalità indicate in questa pagina.</p>
                   f'{"termini" if kind == "termini" else "privacy"}">'
                   if _base else "")
     return f"""<!doctype html>
-<html lang="it"><head><meta charset="utf-8">
+<html lang="it"><head><meta charset="utf-8"><meta name="google-site-verification" content="fq-yzAXfYAjeARjGkwnvtMmcKOEudPjeNVB1iHZ7T_E">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title} — ClipForge</title>
 <meta name="description" content="{title} di ClipForge: piani, crediti, pagamenti, diritti sui video e privacy.">
