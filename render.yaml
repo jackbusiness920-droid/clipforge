@@ -6,16 +6,47 @@ services:
     healthCheckPath: /health
     envVars:
       - key: MAX_DURATION_SECONDS
-        value: "0"
+        value: "7200"
       - key: MAX_CLIPS
-        value: "100"
+        value: "40"
       - key: MIN_CLIP_SCORE
-        value: "45"
+        value: "58"
       - key: MAX_WORKERS
         value: "1"
       - key: MAX_ACTIVE_JOBS
-        value: "2"
+        value: "12"
+      - key: MAX_HTTP_THREADS
+        value: "32"
       - key: RATE_LIMIT_PER_HOUR
         value: "20"
-      - key: JOB_TTL_SECONDS
-        value: "86400"
+      - key: CLIPFORGE_FAST_CPU
+        value: "1"
+      - key: OUTPUT_4K
+        value: "0"
+      - key: WHISPER_MODEL
+        value: "base"
+      - key: FACECAM_SEGMENT_BUDGET_S
+        value: "45"
+      - key: CALENDAR_TIMEZONE
+        value: "Europe/Rome"
+      - key: PUBLIC_BASE_URL
+        value: "https://clipforge-7wqa.onrender.com"
+      - key: PADDLE_ENV
+        value: "sandbox"
+      # Segreti/configurazione personale: solo nomi, valori su Render.
+      - key: OWNER_KEY
+        sync: false
+      - key: YOUTUBE_CLIENT_ID
+        sync: false
+      - key: YOUTUBE_CLIENT_SECRET
+        sync: false
+      - key: PADDLE_CLIENT_TOKEN
+        sync: false
+      - key: PADDLE_API_KEY
+        sync: false
+      - key: PADDLE_WEBHOOK_SECRET
+        sync: false
+      - key: PADDLE_PRICE_CREATOR
+        sync: false
+      - key: PADDLE_PRICE_PRO
+        sync: false
