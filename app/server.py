@@ -367,7 +367,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v152-fasi2-3-youtube-titoli"
+VERSION = "v153-gameplay-centrato-qualita"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -16476,7 +16476,7 @@ def capacity_snapshot() -> dict[str, Any]:
     with JOBS_LOCK:
         active = sum(1 for j in JOBS.values()
                      if j.status in {"downloading", "analyzing", "rendering"})
-    avg = (sum(_JOB_DURATIONS) / len(_JOB_DURATIONS)
+    avg = (_eta_median(list(_JOB_DURATIONS))
            if _JOB_DURATIONS else 480.0)
     return {"cpu_budget": round(CPU_BUDGET, 2), "workers": MAX_WORKERS,
             "workers_alive": _workers_alive(),
@@ -18788,7 +18788,7 @@ INDEX_HTML = (
     "\n"
     "<section class=\"block\" id=\"piani\" tabindex=\"-1\" aria-labelledby=\"piani-title\">\n"
     "<h2 id=\"piani-title\">Piani</h2>\n"
-    "<div class=\"billing-toggle\" role=\"group\" aria-label=\"Modalita di pagamento\"><button type=\"button\" id=\"toggle-monthly\" class=\"btn primary\" aria-pressed=\"true\">Mensile</button><button type=\"button\" id=\"toggle-annual\" class=\"btn\" aria-pressed=\"false\">Annuale <span id=\"annual-note\"></span></button></div>\n"
+    "<div class=\"billing-toggle\" role=\"group\" aria-label=\"Modalita di pagamento\"><button type=\"button\" id=\"toggle-monthly\" class=\"btn primary\" aria-pressed=\"true\">Mensile</button><button type=\"button\" id=\"toggle-annual\" class=\"btn\" aria-pressed=\"false\">Annuale <span id=\"annual-note\">risparmi fino a €89</span></button></div>\n"
     "<div class=\"plans3\">"
     "<div class=\"plan free\"><h3>Free</h3><div class=\"price\">€0<small>/mese</small></div><div class=\"plan-numbers\"><div><b>60</b><span>minuti<br>al mese</span></div><div><b>10</b><span>video<br>al mese</span></div><div><b>10</b><span>clip esportabili<br>al mese</span></div></div><ul class=\"feat\">"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>720p</b>, niente watermark</li>"
@@ -18971,7 +18971,7 @@ INDEX_HTML = (
     "st(\"✅ Fatto: \"+j.clips.length+\" clip pronte\"+(j.message&&j.message!==\"Clip pronte\"?\" · \"+j.message:\"\")+(j.locked_clips&&String(j.message||\"\").indexOf(\"oltre il limite\")<0?\" · 🔒 altre \"+j.locked_clips+\" clip trovate oltre il limite del piano: con un piano superiore le ottieni ricaricando il video\":\"\")+\". Le trovi anche in Progetti precedenti.\",\"ok\");\n"
     "if(window.loadMyJobs)loadMyJobs();window.__cfScroll($(\"results-head\"));return}\n"
     "if(j.status===\"error\"){stopPolling();finishBtn();st(\"❌ \"+(j.error||j.message),\"err\");return}\n"
-    "st(\"\"+j.message+\" · \"+j.progress+\"% · tempo trascorso \"+fmt(el)+(j.eta_seconds?(\" · circa \"+fmt(j.eta_seconds)+\" rimasti\"):\"\")+\"\\nPuoi lasciare la pagina aperta: le clip pronte compaiono qui sotto e puoi scaricarle subito.\")}\n"
+    "st(\"\"+j.message+\" · \"+j.progress+\"% · tempo trascorso \"+fmt(el)+(j.eta_seconds?((j.eta_low_seconds&&j.eta_high_seconds&&j.eta_high_seconds-j.eta_low_seconds>=180)?(\" · circa \"+Math.max(1,Math.round(j.eta_low_seconds/60))+\"–\"+Math.max(2,Math.round(j.eta_high_seconds/60))+\" min rimasti\"):(\" · circa \"+fmt(j.eta_seconds)+\" rimasti\")):\" · stima tempo in aggiornamento\")+\"\\nPuoi lasciare la pagina aperta: le clip pronte compaiono qui sotto e puoi scaricarle subito.\")}\n"
     "catch(e){if(!alive())return;pollFails++;if(pollFails>=40){stopPolling();finishBtn();st(\"Connessione persa da troppo tempo. Ricarica la pagina e controlla Progetti precedenti: se il server si è riavviato, il lavoro potrebbe essere andato perso e va ricaricato il video.\",\"err\");return}st(\"Connessione momentaneamente persa. Riprovo automaticamente… (\"+pollFails+\"/40)\")}finally{if(window.__cfPollBusyGen===gen)window.__cfPollBusyGen=0}}\n"
     "function startPolling(id,createdAt){stopPolling();const gen=pollGen;currentJob=id;started=createdAt||Date.now();pollFails=0;\n"
     "timer=setInterval(()=>poll(id,gen),3000);poll(id,gen)}\n"
@@ -19526,7 +19526,7 @@ INDEX_HTML = (
     "// V58: piani gia' completi in HTML statico (SEO + niente\n"
     "// re-render identico via JS: -5,9KB e zero CLS da innerHTML).\n"
     "let waitPlan=\"creator\";\n"
-    "window.__cfBillingInterval=\"month\";(function(){var tm=document.getElementById(\"toggle-monthly\"),ta=document.getElementById(\"toggle-annual\");if(!tm||!ta)return;var setI=function(iv){window.__cfBillingInterval=iv;var ann=iv===\"year\";tm.className=\"btn\"+(ann?\"\":\" primary\");ta.className=\"btn\"+(ann?\" primary\":\"\");tm.setAttribute(\"aria-pressed\",ann?\"false\":\"true\");ta.setAttribute(\"aria-pressed\",ann?\"true\":\"false\");var pc=document.querySelector(\"[data-price-creator]\"),pp=document.querySelector(\"[data-price-pro]\");if(pc)pc.innerHTML=ann?\"€99<small>/anno IVA inclusa · €8,25/mese · risparmi €45</small>\":\"€12<small>/mese IVA inclusa</small>\";if(pp)pp.innerHTML=ann?\"€199<small>/anno IVA inclusa · €16,58/mese · risparmi €89</small>\":\"€24<small>/mese IVA inclusa</small>\"};tm.onclick=function(){setI(\"month\")};ta.onclick=function(){var a=window._account;if(a&&a.annual_available===false){var m=document.getElementById(\"billingmsg\");if(m)m.textContent=\"Prezzi annuali non ancora configurati. Nessun addebito: puoi scegliere il mensile.\";return}setI(\"year\")}} )();\n"
+    "window.__cfBillingInterval=\"month\";(function(){var tm=document.getElementById(\"toggle-monthly\"),ta=document.getElementById(\"toggle-annual\");if(!tm||!ta)return;var setI=function(iv){window.__cfBillingInterval=iv;var ann=iv===\"year\";tm.className=\"btn\"+(ann?\"\":\" primary\");ta.className=\"btn\"+(ann?\" primary\":\"\");tm.setAttribute(\"aria-pressed\",ann?\"false\":\"true\");ta.setAttribute(\"aria-pressed\",ann?\"true\":\"false\");tm.disabled=false;ta.disabled=false;if(!ann){var _bm=document.getElementById(\"billingmsg\");if(_bm&&_bm.textContent.indexOf(\"Prezzi annuali non ancora configurati\")===0)_bm.textContent=\"\"}var pc=document.querySelector(\"[data-price-creator]\"),pp=document.querySelector(\"[data-price-pro]\");if(pc)pc.innerHTML=ann?\"€99<small>/anno IVA inclusa · €8,25/mese · risparmi €45</small>\":\"€12<small>/mese IVA inclusa</small>\";if(pp)pp.innerHTML=ann?\"€199<small>/anno IVA inclusa · €16,58/mese · risparmi €89</small>\":\"€24<small>/mese IVA inclusa</small>\"};/* V153: prezzi annuali sempre visibili anche senza price ID Paddle; errore chiaro solo al checkout annuale, mai sul toggle. */tm.onclick=function(){setI(\"month\")};ta.onclick=function(){setI(\"year\")}} )();\n"
     "window.__cfFreeYtSync=function(){const a=window._account;const el=document.getElementById(\"yt-free\");if(!el)return;const f=(a&&a.free_youtube)||{};el.textContent=(a&&(a.owner||a.plan===\"pro\"))?\"Pubblicazione YouTube: inclusa nel tuo piano.\":((+f.reserved||0)>0?\"Programmazioni gia' create: restano valide. Nuove pubblicazioni automatiche solo Pro.\":\"Calendario Creator e Pro. Collegamento YouTube in Creator e Pro.\");const sec=document.getElementById(\"calendario\");const hasExisting=(typeof calPlan!==\"undefined\"&&calPlan.some(function(e){return e.free_reservation_id||e.youtube_claim||e.youtube_id}));if(sec)sec.style.display=(!a||a.owner||a.plan===\"creator\"||a.plan===\"pro\"||hasExisting)?\"block\":\"none\"};\n"
     "function billingSync(){const a=window._account;window.__cfFreeYtSync();const msg=$(\"billingmsg\");const un=$(\"upsell-note\");const _um=$(\"upsell\");if(un&&!(_um&&_um.classList.contains(\"open\")&&_um.dataset.kind===\"login\"))window.__cfSetText(un,(a&&a.billing_enabled)?\"Si attiva subito dal sito. Prezzo IVA inclusa, rinnovo mensile o annuale, cancelli quando vuoi.\":\"Pagamenti in arrivo. Entra in lista d'attesa.\");if(window._billingBusy)return;\n"
     "document.querySelectorAll(\"[data-buy]\").forEach(b=>{const setBtn=(txt,dis)=>{if(b.textContent!==txt)b.textContent=txt;if(b.disabled!==dis)b.disabled=dis};const plan=b.dataset.buy;\n"
@@ -19555,7 +19555,7 @@ INDEX_HTML = (
     " if(!a.logged_in){location.href=\"/api/auth/login\";return}\n"
     " const msg=$(\"billingmsg\");window._billingBusy=true;document.querySelectorAll(\"[data-buy]\").forEach(x=>x.disabled=true);\n"
     " const endpoint=(a.subscription&&!a.can_checkout&&(a.subscription.active||a.subscription.suspended||a.subscription.has_customer&&[\"incomplete\",\"action_required\",\"unpaid\",\"paused\"].indexOf(a.subscription.status)>=0))?\"/api/billing/portal\":\"/api/billing/checkout\";\n"
-    " const consentEl=$(\"checkoutconsent\");\n"
+    " if(endpoint===\"/api/billing/checkout\"&&window.__cfBillingInterval===\"year\"&&a.annual_available===false){if(msg)msg.textContent=\"Prezzi annuali non ancora configurati. Nessun addebito: puoi scegliere il mensile.\";window.__cfAnnounce(msg?msg.textContent:\"Prezzi annuali non ancora configurati.\",true);window._billingBusy=false;billingSync();return} const consentEl=$(\"checkoutconsent\");\n"
     " if(endpoint===\"/api/billing/checkout\"&&!(consentEl&&consentEl.checked)){if(msg)msg.textContent=\"Spunta la casella di accettazione dei Termini e di richiesta di erogazione immediata (recesso) per continuare.\";window.__cfAnnounce(\"Spunta la casella di accettazione dei Termini per continuare.\",true);if(consentEl){consentEl.setAttribute(\"aria-invalid\",\"true\");consentEl.focus()}window._billingBusy=false;billingSync();return}\n"
     " if(msg)msg.textContent=\"Apro il pagamento sicuro Paddle…\";\n"
     " let _going=false;try{const _fr=await window.__cfFetchJson(endpoint,{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({plan:b.dataset.buy,interval:window.__cfBillingInterval||\"month\",consent:endpoint===\"/api/billing/checkout\"?true:undefined})},30000),r=_fr.r;\n"
@@ -20158,6 +20158,144 @@ def _schedule_deadline_label(job: "Job") -> str:
         _job_schedule_deadline(job), tz).strftime("%d/%m/%Y %H:%M")
 
 
+
+# V153 ETA onesta (feedback Jack: 203 min -> -2h in <10 min).
+# Causa: la vecchia formula (ora-render_started)/attempt includeva
+# nella PRIMA clip il batch sottotitoli di TUTTE le clip (LOW_MEM:
+# trascrive _need clip in una volta) e poi lo spalmava sulle altre:
+# clip1/16 = 812s -> 15*812 = 203 min; le successive, parole gia'
+# in cache, costano solo il render (~90s) e la media crollava.
+# Ora: campioni = durata pulita di ogni clip (batch escluso, va
+# contato a parte solo se restano clip da trascrivere), mediana
+# con prior debole, intervallo che si stringe coi campioni, tetto
+# alla variazione tra aggiornamenti. Senza campioni puliti niente
+# numero inventato: eta None = "stima tempo in aggiornamento".
+_ETA_PRIOR_PER_CLIP = 75.0  # s/clip tipici su host gratuito
+
+
+def _eta_median(values: list[float]) -> float:
+    vals = sorted(values)
+    n = len(vals)
+    if not n:
+        return 0.0
+    mid = n // 2
+    return vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def _clip_eta_estimate(durations, remaining,
+                       pending_batch_seconds: float = 0.0,
+                       prev_eta=None,
+                       seconds_since_prev: float = 0.0):
+    """(eta, low, high, per_clip, samples) o None se dati scarsi.
+
+    durations: secondi puliti per clip completata (render, senza
+    batch sottotitoli collettivo). pending_batch_seconds: batch
+    ancora da fare per le clip rimaste. prev_eta/seconds_since_prev
+    limitano i salti: l'ETA puo' scendere al massimo del tempo
+    trascorso + max(120s, 35% del precedente) e salire al massimo
+    max(90s, 25% del precedente) a ogni aggiornamento."""
+    try:
+        remaining = int(remaining)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if remaining <= 0:
+        return {"eta": 0, "low": 0, "high": 0,
+                "per_clip": 0.0, "samples": 0}
+    clean = []
+    for d in durations or []:
+        try:
+            d = float(d)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(d) and 3.0 <= d <= 1800.0:
+            clean.append(d)
+    clean = clean[-6:]  # finestra recente: si adatta ai
+    # rallentamenti veri, la mediana resta immune all'outlier
+    if not clean:
+        return None
+    n = len(clean)
+    med = _eta_median(clean)
+    # Prior debole (peso 1 campione): con 1 sola clip la stima non
+    # scommette tutto su quel tempo; da 4-5 campioni comanda la
+    # mediana, immune alla clip outlier (lenta o riusata).
+    per_clip = (n * med + _ETA_PRIOR_PER_CLIP) / (n + 1.0)
+    try:
+        pending = float(pending_batch_seconds or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        pending = 0.0
+    if not math.isfinite(pending):
+        pending = 0.0
+    pending = min(max(0.0, pending), 600.0 * remaining)
+    eta = per_clip * remaining + pending
+    try:
+        prev = float(prev_eta) if prev_eta is not None else 0.0
+        since = float(seconds_since_prev or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        prev, since = 0.0, 0.0
+    if prev > 0 and math.isfinite(prev):
+        # Tetti ancorati a prev (non al valore gia' decaduto): se
+        # il render rallenta davvero l'ETA sale gradualmente
+        # (+25%/aggiornamento), non resta inchiodata; se accelera
+        # scende al massimo del trascorso + max(120s, 35%).
+        since = max(0.0, since if math.isfinite(since) else 0.0)
+        eta = min(max(eta, prev - since - max(120.0, 0.35 * prev)),
+                  prev + max(90.0, 0.25 * prev))
+    # Intervallo onesto: largo con pochi campioni o tempi dispersi.
+    if n == 1:
+        low_f, high_f = 0.55, 1.90
+    elif n == 2:
+        low_f, high_f = 0.65, 1.60
+    elif n <= 4:
+        low_f, high_f = 0.75, 1.40
+    else:
+        low_f, high_f = 0.85, 1.25
+    if n >= 3 and med > 0:
+        ordered = sorted(clean)
+        q1 = ordered[len(ordered) // 4]
+        q3 = ordered[(3 * len(ordered)) // 4]
+        spread = min(0.5, max(0.0, (q3 - q1) / med))
+        low_f = max(0.35, low_f - spread * 0.5)
+        high_f = min(2.5, high_f + spread)
+    eta_i = int(round(eta))
+    low_i = min(eta_i, int(round(eta * low_f)))
+    high_i = max(eta_i, int(round(eta * high_f)))
+    return {"eta": eta_i, "low": low_i, "high": high_i,
+            "per_clip": per_clip, "samples": n}
+
+
+def _eta_decay(eta, low, high, updated_at, now):
+    """ETA mostrata tra un aggiornamento e l'altro: decade col
+    tempo reale invece di restare congelata fino alla clip dopo.
+    Oltre l'estremo alto + 5 min la stima e' scaduta (stallo):
+    (None, None, None) = "stima tempo in aggiornamento", mai un
+    finto "1 minuto" eterno."""
+    if eta is None:
+        return (None, None, None)
+    try:
+        eta_f = float(eta)
+        low_f = float(low) if low is not None else eta_f
+        high_f = float(high) if high is not None else eta_f
+        upd = float(updated_at or 0.0)
+        now_f = float(now)
+    except (TypeError, ValueError, OverflowError):
+        return (None, None, None)
+    if not math.isfinite(eta_f) or eta_f < 0:
+        return (None, None, None)
+    if eta_f == 0:
+        return (0, 0, 0)
+    if not (0 < upd <= now_f):
+        return (int(round(eta_f)), int(round(low_f)),
+                int(round(high_f)))
+    elapsed = now_f - upd
+    if elapsed > max(high_f, eta_f) + 300.0:
+        return (None, None, None)
+    shown = max(30.0, eta_f - elapsed)
+    shown_low = min(shown, max(30.0, low_f - elapsed))
+    shown_high = max(shown, high_f - elapsed)
+    return (int(round(shown)), int(round(shown_low)),
+            int(round(shown_high)))
+
+
 @dataclass
 class Job:
     id: str
@@ -20185,6 +20323,9 @@ class Job:
     charge_period: str = ""  # periodo dell'addebito (rimborso mirato)
     charge_cycle: str = ""   # V55 ciclo Stripe dell'addebito
     eta_seconds: int | None = None  # V55 ETA per job
+    eta_low_seconds: int | None = None  # V153 intervallo ETA
+    eta_high_seconds: int | None = None
+    eta_updated_at: float = 0.0  # V153 per il decadimento
     refunded: bool = False   # rimborso crash già fatto (idempotente)
     # V64 rimborsi dovuti ma non persistiti (disco pieno al momento
     # del rimborso): [{kind, amount, key}] con la STESSA refund_key
@@ -20236,6 +20377,10 @@ class Job:
                 _poster = _poster.split("?", 1)[0]
                 if _poster:
                     _c["poster_url"] = signed_file_url(self.id, _poster)
+        _eta_pub = _eta_decay(self.eta_seconds,
+                              self.eta_low_seconds,
+                              self.eta_high_seconds,
+                              self.eta_updated_at, time.time())
         return {
             "id": self.id,
             "video_id": self.video_id,
@@ -20286,7 +20431,11 @@ class Job:
             "queue_total": q.get("total"),
             "queue_eta_seconds": q.get("eta_seconds"),
             "eta_seconds": q.get("eta_seconds")
-            if self.status == "queued" else self.eta_seconds,
+            if self.status == "queued" else _eta_pub[0],
+            "eta_low_seconds": None
+            if self.status == "queued" else _eta_pub[1],
+            "eta_high_seconds": None
+            if self.status == "queued" else _eta_pub[2],
         }
 
 
@@ -20484,7 +20633,7 @@ def _queue_info(job: Job) -> dict[str, Any]:
                         (j.queued_at or j.created_at) <= _picked_at:
                     _byp[j.id] += 1
     position = len(order) if order and order[-1] is job else len(items) + 1
-    avg = (sum(_JOB_DURATIONS) / len(_JOB_DURATIONS)
+    avg = (_eta_median(list(_JOB_DURATIONS))
            if _JOB_DURATIONS else 480.0)
     with JOBS_LOCK:
         active = sum(1 for j in JOBS.values()
@@ -30867,7 +31016,9 @@ def layout_filter(
 ) -> str:
     top_h = round(height * 0.315)
     bot_h = height - top_h
-    sc = ":flags=bicubic" if FAST_CPU else ":flags=lanczos"
+    # V153 gameplay sempre lanczos: bicubic FAST_CPU (V149)
+    # ammorbidiva l'upscale 1,78-2,67x, costo misurato +3%.
+    sc = ":flags=lanczos"
     if layout == "split" and facecam and source_w and source_h \
             and source_w < source_h:
         # V55 sorgente verticale: niente split distruttivo, video
@@ -31062,10 +31213,29 @@ def layout_filter(
         left_room = face_x0
         right_room = 1.0 - face_x1
         _force_blur = False
-        if game_w <= right_room and right_room >= left_room:
-            gx = face_x1
-        elif game_w <= left_room:
-            gx = face_x0 - game_w
+        # V153 gameplay CENTRATO: prima gx ancorato a filo
+        # esclusione facecam (centro sorgente a 34% o 66%
+        # output, fuori asse segnalato da Jack). Ora centro
+        # vero se il crop non tocca overlay/volto (vincolo
+        # duro = overlay+0,01, margine consumato solo quanto
+        # serve); altrimenti lato piu' vicino al centro.
+        if has_overlay:
+            _hard_x0 = min(float(face["x"]),
+                           float(overlay["x"]) - 0.01)
+            _hard_x1 = max(float(face["x"]) + face_w,
+                           float(overlay["x"])
+                           + float(overlay["w"]) + 0.01)
+        else:
+            _hard_x0, _hard_x1 = face_x0, face_x1
+        _gx_c = min(max(0.5 - game_w / 2, 0.0), 1.0 - game_w)
+        _gx_cands = [c for c in (_hard_x0 - game_w, _hard_x1)
+                     if -1e-9 <= c <= 1.0 - game_w + 1e-9]
+        if _gx_c + game_w <= _hard_x0 or _gx_c >= _hard_x1:
+            gx = _gx_c
+        elif _gx_cands:
+            gx = min(_gx_cands,
+                     key=lambda c: abs(c - _gx_c))
+            gx = min(max(gx, 0.0), 1.0 - game_w)
         elif right_room >= left_room and right_room > 0.28:
             game_w = right_room
             gx = face_x1
@@ -31939,8 +32109,13 @@ def render_clip(
     # V64 primo seek assoluto: momenti relativi al video, PTS
     # container spostati di timeline_offset. Trim/atrim restano
     # relativi (ffmpeg ribasa i PTS dopo il seek in ingresso).
-    _seek_pre = max(0.0, float(moment["start"]) - 10.0) + _tl_off
-    _seek_out = min(10.0, float(moment["start"]))
+    # V153 pre-roll seek 10s->2s: decode di 10s sorgente a
+    # ogni clip costava +12-16% tempo, output identico
+    # (input-seek frame-accurate, retry diretto come rete).
+    # 10s solo con timeline/seek anomali.
+    _pre_roll = 10.0 if (_tl_off or seek_gap) else 2.0
+    _seek_pre = max(0.0, float(moment["start"]) - _pre_roll) + _tl_off
+    _seek_out = min(_pre_roll, float(moment["start"]))
     # V124 audit TS (start_time ~1,47): seek input 0,25s, prima
     # dell'inizio stream, faceva stimare al demuxer una posizione
     # DOPO il primo keyframe: clip start<~8s solo audio o
@@ -32285,12 +32460,13 @@ def render_clip(
         "libx264",
         "-preset",
         "superfast" if FAST_CPU else "veryfast",
-        # V152 LOW_MEM x264: niente B-frame/ref multipli =
-        # meno frame buffer tenuti in RAM (qualita' CRF
-        # invariata, file un po' piu' grande). Misurato in
-        # NOTA-V152 contro i parametri precedenti.
+        # V153: bframes=3:ref=1 anche LOW_MEM. bframes=0
+        # (V152) rendeva superfast inefficiente e il VBV
+        # mordeva sul dettaglio gameplay (qualita' giu'
+        # segnalata da Jack). Misurato: SSIM 0,99251->
+        # 0,99525, CPU +10%, RSS ffmpeg 170->227MB.
         "-x264-params", ("rc-lookahead=0:sync-lookahead=0:"
-                         "bframes=0:ref=1" if LOW_MEM else
+                         "bframes=3:ref=1" if LOW_MEM else
                          "rc-lookahead=0:sync-lookahead=0"),
         "-threads",
         str(RENDER_THREADS),
@@ -32303,14 +32479,14 @@ def render_clip(
         # su rumore/grain non fanno esplodere file/disco.
         # V151 VBV proporzionale: 720p Free non deve pesare
         # come 1080p su disco/banda dell'host gratuito.
+        # V153: 1080p torna 20M/40M anche FAST_CPU (14M
+        # V149 mordeva nelle scene dettagliate).
         "-maxrate", ("50M" if out_h >= 3840 else
                      "8M" if out_h <= 1280 and FAST_CPU else
-                     "12M" if out_h <= 1280 else
-                     "14M" if FAST_CPU else "20M"),
+                     "12M" if out_h <= 1280 else "20M"),
         "-bufsize", ("100M" if out_h >= 3840 else
                      "16M" if out_h <= 1280 and FAST_CPU else
-                     "24M" if out_h <= 1280 else
-                     "28M" if FAST_CPU else "40M"),
+                     "24M" if out_h <= 1280 else "40M"),
         "-profile:v", "high",
         "-pix_fmt", "yuv420p",
         "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -34013,7 +34189,19 @@ def transcribe_clip_words(wav_path: Path, start: float, end: float,
                             if not (math.isfinite(_ws)
                                     and math.isfinite(_we)):
                                 continue
-                            out.append((start + _ws, start + _we, text))
+                            # V153 fix regressione V150: tempi
+                            # parola sono locali alla finestra,
+                            # va aggiunto _offset e applicato il
+                            # filtro keep (overlap senza duplicati,
+                            # seconda meta' clip non schiacciata
+                            # nei primi secondi).
+                            _abs_ws = _offset + _ws
+                            _abs_we = _offset + _we
+                            if _abs_ws < _keep_lo \
+                                    or _abs_ws >= _keep_hi:
+                                continue
+                            out.append((start + _abs_ws,
+                                        start + _abs_we, text))
                             probs.append(prob)
                 if len(out) - _before > _best_info_words:
                     _best_info_words = len(out) - _before
@@ -35221,6 +35409,52 @@ def process_job(job: Job) -> None:
         _disk_stop = False
         _renderable_cache: dict[int, tuple] = {}
         _malloc_trim()  # V150: arene facecam/analisi rese prima
+        # V153 ETA: campioni puliti per clip + batch a parte.
+        _clip_durations: list[float] = []
+        _batch_per_clip = 0.0
+        _eta_state: dict[str, float] = {}
+
+        def _update_eta(done_count: int) -> str:
+            remaining = target_clips - done_count
+            if remaining <= 0:
+                job.eta_seconds = 0
+                job.eta_low_seconds = 0
+                job.eta_high_seconds = 0
+                job.eta_updated_at = time.time()
+                return ""
+            pending = 0.0
+            if LOW_MEM and has_audio:
+                _uncached = sum(
+                    1 for _cand in candidates[
+                        max(0, attempt - 1):
+                        max(0, attempt - 1) + remaining]
+                    if _moment_key(_cand) not in _words_cache
+                    and _moment_key(_cand) not in _done_by_moment)
+                pending = _uncached * (_batch_per_clip or 30.0)
+            _now = time.time()
+            _est = _clip_eta_estimate(
+                _clip_durations, remaining,
+                pending_batch_seconds=pending,
+                prev_eta=_eta_state.get("eta"),
+                seconds_since_prev=_now - _eta_state.get("at", _now))
+            if _est is None:
+                job.eta_seconds = None
+                job.eta_low_seconds = None
+                job.eta_high_seconds = None
+                job.eta_updated_at = _now
+                return " · stima tempo in aggiornamento"
+            job.eta_seconds = _est["eta"]
+            job.eta_low_seconds = _est["low"]
+            job.eta_high_seconds = _est["high"]
+            job.eta_updated_at = _now
+            _eta_state["eta"] = float(_est["eta"])
+            _eta_state["at"] = _now
+            if _est["high"] - _est["low"] >= 180:
+                return (f" · circa {max(1, round(_est['low'] / 60))}"
+                        f"–{max(2, round(_est['high'] / 60))} "
+                        "min alle altre")
+            return (f" · circa {max(1, round(_est['eta'] / 60))} "
+                    "min alle altre")
         for moment in candidates:
           if len(clips) >= target_clips:
               break
@@ -35232,6 +35466,8 @@ def process_job(job: Job) -> None:
               break
           attempt += 1
           index = len(clips) + 1
+          _clip_started = time.time()  # V153 campione ETA
+          _batch_seconds_attempt = 0.0
           if _job_tombstoned(job):
               raise RuntimeError("Progetto eliminato durante l'elaborazione.")
           # V55 stop disco prima di ogni clip: meglio fermarsi e
@@ -35267,8 +35503,10 @@ def process_job(job: Job) -> None:
           # generazione non ri-renderizza le clip gia' fatte.
           _out_h = int(PLANS.get(
               _cur_plan, PLANS["free"]).get("output_h", 1920))
+          # V153 riserva 1080p 55->70MB: maxrate tornato
+          # 20M, clip 24s puo' pesare ~60MB+audio.
           _per_clip = (150 if _is_4k_out else
-                       30 if _out_h <= 1280 else 55) * 1024 * 1024
+                       30 if _out_h <= 1280 else 70) * 1024 * 1024
           # V74 claim atomico nel ledger disco (chunk paralleli
           # inclusi): il solo controllo libero<needed era
           # check-then-write, i chunk in volo sfondavano il
@@ -35322,12 +35560,13 @@ def process_job(job: Job) -> None:
                     job.clips = list(clips)
                 _ckpt["clips"] = list(clips)
                 _save_checkpoint(workdir, _ckpt)
+                _eta_note_reuse = _update_eta(len(clips))
                 set_job(
                     job, "rendering",
                     65 + int(30 * len(clips)
                              / max(1, target_clips)),
                     f"Clip {len(clips)} di {target_clips} pronta "
-                    "(ripresa dopo il riavvio)")
+                    f"(ripresa dopo il riavvio){_eta_note_reuse}")
                 continue
             # V21: trascrivi solo questo segmento, poi brucia i sottotitoli.
             clip_words, detected_lang, karaoke_error = ([], None, "niente audio")
@@ -35395,6 +35634,7 @@ def process_job(job: Job) -> None:
                             f"sottotitoli ({done_n}/{total_n} clip)",
                             persist=False)
 
+                    _batch_t0 = time.time()  # V153 batch a parte
                     _batch = _transcribe_batch_subprocess(
                         _items, source, workdir, audio_index,
                         float(media.get("timeline_offset") or 0.0),
@@ -35404,6 +35644,12 @@ def process_job(job: Job) -> None:
                               or 0.0),
                         _render_deadline,
                         progress_cb=_batch_progress)
+                    _batch_seconds_attempt += time.time() - _batch_t0
+                    if _items:
+                        _bp = _batch_seconds_attempt / len(_items)
+                        _batch_per_clip = (
+                            _bp if not _batch_per_clip else
+                            0.5 * _batch_per_clip + 0.5 * _bp)
                     for _k, _v in _batch.items():
                         _words_cache[_k] = _v
                         _ckpt.setdefault("words", {})[_k] = [
@@ -35659,14 +35905,14 @@ def process_job(job: Job) -> None:
             _consecutive_failures = 0
             with JOBS_LOCK:
                 job.clips = list(clips)
-            eta_note = ""
-            if index < target_clips:
-                per_clip = (time.time() - render_started) / max(1, attempt)
-                job.eta_seconds = int(per_clip * (target_clips - index))
-                eta_min = max(1, round(job.eta_seconds / 60))
-                eta_note = f" · circa {eta_min} min alle altre"
-            else:
-                job.eta_seconds = 0
+            # V153 campione pulito: batch collettivo escluso (gia'
+            # pagato per le rimaste), niente media da render_started.
+            _clean_clip = (time.time() - _clip_started
+                           - _batch_seconds_attempt)
+            if 3.0 <= _clean_clip <= 1800.0:
+                _clip_durations.append(_clean_clip)
+                del _clip_durations[:-12]
+            eta_note = _update_eta(index)
             set_job(
                 job,
                 "rendering",
@@ -35680,6 +35926,10 @@ def process_job(job: Job) -> None:
                 _malloc_trim()
           except Exception as clip_exc:
             # Una clip fallita non butta via le altre ne' regala tutto.
+            try:
+                _update_eta(len(clips))  # V153 niente ETA stantia
+            except Exception:
+                pass
             failed_clips += 1
             _consecutive_failures += 1
             print(f"[job {job.id}] clip {index} fallita: {clip_exc}", flush=True)
@@ -45683,7 +45933,7 @@ class Handler(BaseHTTPRequestHandler):
                 if _admission_full(
                         _active_locked, open_uploads,
                         _admission_cap_for_plan(plan_now)):
-                    _avg = (sum(_JOB_DURATIONS) / len(_JOB_DURATIONS)
+                    _avg = (_eta_median(list(_JOB_DURATIONS))
                             if _JOB_DURATIONS else 480.0)
                     _total_now = _active_total_locked + open_uploads
                     _eta = int(max(60, (_total_now - MAX_WORKERS + 1)
@@ -45781,7 +46031,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 429 busy con ETA vera (UI ritenta da sola),
                 # non 507 fuorviante "scarica le clip vecchie".
                 _at, _an = _active_job_counts()
-                _avg = (sum(_JOB_DURATIONS) / len(_JOB_DURATIONS)
+                _avg = (_eta_median(list(_JOB_DURATIONS))
                         if _JOB_DURATIONS else 480.0)
                 _eta = int(max(60, (_at - MAX_WORKERS + 1)
                                * _avg / max(1, MAX_WORKERS)))
@@ -46636,7 +46886,7 @@ class Handler(BaseHTTPRequestHandler):
                         extra_headers=[("Retry-After", "30")])
                     return True
                 if _active >= _finish_cap() and job.plan != "owner":
-                    _avg = (sum(_JOB_DURATIONS) / len(_JOB_DURATIONS)
+                    _avg = (_eta_median(list(_JOB_DURATIONS))
                             if _JOB_DURATIONS else 480.0)
                     _eta = int(max(30, (_active_total - MAX_WORKERS + 1)
                                    * _avg / max(1, MAX_WORKERS)))
