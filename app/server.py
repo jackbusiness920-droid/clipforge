@@ -299,10 +299,15 @@ RATE_LIMIT_PER_HOUR = _env_int("RATE_LIMIT_PER_HOUR",20,1,10000)
 # Lavori ammessi (in esecuzione + in coda): la coda assorbe i picchi
 # con posizione/attesa onesta; il disco resta il vero cancello.
 MAX_ACTIVE_JOBS = _env_int("MAX_ACTIVE_JOBS",12,1,1000)
-MAX_HTTP_THREADS = _env_int("MAX_HTTP_THREADS",256,32,4096)
+MAX_HTTP_THREADS = _env_int("MAX_HTTP_THREADS",64,32,4096)
 _EFFECTIVE_CPU = (CPU_BUDGET if CPU_BUDGET_SOURCE == "cgroup"
                   else float(MAX_WORKERS))
 HEAVY_THREADS = max(1, min(2, int(_EFFECTIVE_CPU // MAX_WORKERS) or 1))
+# V148 Render free: CPU quota bassa o non provata = modalita'
+# veloce. Meno frame/passate, stessa risoluzione/card/subs.
+_FAST_ENV = os.getenv("CLIPFORGE_FAST_CPU", "auto").strip().lower()
+FAST_CPU = (_FAST_ENV == "1" or (_FAST_ENV == "auto" and (
+    CPU_BUDGET_SOURCE != "cgroup" or CPU_BUDGET < 0.75)))
 MAX_UPLOAD_BYTES = _env_int("MAX_UPLOAD_MB",1500,1,10240) * 1024 * 1024
 # V95 audit: demuxer ammessi per i file caricati (suffissi upload +
 # wav interno). Senza, un ffconcat rinominato .mp4 faceva aprire a
@@ -317,7 +322,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v147-verifica-home"
+VERSION = "v149-definitiva-veloce"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -4092,7 +4097,7 @@ def _normalize_account(acct: dict[str, Any]) -> dict[str, Any]:
             acct.pop(_pf, None)
     if acct.get("paddle_status") not in {
             "active", "trialing", "past_due", "paused", "canceled",
-            "refunded", "disputed"}:
+            "refunded", "disputed", "incomplete"}:
         acct.pop("paddle_status", None)
     if acct.get("paddle_plan") not in {"creator", "pro"}:
         acct.pop("paddle_plan", None)
@@ -4335,6 +4340,9 @@ def _normalize_account(acct: dict[str, Any]) -> dict[str, Any]:
         if _pend + _grace <= now:
             acct["plan"] = plan = "free"
             acct["stripe_status"] = "canceled"
+            if acct.get("billing_provider") == "paddle":
+                acct["paddle_status"] = "canceled"
+                acct["paddle_cancel_at_period_end"] = False
             acct["stripe_cancel_at_period_end"] = False
             _downgrade_usage(
                 acct, max(_pend, _consume_expired_freeze(acct, now)),
@@ -5405,6 +5413,8 @@ def _paddle_items_plan(obj: dict[str, Any]) -> str:
             price = item.get("price")
             pid = price.get("id") if isinstance(price, dict) else ""
             pid = pid or item.get("price_id") or ""
+            if _safe_int(item.get("quantity") or 1) != 1:
+                return ""
             plan = _paddle_price_plan(pid)
             if plan:
                 plans.add(plan)
@@ -5424,7 +5434,7 @@ def _paddle_iso_ts(value: Any) -> float:
 
 
 def _paddle_period_end(obj: dict[str, Any]) -> float:
-    period = obj.get("current_billing_period")
+    period = obj.get("current_billing_period") or obj.get("billing_period")
     if isinstance(period, dict):
         end = _paddle_iso_ts(period.get("ends_at"))
         if end:
@@ -5609,6 +5619,8 @@ def paddle_api(path: str, payload: dict[str, Any] | None = None,
 
 
 def paddle_portal_url(acct: dict[str, Any]) -> str:
+    if acct.get("paddle_env") and acct.get("paddle_env") != PADDLE_ENV:
+        raise RuntimeError("no_subscription")
     customer_id = str(acct.get("paddle_customer_id") or "")
     if not _PADDLE_ID_RE.fullmatch(customer_id):
         raise RuntimeError("no_subscription")
@@ -5641,6 +5653,8 @@ def paddle_cancel_subscription(subscription_id: str) -> None:
 
 
 def _paddle_active(acct: dict[str, Any]) -> bool:
+    if acct.get("paddle_env") and acct.get("paddle_env") != PADDLE_ENV:
+        return False  # V149 ID sandbox non bloccano checkout live
     return bool(acct.get("paddle_subscription_id")) and str(
         acct.get("paddle_status") or "") in {
             "active", "trialing", "past_due", "paused"}
@@ -5694,10 +5708,12 @@ def create_paddle_checkout(identity: str, plan_wanted: str,
         pending = acct.get("paddle_checkout_pending")
         now = time.time()
         if isinstance(pending, dict) and _safe_float(
-                pending.get("at")) > now - 900:
+                pending.get("at")) > now - 3600:
             return 409, {"ok": False, "code": "checkout_pending",
-                         "error": ("Checkout gia' aperto: completalo "
-                                   "o chiudilo e riprova.")}
+                         "error": ("Checkout gia' aperto o pagamento in "
+                                   "attivazione: aspetta un minuto e "
+                                   "ricarica, oppure chiudi il checkout "
+                                   "e riprova.")}
         token = uuid.uuid4().hex
         acct["paddle_checkout_pending"] = {
             "plan": plan_wanted, "at": now, "token": token,
@@ -5790,9 +5806,33 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
         sub_id = str(obj.get("subscription_id") or "")
         if str(obj.get("id") or "").startswith("sub_"):
             sub_id = str(obj.get("id") or "")
-        if customer_id and _PADDLE_ID_RE.fullmatch(customer_id):
+        _stored_sub = str(acct.get("paddle_subscription_id") or "")
+        if (stale and sub_id and _stored_sub and sub_id != _stored_sub
+                and event_type.startswith("subscription.")):
+            # Cancellazione vecchia di una subscription precedente:
+            # non deve downgradare il nuovo abbonamento.
+            processed[event_id] = time.time()
+            data["_paddle_processed_events"] = processed
+            _save_accounts(data, strict=True)
+            return {"ok": True, "account_found": True, "stale": True}
+        if stale and not (event_type in {
+                "transaction.completed", "transaction.paid"}):
+            # V149 fuori ordine: subscription/adjustment vecchi
+            # non mutano piano/stato/ID correnti.
+            processed[event_id] = time.time()
+            data["_paddle_processed_events"] = processed
+            _save_accounts(data, strict=True)
+            return {"ok": True, "account_found": True, "stale": True}
+        _stored_active = bool(_stored_sub and str(
+            acct.get("paddle_status") or "") in {
+            "active", "trialing", "past_due", "paused"}
+            and _safe_float(acct.get("paddle_paid_until")) > time.time())
+        if customer_id and _PADDLE_ID_RE.fullmatch(customer_id) \
+                and not (_stored_active and sub_id
+                         and sub_id != _stored_sub):
             acct["paddle_customer_id"] = customer_id
-        if sub_id and _PADDLE_ID_RE.fullmatch(sub_id):
+        if sub_id and _PADDLE_ID_RE.fullmatch(sub_id) \
+                and not (_stored_active and sub_id != _stored_sub):
             acct["paddle_subscription_id"] = sub_id
         acct["paddle_env"] = PADDLE_ENV
         plan = _paddle_items_plan(obj) or str(
@@ -5813,7 +5853,10 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
         email = str(acct.get("email") or "")
 
         if event_type.startswith("subscription."):
-            if stale and event_type != "subscription.canceled":
+            if stale:
+                # V149: anche un canceled vecchio (fuori ordine,
+                # occurred prima dell'ultimo pagamento) non deve
+                # downgradare un abbonamento poi pagato/rinnovato.
                 pass
             elif status in {"active", "trialing"} or event_type in {
                     "subscription.activated", "subscription.resumed",
@@ -5823,14 +5866,14 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
                 # concede il ciclo. Trial senza carta non venduto:
                 # trialing concede solo fino a fine periodo noto.
                 paid_until = _safe_float(acct.get("paddle_paid_until"))
-                if status == "trialing" and end > time.time():
-                    _paddle_grant(acct, plan, end, status="trialing")
-                elif paid_until > time.time() and plan in {
+                if paid_until > time.time() and plan in {
                         "creator", "pro"}:
                     _paddle_grant(acct, plan, max(end, paid_until),
                                   status="active")
                 else:
-                    acct["paddle_status"] = status or "active"
+                    # V149 attiva/trialing senza pagamento: mai
+                    # piano gratis, mai blocco checkout per sempre.
+                    acct["paddle_status"] = "incomplete"
                     acct["paddle_plan"] = plan
                     if end:
                         acct["paddle_current_period_end"] = int(end)
@@ -5896,23 +5939,43 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
             # Prezzi EUR IVA inclusa 12/24. Valuta diversa da EUR
             # puo' essere conversione Paddle: accetta solo se il
             # price ID e' quello configurato (plan noto da items).
+            _origin = str(obj.get("origin") or "")
             amount_ok = bool(plan in {"creator", "pro"} and (
-                currency != "EUR" or total == expected
-                or (0 < total <= expected
-                    and str(obj.get("origin") or "") in {
-                        "subscription_update",
-                        "subscription_recurring"})))
+                (currency == "EUR" and total == expected)
+                or (currency != "EUR" and total >= expected // 2)
+                or (currency == "EUR" and 0 < total <= expected
+                    and _origin == "subscription_update")))
             if event_type in {"transaction.completed",
                               "transaction.paid"} and status in {
                                   "completed", "paid"}:
                 # Piano solo da price ID configurato negli items:
                 # custom_data da solo non basta a concedere un piano.
-                if _paddle_items_plan(obj) not in {"creator", "pro"}:
-                    return {"ok": False, "account_found": True,
+                if _paddle_items_plan(obj) not in {"creator", "pro"} \
+                        or not amount_ok:
+                    # V149 mismatch definitivo: ack + alert, niente
+                    # retry Paddle per giorni senza piano ne' avviso.
+                    record = {"kind": "payment_failed", "name": name,
+                              "email": email, "plan": plan,
+                              "detail": "Paddle: importo/price non "
+                                        "coerente, piano non attivato"}
+                    processed[event_id] = time.time()
+                    data["_paddle_processed_events"] = processed
+                    _save_accounts(data, strict=True)
+                    try:
+                        record_event(record["kind"], name=name,
+                                     email=email, plan=plan,
+                                     detail=record["detail"])
+                    except Exception:
+                        pass
+                    return {"ok": True, "account_found": True,
                             "price_mismatch": True}
-                if not amount_ok:
-                    return {"ok": False, "account_found": True,
-                            "price_mismatch": True}
+                if stale and not (end > time.time() and end >=
+                        _safe_float(acct.get("paddle_paid_until"))):
+                    processed[event_id] = time.time()
+                    data["_paddle_processed_events"] = processed
+                    _save_accounts(data, strict=True)
+                    return {"ok": True, "account_found": True,
+                            "stale": True}
                 cycle_end = end or (
                     _safe_float(acct.get("paddle_current_period_end"))
                     if _safe_float(
@@ -5920,8 +5983,13 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
                     > time.time() else time.time() + 32 * 86400)
                 was_paid = txn_id in (
                     acct.get("paddle_paid_transaction_ids") or [])
+                # V149 proration update: cambio piano senza reset
+                # allowance (niente crediti freschi per pochi cent).
                 _paddle_grant(acct, plan, cycle_end,
-                              cycle_key=txn_id, status="active")
+                              cycle_key=("" if _origin ==
+                                         "subscription_update"
+                                         else txn_id),
+                              status="active")
                 acct.pop("paddle_checkout_pending", None)
                 if not was_paid:
                     record = {"kind": "payment", "name": name,
@@ -17063,8 +17131,8 @@ per preparare le uscite. Collegamento e pubblicazione
 automatica YouTube non sono inclusi in Creator.</li>
 <li><b>Pro</b> €24 al mese IVA inclusa: fino a 900 minuti di video per
 periodo di abbonamento (900 crediti), massimo 40 clip per video e
-massimo 120 clip per periodo di abbonamento, 4K quando il video sorgente lo
-consente, pubblicazione automatica su YouTube senza limite
+massimo 120 clip per periodo di abbonamento, qualità 1080p,
+pubblicazione automatica su YouTube senza limite
 dedicato, entro tetti clip e quota giornaliera condivisa.</li>
 </ul>
 <p>Per i piani a pagamento crediti e tetti clip valgono per
@@ -18072,7 +18140,7 @@ INDEX_HTML = (
     "\n"
     "<section class=\"block\" id=\"piani\" tabindex=\"-1\" aria-labelledby=\"piani-title\">\n"
     "<h2 id=\"piani-title\">Piani</h2>\n"
-    "<div class=\"plans3\"><div class=\"plan free\"><h3>Free</h3><div class=\"price\">€0</div><div class=\"plan-numbers\"><div><b>60</b><span>minuti di video<br>gratis max al mese</span></div><div><b>10</b><span>MASSIMO clip<br>al mese</span></div></div><ul class=\"feat\"><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Massimo <b>8 clip</b> per video</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Qualità <b>1080p</b>, niente watermark</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> ZIP con tutte le clip</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Calendario per preparare le uscite</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> <b>5 pubblicazioni</b> YouTube di prova</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Progetti salvati · <b>7 giorni</b></li></ul><a class=\"btn\" href=\"#studio\">Inizia gratis</a></div><div class=\"plan creator\"><h3>Creator</h3><div class=\"price\">€12<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>300</b><span>minuti di video<br>max per periodo</span></div><div><b>45</b><span>MASSIMO clip<br>per periodo</span></div></div><ul class=\"feat\"><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Massimo <b>30 clip</b> per video</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Qualità <b>1080p</b>, niente watermark</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> ZIP con tutte le clip</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Calendario per preparare le uscite</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Pubblicazione automatica YouTube</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Progetti salvati · <b>30 giorni</b></li></ul><button class=\"btn primary\" type=\"button\" data-wait=\"creator\" data-buy=\"creator\">Entra in lista d'attesa</button></div><div class=\"plan pro\"><span class=\"tag\">PIÙ COMPLETO</span><h3>Pro</h3><div class=\"price\">€24<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>900</b><span>minuti di video<br>max per periodo</span></div><div><b>120</b><span>MASSIMO clip<br>per periodo</span></div></div><ul class=\"feat\"><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Massimo <b>40 clip</b> per video</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Qualità <b>4K</b> se il video è 4K, niente watermark</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> ZIP con tutte le clip</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Calendario per preparare le uscite</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Pubblica da solo su YouTube senza limite, data e ora scelte da te</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Progetti salvati · <b>90 giorni</b></li></ul><button class=\"btn primary\" type=\"button\" data-wait=\"pro\" data-buy=\"pro\">Entra in lista d'attesa</button></div></div>\n"
+    "<div class=\"plans3\"><div class=\"plan free\"><h3>Free</h3><div class=\"price\">€0</div><div class=\"plan-numbers\"><div><b>60</b><span>minuti di video<br>gratis max al mese</span></div><div><b>10</b><span>MASSIMO clip<br>al mese</span></div></div><ul class=\"feat\"><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Massimo <b>8 clip</b> per video</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Qualità <b>1080p</b>, niente watermark</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> ZIP con tutte le clip</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Calendario per preparare le uscite</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> <b>5 pubblicazioni</b> YouTube di prova</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Progetti salvati · <b>7 giorni</b></li></ul><a class=\"btn\" href=\"#studio\">Inizia gratis</a></div><div class=\"plan creator\"><h3>Creator</h3><div class=\"price\">€12<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>300</b><span>minuti di video<br>max per periodo</span></div><div><b>45</b><span>MASSIMO clip<br>per periodo</span></div></div><ul class=\"feat\"><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Massimo <b>30 clip</b> per video</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Qualità <b>1080p</b>, niente watermark</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> ZIP con tutte le clip</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Calendario per preparare le uscite</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Pubblicazione automatica YouTube</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Progetti salvati · <b>30 giorni</b></li></ul><button class=\"btn primary\" type=\"button\" data-wait=\"creator\" data-buy=\"creator\">Entra in lista d'attesa</button></div><div class=\"plan pro\"><span class=\"tag\">PIÙ COMPLETO</span><h3>Pro</h3><div class=\"price\">€24<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>900</b><span>minuti di video<br>max per periodo</span></div><div><b>120</b><span>MASSIMO clip<br>per periodo</span></div></div><ul class=\"feat\"><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Massimo <b>40 clip</b> per video</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Qualità <b>1080p</b> piena, niente watermark</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> ZIP con tutte le clip</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Calendario per preparare le uscite</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Pubblica da solo su YouTube senza limite, data e ora scelte da te</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Progetti salvati · <b>90 giorni</b></li></ul><button class=\"btn primary\" type=\"button\" data-wait=\"pro\" data-buy=\"pro\">Entra in lista d'attesa</button></div></div>\n"
     "<p class=\"lead\" style=\"text-align:center;font-size:14px;margin-top:18px\">Le clip sono un massimo, non garantite: dipendono dai momenti forti del video. 1 credito = 1 minuto arrotondato per eccesso, minimo 3 crediti per video anche se dura meno di 3 minuti: i minuti dei piani sono il massimo con video lunghi. Creator e Pro hanno coda prioritaria e titoli dalla frase vera. La pubblicazione YouTube Pro è soggetta a quota giornaliera condivisa della piattaforma: fino a circa le programmazioni indicate nel calendario, senza garanzia.</p>\n"
     "<label class=\"checkout-consent\" id=\"checkoutconsentwrap\" style=\"display:none\"><input type=\"checkbox\" id=\"checkoutconsent\" aria-describedby=\"billingmsg\"> <span>Accetto i <a href=\"/termini\">Termini di servizio</a> e la <a href=\"/privacy\">Privacy</a> e chiedo l'erogazione immediata del servizio digitale, consapevole che il diritto di recesso si perde per la parte gia' erogata. Prezzo IVA inclusa, rinnovo mensile automatico, cancellabile quando vuoi.</span></label>\n"
     "<div class=\"cal-msg\" id=\"billingmsg\" role=\"status\" aria-live=\"polite\" style=\"text-align:center;margin-top:22px\"></div><p class=\"lead\" style=\"text-align:center;font-size:14px\">Prezzi IVA inclusa. Abbonamento mensile con rinnovo automatico, cancellabile quando vuoi dal tuo account. Crediti e clip dei piani a pagamento valgono per periodo di abbonamento, non per mese di calendario. <a href=\"/termini\">Termini</a> · <a href=\"/privacy\">Privacy</a></p><p class=\"lead\" id=\"waitlead\" style=\"margin-top:22px;display:none\">Pagamenti in arrivo. Lascia l'email con il tuo consenso: la salviamo solo per avvisarti al lancio.</p>\n"
@@ -18105,7 +18173,7 @@ INDEX_HTML = (
     " <div class=\"box\"><h2 id=\"upsell-title\">Non fermarti qui</h2>\n"
     " <p id=\"upsell-text\"></p>\n"
         " <p><b>Creator €12/mese IVA inclusa</b>: fino a 300 minuti per periodo di abbonamento, massimo 45 clip per periodo, massimo 30 clip per video, ZIP, calendario.<br>\n"
-    " <b>Pro €24/mese IVA inclusa</b>: fino a 900 minuti per periodo di abbonamento, massimo 120 clip per periodo, massimo 40 clip per video, pubblicazione automatica YouTube, 4K.</p>\n"
+    " <b>Pro €24/mese IVA inclusa</b>: fino a 900 minuti per periodo di abbonamento, massimo 120 clip per periodo, massimo 40 clip per video, pubblicazione automatica YouTube.</p>\n"
     " <p class=\"meta\" id=\"upsell-note\">Pagamenti in arrivo. Entra in lista d'attesa.</p>\n"
     " <div class=\"cal-actions\"><a class=\"btn primary\" href=\"#piani\" id=\"upsell-go\">Vedi i piani</a>\n"
     " <button class=\"btn\" type=\"button\" id=\"upsell-close\">Chiudi</button></div></div>\n"
@@ -18197,9 +18265,9 @@ INDEX_HTML = (
     "function finishBtn(){window._cfUploading=false;setStudioInputs(false);const a=window._account;if(!a||(!a.owner&&!a.logged_in)){$(\"go\").disabled=true;$(\"go\").textContent=a?\"Accedi con Google per iniziare\":\"Carico…\";if((!a||window.__cfSessionClearPending)&&typeof window.loadAccount===\"function\")window.loadAccount();return}$(\"go\").disabled=false;$(\"go\").textContent=\"Crea le clip\";if(typeof window.loadAccount===\"function\")window.loadAccount();else if(typeof updateEstimate===\"function\")updateEstimate()}\n"
     "async function poll(id,gen){if(id!==currentJob||gen!==pollGen)return;if(window.__cfPollBusyGen===gen)return;window.__cfPollBusyGen=gen;const alive=()=>id===currentJob&&gen===pollGen;try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+id,{cache:\"no-store\"},15000),r=_fr.r,d=_fr.d||{};\n"
     "if(!alive())return;\n"
-    "if(r.status===404){stopPolling();finishBtn();\n"
-    "st(\"Questo progetto non è più disponibile. Puoi crearne uno nuovo qui sopra.\",\"err\");return}\n"
-    "if(r.status===401){stopPolling();finishBtn();st(\"Sessione scaduta: accedi di nuovo con Google. Il progetto resta in Progetti precedenti.\",\"err\");if(window.loadAccount)loadAccount();return}\n"
+    "if(r.status===404){pollFails++;if(pollFails<10){st(\"Server in riavvio o aggiornamento: ricontrollo il progetto… (\"+pollFails+\"/10)\");return}stopPolling();finishBtn();\n"
+    "st(\"❌ Il server si è riavviato e questo progetto è andato perso (sul server gratuito i lavori in corso non sopravvivono a un riavvio). Ricarica il video qui sopra per rifarlo: se ti erano stati scalati crediti per questo lavoro, controlla il saldo in alto.\",\"err\");if(window.loadMyJobs)loadMyJobs();return}\n"
+    "if(r.status===401){stopPolling();finishBtn();st(\"Sessione scaduta: accedi di nuovo con Google e controlla Progetti precedenti.\",\"err\");if(window.loadAccount)loadAccount();return}\n"
     "if(!r.ok&&r.status<500&&r.status!==408&&r.status!==429){stopPolling();finishBtn();st(\"❌ \"+(d.error||\"Progetto non disponibile.\")+\" Ricarica la pagina o crea un nuovo progetto.\",\"err\");return}\n"
     "if(!r.ok||!d.ok)throw Error(d.error||(\"HTTP \"+r.status));\n"
     "pollFails=0;const j=d.job,el=Math.round((Date.now()-started)/1000);prog(j.progress);paintPhases(j);\n"
@@ -18210,7 +18278,7 @@ INDEX_HTML = (
     "if(window.loadMyJobs)loadMyJobs();window.__cfScroll($(\"results-head\"));return}\n"
     "if(j.status===\"error\"){stopPolling();finishBtn();st(\"❌ \"+(j.error||j.message),\"err\");return}\n"
     "st(\"\"+j.message+\" · \"+j.progress+\"% · tempo trascorso \"+fmt(el)+(j.eta_seconds?(\" · circa \"+fmt(j.eta_seconds)+\" rimasti\"):\"\")+\"\\nPuoi lasciare la pagina aperta: le clip pronte compaiono qui sotto e puoi scaricarle subito.\")}\n"
-    "catch(e){if(!alive())return;pollFails++;if(pollFails>=40){stopPolling();finishBtn();st(\"Connessione persa da troppo tempo. Ricarica la pagina: il progetto resta in Progetti precedenti.\",\"err\");return}st(\"Connessione momentaneamente persa. Riprovo automaticamente… (\"+pollFails+\"/40)\")}finally{if(window.__cfPollBusyGen===gen)window.__cfPollBusyGen=0}}\n"
+    "catch(e){if(!alive())return;pollFails++;if(pollFails>=40){stopPolling();finishBtn();st(\"Connessione persa da troppo tempo. Ricarica la pagina e controlla Progetti precedenti: se il server si è riavviato, il lavoro potrebbe essere andato perso e va ricaricato il video.\",\"err\");return}st(\"Connessione momentaneamente persa. Riprovo automaticamente… (\"+pollFails+\"/40)\")}finally{if(window.__cfPollBusyGen===gen)window.__cfPollBusyGen=0}}\n"
     "function startPolling(id,createdAt){stopPolling();const gen=pollGen;currentJob=id;started=createdAt||Date.now();pollFails=0;\n"
     "timer=setInterval(()=>poll(id,gen),3000);poll(id,gen)}\n"
     "// V117 wakeLock schermo durante upload+finish: schermo spento sospendeva fetch/XHR. Rilasciato a fine/errore/annullo, riacquisito al ritorno visibile.\n"
@@ -18501,11 +18569,11 @@ INDEX_HTML = (
     "    if(_target)return _bad(\"cdate\"+_i,\"Data e ora troppo vicine, gia' passate o inesistenti (ora italiana Europe/Rome) per \\\"\"+(e.title||e.filename)+\"\\\": scegli un momento nel futuro.\");\n"
     "    }"
     "   if(_ms!==null&&calExpiresAt&&_ms>calExpiresAt*1000){if(_target)return _bad(\"cdate\"+_i,\"Data e ora oltre la scadenza del progetto per \\\"\"+(e.title||e.filename)+\"\\\": scegli un momento entro la scadenza.\");}}\n"
-    "  if(!(e.title||\"\").trim())return _bad(\"ct\"+_i,\"Titolo vuoto per una clip: scrivilo e riprova.\")}\n"
+    "  if(_target&&!(e.title||\"\").trim())return _bad(\"ct\"+_i,\"Titolo vuoto per una clip: scrivilo e riprova.\")}\n"
     "if(deselected.length||deselectedExpiry.length){calRender();calError((deselected.length?\"Clip con data passata non programmate: \"+deselected.join(\", \")+\". Scegli una data futura e premi Programma subito. \":\"\")+(deselectedExpiry.length?\"Clip oltre la scadenza del progetto non programmate: \"+deselectedExpiry.join(\", \")+\". Scegli una data entro la scadenza (\"+calMaxDate.split(\"-\").reverse().join(\"/\")+\") e premi Programma subito.\":\"\"))}\n"
     "// V68 snapshot fissato ora: job, payload e chiavi modificate. La coda\n"
     "// seriale impedisce che una risposta vecchia vinca su una nuova.\n"
-    "const payload=calPlan.map(e=>({filename:e.filename,date:e.date,time:e.time,title:e.title,hashtags:e.hashtags,description:e.description,selected:true}));\n"
+    "const payload=calPlan.map(e=>({filename:e.filename,date:e.date,time:e.time,title:e.title,hashtags:e.hashtags,description:e.description,selected:onlySet?isTarget(e):e.selected===true}));\n"
     "const modifiedKeys=Object.keys(modified);(onlySet||[]).forEach(fn=>{if(modifiedKeys.indexOf(fn)<0)modifiedKeys.push(fn)});\n"
     "const entrySig={};payload.forEach(e=>entrySig[e.filename]=JSON.stringify(e));\n"
     "const snap={jobId:jobId,payload:payload,modifiedKeys:modifiedKeys,entrySig:entrySig,seq:++calSaveSeq,deselected:deselected,deselectedExpiry:deselectedExpiry,version:calVersion};\n"
@@ -18538,7 +18606,7 @@ INDEX_HTML = (
     " if(!stale){\n"
     "  const mod=window.__cfCalModified||{};\n"
     "  let _synced=false;snap.modifiedKeys.forEach(fn=>{const cur=calPlan.find(e=>e.filename===fn);\n"
-    "   const curSig=cur?JSON.stringify({filename:cur.filename,date:cur.date,time:cur.time,title:cur.title,hashtags:cur.hashtags,description:cur.description,selected:cur.selected===true}):null;\n"
+    "   const curSig=cur?JSON.stringify({filename:cur.filename,date:cur.date,time:cur.time,title:cur.title,hashtags:cur.hashtags,description:cur.description,selected:JSON.parse(snap.entrySig[fn]).selected}):null;\n"
     "   if(curSig===null||curSig===snap.entrySig[fn]){delete mod[fn];const _srv=(d.schedule||[]).find(x=>x.filename===fn);if(cur&&_srv){[\"date\",\"time\",\"title\",\"hashtags\",\"description\",\"selected\"].forEach(k=>{if(cur[k]!==_srv[k]){cur[k]=_srv[k];_synced=true}})}}});if(_synced)calRender();\n"
     "  window.__cfCalModified=mod;window.__cfCalDirty=Object.keys(mod).length>0;\n"
     "  const serverDeselected=Array.isArray(d.deselected_past)?d.deselected_past:[];\n"
@@ -18556,7 +18624,9 @@ INDEX_HTML = (
     "if((s.youtube_status||\"\")!==(e.youtube_status||\"\")){e.youtube_status=s.youtube_status||\"\";changed=true}\n"
     "const sc=JSON.stringify(s.youtube_claim||null),ec=JSON.stringify(e.youtube_claim||null);\n"
     "if(sc!==ec){e.youtube_claim=s.youtube_claim||null;changed=true}\n"
-    "if(!!s.published!==!!e.published){e.published=!!s.published;changed=true}});\n"
+    "if(!!s.published!==!!e.published){e.published=!!s.published;changed=true}\n"
+    "if((s.free_reservation_id||\"\")!==(e.free_reservation_id||\"\")){e.free_reservation_id=s.free_reservation_id||\"\";changed=true}\n"
+    "if(!((window.__cfCalModified||{})[e.filename])&&!!s.selected!==!!e.selected){e.selected=!!s.selected;changed=true}});\n"
     "if(changed){calRender()}\n"
     "return changed}\n"
     "async function calRefresh(){if(!calJob)return false;\n"
@@ -18619,6 +18689,8 @@ INDEX_HTML = (
     "calMerge(mergedServer&&mergedServer.length?mergedServer:null,false);\n"
     "calRender();\n"
     "let needSave=willAuto||modKeys.length>0;\n"
+    "// V149 Free senza calendario: niente autosave (402+upsell spontanea).\n"
+    "const _aCal=window._account;if(needSave&&_aCal&&!_aCal.owner&&_aCal.plan==='free'&&!calPlan.some(e=>e.free_reservation_id||e.youtube_claim||e.youtube_id))needSave=false;\n"
     "if(!needSave&&calPlan.some(e=>!e.youtube_id&&!e.youtube_claim)){const _past=calPlan.some(e=>{if(e.youtube_id||e.youtube_claim)return false;const ms=calRomeWallMs(e.date,e.time);return ms===null||ms<=Date.now()+120000});if(_past)needSave=true}\n"
     "if(needSave)await calSave(true,null,true);\n"
     "calPollPublish();\n"
@@ -18780,6 +18852,7 @@ INDEX_HTML = (
     "else if(msg&&a.can_checkout===false&&a.logged_in&&!a.owner&&!(a.subscription&&(a.subscription.active||a.subscription.suspended))){window.__cfSetText(msg,\"Pagamenti momentaneamente sospesi: nessun addebito possibile ora. Riprova tra poco; il piano Free resta attivo.\")}else if(msg&&!msg.textContent)window.__cfSetText(msg,a.billing_mode===\"sandbox\"?\"Pagamenti Paddle in modalità sandbox: nessun soldo vero.\":\"Pagamento con Paddle: fattura, ricevuta e IVA gestite da Paddle. Prezzo IVA inclusa. Rinnovo mensile, cancelli quando vuoi.\")}\n"
     "else if(a){if(wl)wl.style.display=\"\";if(wf)wf.style.display=\"\"}}\n"
     "billingSync();\n"
+    "if(new URLSearchParams(location.search).has(\"_ptxn\")){(async()=>{try{const _r=await fetch(\"/api/billing/paddle-config\",{cache:\"no-store\"});const _d=await _r.json();if(!_d.client_token)return;if(!window.Paddle){await new Promise((res,rej)=>{const sc=document.createElement(\"script\");sc.src=\"https://cdn.paddle.com/paddle/v2/paddle.js\";sc.onload=res;sc.onerror=rej;document.head.appendChild(sc)})}if(_d.env===\"sandbox\")window.Paddle.Environment.set(\"sandbox\");if(!window.Paddle.Initialized)window.Paddle.Initialize({token:_d.client_token})}catch(e){const _m=$(\"billingmsg\");if(_m)_m.textContent=\"Link di pagamento non aperto: ricarica la pagina o scrivici.\"}})()}\n"
     "document.querySelectorAll(\"[data-wait]\").forEach(b=>b.onclick=async()=>{if(window._billingBusy)return;const a=window._account;\n"
     "if(a&&a.billing_enabled){\n"
     " if(a.owner)return;\n"
@@ -18792,7 +18865,7 @@ INDEX_HTML = (
     " let _going=false;try{const _fr=await window.__cfFetchJson(endpoint,{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({plan:b.dataset.buy,consent:endpoint===\"/api/billing/checkout\"?true:undefined})},30000),r=_fr.r;\n"
     " const d=_fr.d||{};\n"
     " if(r.ok&&d.url&&endpoint===\"/api/billing/portal\"){_going=true;location.href=d.url;return}\n"
-    " if(r.ok&&d.provider===\"paddle\"&&d.price_id&&d.client_token){_going=true;const _tok=d.checkout_token||\"\";const _unlock=()=>{window._billingBusy=false;document.querySelectorAll(\"[data-buy]\").forEach(x=>x.disabled=false);billingSync()};const _closePending=()=>{if(_tok)fetch(\"/api/billing/checkout-close\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({checkout_token:_tok}),keepalive:true}).catch(()=>{})};try{if(!window.Paddle){await new Promise((res,rej)=>{const sc=document.createElement(\"script\");sc.src=\"https://cdn.paddle.com/paddle/v2/paddle.js\";sc.onload=res;sc.onerror=()=>rej(new Error(\"Paddle non caricato\"));document.head.appendChild(sc)})}if(d.env===\"sandbox\")window.Paddle.Environment.set(\"sandbox\");window.Paddle.Initialize({token:d.client_token,eventCallback:function(ev){if(!ev)return;if(ev.name===\"checkout.completed\"){if(msg)msg.textContent=\"Pagamento ricevuto: attivo il piano appena Paddle conferma…\";let _t=0;const _iv=setInterval(async()=>{_t++;try{await loadAccount();const _a=window._account;if(_a&&(_a.plan===\"creator\"||_a.plan===\"pro\")){clearInterval(_iv);if(msg)msg.textContent=\"Piano \"+_a.plan_name+\" attivo. Crediti aggiornati.\";_unlock();return}}catch(e){}if(_t>=15){clearInterval(_iv);if(msg)msg.textContent=\"Pagamento ricevuto. Se il piano non compare tra un minuto, ricarica la pagina.\";_unlock()}},2000)}else if(ev.name===\"checkout.closed\"){_closePending();if(msg&&msg.textContent.indexOf(\"Pagamento ricevuto\")!==0)msg.textContent=\"Pagamento chiuso. Nessun piano attivato dal browser.\";_unlock()}}});const _opts={items:[{priceId:d.price_id,quantity:1}],customData:d.custom_data||{},settings:{displayMode:\"overlay\",theme:\"light\",locale:\"it\"}};if(d.email)_opts.customer={email:d.email};if(d.success_url)_opts.settings.successUrl=d.success_url;window.Paddle.Checkout.open(_opts);if(msg)msg.textContent=\"Pagamento sicuro Paddle aperto: fattura, ricevuta e IVA gestite da Paddle.\";return}catch(e){_closePending();_going=false;throw e}}\n"
+    " if(r.ok&&d.provider===\"paddle\"&&d.price_id&&d.client_token){_going=true;const _tok=d.checkout_token||\"\";const _unlock=()=>{window._billingBusy=false;document.querySelectorAll(\"[data-buy]\").forEach(x=>x.disabled=false);billingSync()};let _done=false;const _closePending=()=>{if(_done)return;if(_tok)fetch(\"/api/billing/checkout-close\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({checkout_token:_tok}),keepalive:true}).catch(()=>{})};try{if(!window.Paddle){await new Promise((res,rej)=>{const sc=document.createElement(\"script\");sc.src=\"https://cdn.paddle.com/paddle/v2/paddle.js\";sc.onload=res;sc.onerror=()=>rej(new Error(\"Paddle non caricato\"));document.head.appendChild(sc)})}if(d.env===\"sandbox\")window.Paddle.Environment.set(\"sandbox\");const _cb=function(ev){if(!ev)return;if(ev.name===\"checkout.error\"){if(msg)msg.textContent=\"Pagamento non partito: \"+((ev.data&&ev.data.error)||\"controlla e riprova.\")+\" Nessun addebito.\";_unlock()}else if(ev.name===\"checkout.completed\"){_done=true;if(msg)msg.textContent=\"Pagamento ricevuto: attivo il piano appena Paddle conferma…\";let _t=0;const _iv=setInterval(async()=>{_t++;try{await loadAccount();const _a=window._account;if(_a&&(_a.plan===\"creator\"||_a.plan===\"pro\")){clearInterval(_iv);if(msg)msg.textContent=\"Piano \"+_a.plan_name+\" attivo. Crediti aggiornati.\";_unlock();return}}catch(e){}if(_t>=15){clearInterval(_iv);if(msg)msg.textContent=\"Pagamento ricevuto. Se il piano non compare tra un minuto, ricarica la pagina.\";_unlock()}},2000)}else if(ev.name===\"checkout.closed\"){if(!_done)_closePending();if(msg&&msg.textContent.indexOf(\"Pagamento ricevuto\")!==0)msg.textContent=\"Pagamento chiuso. Nessun piano attivato dal browser.\";_unlock()}};if(window.Paddle.Initialized){window.Paddle.Update({eventCallback:_cb})}else{window.Paddle.Initialize({token:d.client_token,eventCallback:_cb})}const _opts={items:[{priceId:d.price_id,quantity:1}],customData:d.custom_data||{},settings:{displayMode:\"overlay\",theme:\"light\",locale:\"it\"}};if(d.email)_opts.customer={email:d.email};if(d.success_url)_opts.settings.successUrl=d.success_url;window.Paddle.Checkout.open(_opts);if(msg)msg.textContent=\"Pagamento sicuro Paddle aperto: fattura, ricevuta e IVA gestite da Paddle.\";return}catch(e){_closePending();_going=false;throw e}}\n"
     " if(msg)msg.textContent=d.error||\"Pagamento non partito. Nessun addebito: riprova.\";window.__cfAnnounce(msg?msg.textContent:\"Pagamento non partito.\",true)}\n"
     " catch(e){if(msg)msg.textContent=\"Pagamento non partito. Nessun addebito: riprova.\";window.__cfAnnounce(\"Pagamento non partito. Nessun addebito: riprova.\",true)}finally{if(!_going){b.disabled=false;window._billingBusy=false;billingSync();if(document.activeElement===document.body)b.focus()}}return}\n"
     " // riabilitazione nel finally qui sopra (V71)\n"
@@ -19019,7 +19092,7 @@ INDEX_HTML = (
     "  if(!stillCurrent()){clearPublishing();\n"
     "   ytFail(\"Hai cambiato progetto: programmazione fermata prima dell'invio. Riapri il progetto e riprova.\")}\n"
     "  var r,d;try{var _fr=await window.__cfFetchJson(\"/api/jobs/\"+job+\"/publish-youtube\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},\n"
-    "   body:JSON.stringify({schedule:plan.map(function(e){return{filename:e.filename,date:e.date,time:e.time,title:e.title,hashtags:e.hashtags,description:e.description,selected:true}}),schedule_version:(typeof calVersion!==\"undefined\"?calVersion:null),filenames:chosen.map(function(e){return e.filename}),\n"
+    "   body:JSON.stringify({schedule:plan.map(function(e){return{filename:e.filename,date:e.date,time:e.time,title:e.title,hashtags:e.hashtags,description:e.description,selected:chosen.some(function(c){return c.filename===e.filename})}}),schedule_version:(typeof calVersion!==\"undefined\"?calVersion:null),filenames:chosen.map(function(e){return e.filename}),\n"
     "    made_for_kids:document.getElementById(\"yt-kids\").checked,category_id:(document.getElementById(\"yt-category\")?document.getElementById(\"yt-category\").value:\"20\")})},30000);r=_fr.r;d=_fr.d||{}}catch(e){if(!(e&&e.__cfTimeout))throw e;var _started=false;try{var _sr=await window.__cfFetchJson(\"/api/jobs/\"+job+\"/schedule\",{cache:\"no-store\"},15000);var _names0=chosen.map(function(x){return x.filename});_started=((_sr.d&&_sr.d.schedule)||[]).some(function(x){var s=String(x.youtube_status||\"\");return _names0.indexOf(x.filename)>=0&&(x.youtube_id||(x.youtube_claim&&(x.youtube_claim.state===\"queued\"||x.youtube_claim.state===\"uploading\"||x.youtube_claim.state===\"ambiguous\"))||s.indexOf(\"in coda\")>=0||s.indexOf(\"in corso\")>=0||s.indexOf(\"verifica\")===0)})}catch(_e){}if(_started){r={ok:true};d={message:\"Programmazione in corso… controllo lo stato.\",filenames:chosen.map(function(x){return x.filename})}}else throw new Error(\"Esito programmazione non confermato (tempo scaduto): controlla lo stato qui sotto prima di riprovare.\")}\n"
     "  // d gia' letto da __cfFetchJson (timeout incluso body)\n"
     "  if(!r.ok&&d.code===\"busy\"&&!_busyRetryJob&&(+d.retry_after||0)<=5){st.textContent=\"Calendario occupato: riprovo tra poco…\";var _retryNames=chosen.map(function(e){return e.filename});setTimeout(function(){if(typeof currentJob===\"undefined\"||currentJob!==job){clearPublishing();st.textContent=\"Hai cambiato progetto: programmazione fermata. Riapri il progetto e riprova.\";if(window.__cfAnnounce)window.__cfAnnounce(st.textContent,true);return}clearPublishing();ytPublish(_retryNames,job).catch(function(){})},Math.max(1000,(+d.retry_after||2)*1000+500));return}\n"
@@ -19645,7 +19718,7 @@ def submit_job(job: "Job", preserve_queue: bool = False) -> bool:
         _JOB_COND.notify()
     _qi = _queue_info(job)
     job.message = (f"In coda: posizione {_qi.get('position', pos)}. "
-                   "Puoi chiudere la pagina: ritrovi tutto in Progetti precedenti.")
+                   "Puoi chiudere la pagina: ritrovi il lavoro in Progetti precedenti, finché il server gratuito non si riavvia.")
     save_job(job)
     return True
 
@@ -28005,6 +28078,11 @@ class _FfmpegFrameCapture:
         frame = None
         try:
             import numpy as _np
+            # V148 raw BGR: niente encode PNG + imdecode per frame.
+            _scale = min(1.0, 800 / max(1, self._w), 800 / max(1, self._h))
+            _ow = max(2, int(round(self._w * _scale)))
+            _oh = max(2, int(round(self._h * _scale)))
+            _vf = f"scale={_ow}:{_oh}"
             _r = _run_bytes(
                 ["ffmpeg", "-nostdin", "-v", "error", "-threads", "1",
                  "-protocol_whitelist", "file,crypto,data",
@@ -28012,9 +28090,8 @@ class _FfmpegFrameCapture:
                  "-max_pixels", "8847360", "-noautorotate",
                  "-ss", f"{max(t, 0.25):.2f}", "-i", self._source,
                  "-map", "0:v:0", "-frames:v", "1",
-                 "-vf", "scale=w=800:h=800:"
-                        "force_original_aspect_ratio=decrease",
-                 "-f", "image2pipe", "-vcodec", "png", "pipe:1"],
+                 "-vf", _vf, "-pix_fmt", "bgr24",
+                 "-f", "rawvideo", "pipe:1"],
                 timeout=25, memory_mb=1024,
                 max_stdout=8 * 1024 * 1024)
             if not (_r.returncode == 0 and _r.stdout) \
@@ -28034,16 +28111,15 @@ class _FfmpegFrameCapture:
                      "-ss", f"{_pre:.2f}", "-i", self._source,
                      "-ss", f"{t - _pre:.2f}",
                      "-map", "0:v:0", "-frames:v", "1",
-                     "-vf", "scale=w=800:h=800:"
-                            "force_original_aspect_ratio=decrease",
-                     "-f", "image2pipe", "-vcodec", "png",
-                     "pipe:1"],
+                     "-vf", _vf, "-pix_fmt", "bgr24",
+                     "-f", "rawvideo", "pipe:1"],
                     timeout=25, memory_mb=1024,
                     max_stdout=8 * 1024 * 1024)
-            if _r.returncode == 0 and _r.stdout:
-                frame = self._cv2.imdecode(
-                    _np.frombuffer(_r.stdout, dtype=_np.uint8),
-                    self._cv2.IMREAD_COLOR)
+            if _r.returncode == 0 and _r.stdout \
+                    and len(_r.stdout) >= _ow * _oh * 3:
+                frame = _np.frombuffer(
+                    _r.stdout[:_ow * _oh * 3], dtype=_np.uint8
+                ).reshape(_oh, _ow, 3).copy()
         except Exception:
             frame = None
         # V106 cache cappata in BYTE: 96 frame 800x800 BGR
@@ -28094,12 +28170,12 @@ def detect_facecam_with_diagnostics(
         # Timestamp: uniformi + intorno ai momenti migliori.
         times: list[float] = []
         if duration > 0:
-            uniform = 24
+            uniform = 16 if FAST_CPU else 24
             times += [duration * (i + 0.5) / uniform for i in range(uniform)]
-            for moment in (moments or [])[:12]:
+            for moment in (moments or [])[:8 if FAST_CPU else 12]:
                 peak = float(moment.get("peak_time", 0) or 0)
                 times += [max(0.0, peak - 2), min(duration, peak + 3)]
-            times = sorted({round(t, 2) for t in times if 0 <= t < duration})[:56]
+            times = sorted({round(t, 2) for t in times if 0 <= t < duration})[:40 if FAST_CPU else 56]
         if not times:
             times = [0.0]
         diag["frames_requested"] = len(times)
@@ -28107,7 +28183,7 @@ def detect_facecam_with_diagnostics(
         # V64 deadline totale scan: su frame patologici (rumore/
         # strobo) Haar puo' macinare minuti; oltre, si usa cio'
         # che si e' trovato o fallback blur, mai job appeso.
-        _scan_deadline = time.time() + 600
+        _scan_deadline = time.time() + (300 if FAST_CPU else 600)
         overlay_frames: list[Any] = []
         _cap_w = capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0
         _cap_h = capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0
@@ -28842,7 +28918,7 @@ def detect_facecams_for_moments(
         "regime_samples": 0, "regime_cancelled": 0,
         "reasons": {}}
     if budget_s is None:
-        budget_s = _env_int("FACECAM_SEGMENT_BUDGET_S", 90, 0, 300)
+        budget_s = _env_int("FACECAM_SEGMENT_BUDGET_S", 45 if FAST_CPU else 90, 0, 300)
     if n == 0 or budget_s <= 0:
         diag["enabled"] = bool(budget_s > 0)
         return boxes, diag
@@ -29880,7 +29956,10 @@ def _streamer_overlay_geometry(native_w, native_h, display_native_w,
         cap = _native * 3.0 * _out_scale
         floor = min(width * 0.54, _native * 3.4 * _out_scale)
     else:
-        desired = width * 0.537
+        # V149 cam gia' grande/nitida: card piu' grande (fino
+        # 0,64 larghezza), niente riduzione a 578 se nativo abbonda.
+        desired = width * (0.64 if _native >= 700 * _out_scale
+                           else 0.537)
         cap = _native * 3.35 * _out_scale
         floor = min(width * 0.50, _native * 3.6 * _out_scale)
     card_w = int(min(width * 0.64, max(floor, min(desired, cap))))
@@ -29916,6 +29995,10 @@ def _webcam_enhance_chain(label: str, native_w: float,
         return (f"[{label}]hqdn3d=0.7:0.7:1.0:1.0,"
                 f"scale={card_w}:{card_h}:flags=lanczos+accurate_rnd,"
                 "cas=0.20,unsharp=3:3:0.06:3:3:0.0")
+    if upscale <= 1.0:
+        # V149 cam grande nitida: solo lanczos, niente trattamento.
+        return (f"[{label}]scale={card_w}:{card_h}"
+                ":flags=lanczos+accurate_rnd")
     if upscale <= 1.6:
         return (f"[{label}]hqdn3d=0.6:0.6:0.9:0.9,"
                 f"scale={card_w}:{card_h}:flags=lanczos+accurate_rnd,"
@@ -29975,7 +30058,7 @@ def layout_filter(
 ) -> str:
     top_h = round(height * 0.315)
     bot_h = height - top_h
-    sc = ":flags=lanczos"
+    sc = ":flags=bicubic" if FAST_CPU else ":flags=lanczos"
     if layout == "split" and facecam and source_w and source_h \
             and source_w < source_h:
         # V55 sorgente verticale: niente split distruttivo, video
@@ -30087,6 +30170,24 @@ def layout_filter(
             crop_h = min(1.0, float(overlay["h"]))
             tx = min(max(float(overlay["x"]), 0.0), 1.0 - crop_w)
             ty = min(max(float(overlay["y"]), 0.0), 1.0 - crop_h)
+        if has_overlay and float(overlay["x"]) <= fcx <= \
+                float(overlay["x"]) + float(overlay["w"]) and \
+                float(overlay["y"]) <= fcy <= \
+                float(overlay["y"]) + float(overlay["h"]):
+            # V149 crop card contenuto nell'overlay (+18% max):
+            # volto largo non sfonda nel gameplay duplicato.
+            crop_w = min(crop_w, float(overlay["w"]) * 1.18)
+            crop_h = min(crop_h, float(overlay["h"]) * 1.18)
+            tx = min(max(tx, float(overlay["x"])
+                         - crop_w * 0.18),
+                     float(overlay["x"]) + float(overlay["w"])
+                     - crop_w * 0.82)
+            ty = min(max(ty, float(overlay["y"])
+                         - crop_h * 0.18),
+                     float(overlay["y"]) + float(overlay["h"])
+                     - crop_h * 0.82)
+            tx = min(max(tx, 0.0), 1.0 - crop_w)
+            ty = min(max(ty, 0.0), 1.0 - crop_h)
         # V135 (clip reale Jack): il cap 1,55x produceva un
         # francobollo circa 178px in una fascia vuota. Card
         # professionale adattiva: circa 67-80% larghezza,
@@ -30259,9 +30360,10 @@ def layout_filter(
             f"geq=lum='{_mask_expr}',"
             "loop=loop=-1:size=1,setpts=N/FRAME_RATE/TB[cardmask];"
             "[cardmain][cardmask]alphamerge[cardv];"
-            "[cardshadowsrc]format=rgba,"
+            "[cardshadowsrc]format=rgba,trim=end_frame=1,"
             "colorchannelmixer=rr=0:gg=0:bb=0:aa=0.45,"
-            "boxblur=14:3[cardshadow];"
+            "boxblur=14:3,loop=loop=-1:size=1,"
+            "setpts=N/FRAME_RATE/TB[cardshadow];"
             f"[gamev][cardshadow]overlay={_card_x + 7}:{_card_y + 10}[withshadow];"
             f"[withshadow][cardv]overlay={_card_x}:{_card_y},setsar=1[base]"
           )
@@ -30307,7 +30409,7 @@ def layout_filter(
                 ",setsar=1[base]",
                 ",setsar=1[splitbase];"
                 f"[fullin]crop=w=iw*{_fc_crop_w:.4f}:h=ih*{_fc_crop_h:.4f}:x=iw*{_fc_tx:.4f}:y=ih*{_fc_ty:.4f},"
-                f"scale={width}:{height}:force_original_aspect_ratio=increase{sc},"
+                f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
                 f"crop={width}:{height},setsar=1[fullv];"
                 f"[splitbase][fullv]overlay=0:0:enable='{_enable}',setsar=1[base]",
                 1)
@@ -30422,7 +30524,7 @@ def make_poster(clip_path: Path, poster_path: Path,
          "-protocol_whitelist", "file,crypto,data", "-format_whitelist", _FF_FORMATS,
          "-max_pixels", "8847360",
          "-ss", str(max(0.0, at_seconds)), "-i", str(clip_path),
-         "-frames:v", "1", "-vf", "scale=720:1280:flags=lanczos", "-q:v", "3",
+         "-frames:v", "1", "-vf", ("scale=540:960:flags=bicubic" if FAST_CPU else "scale=720:1280:flags=lanczos"), "-q:v", "4" if FAST_CPU else "3",
          "-map_metadata", "-1",
          "-f", "image2", str(tmp_path)],
         timeout=_poster_timeout,
@@ -30582,6 +30684,31 @@ def _trimmed_rms_gain(raw: bytes, rate: int = 16000,
         frames = len(raw) // (2 * channels)
         if frames < rate // 2 or rate <= 0 or channels <= 0:
             return None
+        # V148 numpy: stesso calcolo, niente loop per campione.
+        try:
+            import numpy as _np
+            _a = _np.frombuffer(raw[:frames * 2 * channels],
+                                dtype="<i2").astype(_np.float64)
+            _a = _a.reshape(frames, channels)
+            _a -= _a.mean(axis=0, keepdims=True)
+            _win = max(1, rate // 4)
+            _nb = frames // _win
+            if _nb >= 4:
+                _b = _a[:_nb * _win].reshape(_nb, _win, channels)
+                _buckets = (_np.sqrt((_b * _b).mean(axis=(1, 2)))
+                            / 32768.0).tolist()
+                _mono = _b.sum(axis=2)
+                _sign = _np.sign(_mono)
+                _cross = ((_sign[:, 1:] * _sign[:, :-1]) < 0).sum(axis=1)
+                _zcr = (_cross / _win).tolist()
+                _rms = _robust_active_rms(_buckets, _zcr)
+                if math.isfinite(_rms) and _rms > 1e-5:
+                    _gdb = max(-6.0, min(21.0, -18.0
+                                          - 20.0 * math.log10(_rms)))
+                    return round(10 ** (_gdb / 20.0), 3)
+                return None
+        except Exception:
+            pass
         samples = array.array("h")
         samples.frombytes(raw[:frames * 2 * channels])
         means = []
@@ -30664,11 +30791,30 @@ def _antiphase_pan_filter(raw: bytes, rate: int = 16000,
     frames = len(raw) // 4
     if frames < rate // 2 or rate <= 0:
         return ""
-    samples = array.array("h")
-    samples.frombytes(raw[:frames * 4])
     win = max(1, rate // 2)
     windows: list[tuple[float, float, float]] = []  # corr, rms_min, rms_max
-    for s in range(0, frames, win):
+    try:
+        import numpy as _np
+        _a = _np.frombuffer(raw[:frames * 4], dtype="<i2").astype(_np.float64)
+        _a = _a.reshape(frames, 2)
+        _nb = frames // win
+        if _nb >= 1 and frames - _nb * win < win // 4:
+            _b = _a[:_nb * win].reshape(_nb, win, 2)
+            _b = _b - _b.mean(axis=1, keepdims=True)
+            _sll = (_b[:, :, 0] ** 2).sum(axis=1)
+            _srr = (_b[:, :, 1] ** 2).sum(axis=1)
+            _slr = (_b[:, :, 0] * _b[:, :, 1]).sum(axis=1)
+            _den = _np.sqrt(_sll * _srr)
+            _corr = _np.where(_den > 0, _slr / _np.maximum(_den, 1e-12), 0.0)
+            windows = [(float(_corr[i]),
+                        float(math.sqrt(min(_sll[i], _srr[i]) / win)),
+                        float(math.sqrt(max(_sll[i], _srr[i]) / win)))
+                       for i in range(_nb)]
+    except Exception:
+        windows = []
+    samples = array.array("h")
+    samples.frombytes(raw[:frames * 4])
+    for s in range(0, frames, win) if not windows else []:
         e = min(frames, s + win)
         if e - s < win // 4:
             break
@@ -31036,6 +31182,8 @@ def render_clip(
         _rounded_fps = int(round(source_fps))
         _target_fps = (30 if _rounded_fps < 15
                        else max(15, min(60, _rounded_fps)))
+        if FAST_CPU:
+            _target_fps = min(_target_fps, 30)
     # V74 GRAVE cambio risoluzione/formato a meta' clip:
     # setpts=PTS-STARTPTS si RIBASA a ogni reinizializzazione
     # del filtergraph (nuova risoluzione = nuovo STARTPTS):
@@ -31324,15 +31472,16 @@ def render_clip(
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "superfast" if FAST_CPU else "veryfast",
+        "-x264-params", "rc-lookahead=0:sync-lookahead=0",
         "-threads",
         str(HEAVY_THREADS),
         "-crf",
         crf,
         # V64 tetto VBV proporzionale output: CRF resta, ma picchi
         # su rumore/grain non fanno esplodere file/disco.
-        "-maxrate", "50M" if out_h >= 3840 else "20M",
-        "-bufsize", "100M" if out_h >= 3840 else "40M",
+        "-maxrate", "50M" if out_h >= 3840 else ("14M" if FAST_CPU else "20M"),
+        "-bufsize", "100M" if out_h >= 3840 else ("28M" if FAST_CPU else "40M"),
         "-profile:v", "high",
         "-pix_fmt", "yuv420p",
         "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -31342,7 +31491,7 @@ def render_clip(
         "-c:a",
         "aac", "-ac", "2", "-ar", "48000",
         "-b:a",
-        "192k",
+        "128k" if FAST_CPU else "192k",
         # V58 metadata sorgente MAI nelle clip: titolo/commenti/
         # posizione GPS del file caricato non devono finire nel
         # file scaricato ne' su YouTube (privacy + injection).
@@ -32766,7 +32915,7 @@ def transcribe_clip_words(wav_path: Path, start: float, end: float,
         # parlato/reazione), beam 2.
         try:
             words, info, mean_prob, word_probs = _run(
-                beam_size=2, vad_filter=True,
+                beam_size=1 if FAST_CPU else 2, vad_filter=True,
                 vad_parameters={"threshold": 0.25,
                                 "min_speech_duration_ms": 100,
                                 "min_silence_duration_ms": 300,
@@ -32793,12 +32942,12 @@ def transcribe_clip_words(wav_path: Path, start: float, end: float,
         # rendeva irraggiungibile), ma accettazione severa: senza
         # VAD su audio muto Whisper inventa, servono >=4 parole
         # con probabilita' media alta e niente blocklist/loop.
-        if len(words) < max(4, (end - start) * 0.45) \
+        if len(words) < (max(4, (end - start) * 0.25) if FAST_CPU else max(4, (end - start) * 0.45)) \
                 and (mean_prob >= 0.35 or not words) \
                 and not _past_deadline():
             try:
                 words2, info2, mean2, probs2 = _run(
-                    beam_size=5, vad_filter=False,
+                    beam_size=3 if FAST_CPU else 5, vad_filter=False,
                     no_speech_threshold=0.35, log_prob_threshold=-1.8)
             except Exception:
                 words2, info2, mean2, probs2 = [], info, 0.0, []
@@ -33374,7 +33523,7 @@ def process_job(job: Job) -> None:
 
         # V21: niente sottotitoli YouTube; i momenti si scelgono
         # sull'audio e il parlato si trascrive dopo, solo nelle clip.
-        all_moments = choose_moments(rms, zcr, duration, MAX_CLIPS, [])
+        all_moments = choose_moments(rms, zcr, duration, 100 if job.plan == "owner" else MAX_CLIPS, [])
         if not all_moments:
             raise RuntimeError("Nessun momento utilizzabile trovato: prova un video con reazioni, energia o parlato piu' forti.")
         # V14: il cap clip e' il vero confine Free/Premium (un video
@@ -33765,7 +33914,8 @@ def process_job(job: Job) -> None:
                         return max(_r) if _r else 0.0
                     except Exception:
                         return 1.0  # checker guasto: non bloccare clip
-                if _src_peak_rms >= 0.0025 and _out_max_rms() < 0.0015:
+                _out_rms_first = _out_max_rms() if _src_peak_rms >= 0.0025 else 1.0
+                if _src_peak_rms >= 0.0025 and _out_rms_first < 0.0015:
                     _idxs = media.get("audio_render_indexes") or []
                     if list(_idxs) != [audio_index]:
                         # V106 via la clip muta PRIMA del
@@ -33809,7 +33959,9 @@ def process_job(job: Job) -> None:
                                 media.get("packet_pts_offset")
                                 or 0.0),
                             seek_gap=_seek_gap)
-                    if _out_max_rms() < 0.0015:
+                    _out_rms_final = (_out_max_rms()
+                        if list(_idxs) != [audio_index] else _out_rms_first)
+                    if _out_rms_final < 0.0015:
                         out_path.unlink(missing_ok=True)
                         raise RuntimeError(
                             "clip muta: audio non presente "
@@ -34627,8 +34779,9 @@ def _reserve_floor_bytes(plan: str,
     cancellata. Creator breve: 144MB contro 165MB richiesti."""
     height = _safe_int(source_height)
     plan_4k = bool(PLANS.get(plan, PLANS["free"]).get("uhd_4k"))
-    per_clip = (150 if plan_4k and (height >= 2160 or height == 0
-                                    or OUTPUT_4K == "1")
+    per_clip = (150 if plan_4k and OUTPUT_4K != "0"
+                and (height >= 2160 or height == 0
+                     or OUTPUT_4K == "1")
                 else 55) * 1024 * 1024
     return _render_disk_needed(plan, per_clip)
 
@@ -34673,8 +34826,8 @@ def _output_reserve_bytes(duration_seconds: Any, plan: str,
             int(duration // 100))))
         expected = max(1, min(cap, quality_cap, MAX_CLIPS))
     plan_4k = bool(PLANS.get(plan, PLANS["free"]).get("uhd_4k"))
-    if plan_4k and (height >= 2160 or height == 0
-                    or OUTPUT_4K == "1"):
+    if plan_4k and OUTPUT_4K != "0" and (height >= 2160
+                    or height == 0 or OUTPUT_4K == "1"):
         per_clip = 160
     else:
         per_clip = 58
@@ -38239,6 +38392,7 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
     # le clip restavano senza protezione (metadata/selected
     # modificabili, batch poi saltato in silenzio). Ora fino
     # all'esecuzione vera il claim congela la voce.
+    _present_queued: set[str] | None = None
     if isinstance(queued_claim_ids, dict) and queued_claim_ids:
         _strip: dict[str, dict[str, Any]] = {}
         with _schedule_lock(job.id):
@@ -38250,6 +38404,10 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
                 _strip[_e0["filename"]] = {
                     "youtube_claim": None,
                     "youtube_status": "programmazione in coda"}
+        # V149 annullamento in coda: solo i claim queued ancora
+        # presenti possono partire; gli annullati (claim rimosso
+        # dalla route cancel) non vengono caricati.
+        _present_queued = set(_strip)
         if _strip:
             _sched_strip, _strip_saved = \
                 _merge_schedule_fields_result(job, _strip)
@@ -38274,7 +38432,16 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
                    or (only_filenames is not None
                        and e["filename"] in only_filenames))
               and (only_filenames is None
-                   or e["filename"] in only_filenames)]
+                   or e["filename"] in only_filenames)
+              and (_present_queued is None
+                   or e["filename"] in _present_queued)]
+    if _present_queued is not None:
+        _cancelled = [n for n in queued_claim_ids
+                      if n not in _present_queued]
+        if _cancelled:
+            _merge_schedule_fields(job, {
+                n: {"youtube_status": "programmazione annullata"}
+                for n in _cancelled})
     done, failed, skipped = 0, [], []
     if not chosen:
         # V74: batch accettato con claim queued ma nessuna clip
@@ -42091,6 +42258,13 @@ class Handler(BaseHTTPRequestHandler):
                     "configured": yt_configured(), "connected": False,
                     "login_required": True}}); return
             self.json_response(200, {"ok": True, "youtube": yt_status(self.youtube_identity())}); return
+        if parsed.path == "/api/billing/paddle-config":
+            # Solo token client pubblico + ambiente: serve a Paddle.js
+            # per aprire i payment link email (?_ptxn=...).
+            self.json_response(200, {"ok": True,
+                "env": PADDLE_ENV if PADDLE_ENABLED else "",
+                "client_token": PADDLE_CLIENT_TOKEN if PADDLE_ENABLED else ""})
+            return
         if parsed.path in {"/api/account", "/api/plans"}:
             owner = self.is_owner()
             if self.google_sub() and not owner:
