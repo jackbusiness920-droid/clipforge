@@ -21,6 +21,7 @@ import collections
 import copy
 import gzip
 import struct
+import sys
 import csv
 import base64
 import functools
@@ -308,6 +309,50 @@ HEAVY_THREADS = max(1, min(2, int(_EFFECTIVE_CPU // MAX_WORKERS) or 1))
 _FAST_ENV = os.getenv("CLIPFORGE_FAST_CPU", "auto").strip().lower()
 FAST_CPU = (_FAST_ENV == "1" or (_FAST_ENV == "auto" and (
     CPU_BUDGET_SOURCE != "cgroup" or CPU_BUDGET < 0.75)))
+# V150 anti-OOM Render free (512MB): il 22 dic 2026 un job vero
+# e' morto in fase "Sottotitoli + clip" e il container si e'
+# riavviato perdendo il progetto. Misure: Whisper base residente
+# ~332MB RSS da solo, genitore+ffmpeg split 1080x1920 ~275MB:
+# insieme ~575MB > 512MB = OOM certo. In LOW_MEM Whisper gira in
+# un subprocess batch che ESCE prima dei render (memoria resa al
+# sistema per intero), ffmpeg a 1 thread, trim tra le fasi.
+# LOW_MEM automatico su host piccoli/FAST_CPU (Render free ha
+# gia' CLIPFORGE_FAST_CPU=1: basta caricare server.py).
+def _cgroup_memory_mb() -> int:
+    for _p in ("/sys/fs/cgroup/memory.max",
+               "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            _v = Path(_p).read_text().strip()
+            if _v and _v != "max":
+                _mb = int(_v) // (1024 * 1024)
+                if 64 <= _mb <= 1024 * 1024:
+                    return _mb
+        except Exception:
+            pass
+    return 0
+
+
+MEM_LIMIT_MB = _env_int("CLIPFORGE_MEM_LIMIT_MB", 0, 0, 1048576) \
+    or _cgroup_memory_mb()
+_LOW_ENV = os.getenv("CLIPFORGE_LOW_MEM", "auto").strip().lower()
+LOW_MEM = (_LOW_ENV == "1" or (_LOW_ENV == "auto" and (
+    FAST_CPU or (0 < MEM_LIMIT_MB <= 768))))
+RENDER_THREADS = 1 if LOW_MEM else HEAVY_THREADS
+
+
+def _malloc_trim() -> None:
+    """Rende al sistema le arene libere tra una fase e l'altra
+    (facecam OpenCV -> trascrizione -> render). Best-effort."""
+    try:
+        import gc as _gc
+        _gc.collect()
+    except Exception:
+        pass
+    try:
+        import ctypes as _ct
+        _ct.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 MAX_UPLOAD_BYTES = _env_int("MAX_UPLOAD_MB",1500,1,10240) * 1024 * 1024
 # V95 audit: demuxer ammessi per i file caricati (suffissi upload +
 # wav interno). Senza, un ffconcat rinominato .mp4 faceva aprire a
@@ -322,12 +367,13 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v149-definitiva-veloce"
+VERSION = "v150-anti-oom"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base").strip() or "base"
-WHISPER_THREADS = _env_int("WHISPER_THREADS",HEAVY_THREADS,1,32)
+WHISPER_THREADS = _env_int(
+    "WHISPER_THREADS", 1 if LOW_MEM else HEAVY_THREADS, 1, 32)
 WHISPER_LOCK = threading.Lock()
 # V66 lock dedicato transcribe: con MAX_WORKERS>1 due job
 # chiamavano model.transcribe sullo STESSO modello in parallelo
@@ -20933,6 +20979,32 @@ def _load_job_from_disk_locked(job_id: str) -> Job | None:
         with JOBS_LOCK:
             JOBS[job.id] = job
         return job
+    if job.status in _active_statuses and not _job_tombstoned(job):
+        # V150 ripresa automatica: processo morto ma disco
+        # sopravvissuto (sorgente + checkpoint, <3 riprese) =
+        # il job riparte da solo riusando parole/clip gia' fatte,
+        # niente rimborso e niente video da ricaricare. Disco
+        # azzerato (Render free) = nessun checkpoint, si cade
+        # nell'errore onesto sotto.
+        _ckpt_r = _load_checkpoint(_job_dir(job_id))
+        _has_source = _job_dir(job_id).is_dir() and any(
+            (_job_dir(job_id) / name).is_file()
+            for name in os.listdir(_job_dir(job_id))
+            if name.startswith("source."))
+        if _has_source and _ckpt_r is not None and int(
+                _ckpt_r.get("restarts") or 0) < 3:
+            job.status = "queued"
+            job.error = None
+            job.message = ("Il server si è riavviato: riprendo il "
+                           "lavoro da dove era rimasto")
+            job.queued_at = time.time()
+            save_job(job)
+            with JOBS_LOCK:
+                JOBS[job.id] = job
+            if submit_job(job, preserve_queue=True):
+                return job
+            with JOBS_LOCK:
+                JOBS.pop(job.id, None)
     if job.status in _active_statuses:
         # Crash/riavvio a meta' job: rimborso proporzionale una volta.
         _restore_refund(job)
@@ -31449,9 +31521,9 @@ def render_clip(
         "-max_pixels", "8847360",
         # V111 cap thread decode/filter (prima solo encoder):
         # render 4K HDR RSS 951MB -> ~749MB misurato audit.
-        "-threads", str(HEAVY_THREADS),
-        "-filter_threads", str(HEAVY_THREADS),
-        "-filter_complex_threads", str(HEAVY_THREADS),
+        "-threads", str(RENDER_THREADS),
+        "-filter_threads", str(RENDER_THREADS),
+        "-filter_complex_threads", str(RENDER_THREADS),
         *(["-copyts"] if _seek_gap else []),
         "-ss", str(_seek_pre),
         "-i",
@@ -31475,7 +31547,10 @@ def render_clip(
         "superfast" if FAST_CPU else "veryfast",
         "-x264-params", "rc-lookahead=0:sync-lookahead=0",
         "-threads",
-        str(HEAVY_THREADS),
+        str(RENDER_THREADS),
+        # V150: coda muxing piccola (default enorme = RAM su
+        # skew audio/video), qualita' invariata.
+        "-max_muxing_queue_size", "512",
         "-crf",
         crf,
         # V64 tetto VBV proporzionale output: CRF resta, ma picchi
@@ -31540,7 +31615,7 @@ def render_clip(
         # V64 timeout adattivo 20x clip 300..1800s; V72 cappato
         # alla deadline residua del job.
         _res = run(_cmd, timeout=_ffmpeg_timeout(
-            _clip_len, deadline), memory_mb=3072)
+            _clip_len, deadline), memory_mb=1024 if LOW_MEM else 3072)
         # V67 fallback senza sottotitoli + V74 fallback senza
         # catena HDR: un guasto di filtro (burn-in ASS o
         # zscale/tonemap su metadati colore strani) non deve
@@ -31562,7 +31637,7 @@ def render_clip(
                     _subs_try, _hdr_try, _so, _copyts)
                 _result_try = run(
                     _cmd_try, timeout=_ffmpeg_timeout(
-                        _clip_len, deadline), memory_mb=3072)
+                        _clip_len, deadline), memory_mb=1024 if LOW_MEM else 3072)
                 if _result_try.returncode == 0:
                     _res = _result_try
                     if has_subs and not _subs_try:
@@ -32136,7 +32211,7 @@ def _get_whisper():
             from faster_whisper import WhisperModel
             WHISPER_OBJ = WhisperModel(
                 WHISPER_MODEL, device="cpu", compute_type="int8",
-                cpu_threads=WHISPER_THREADS,
+                cpu_threads=WHISPER_THREADS, num_workers=1,
                 download_root=str(_whisper_model_dir()))
         except Exception as exc:  # niente karaoke, clip comunque
             WHISPER_ERROR = "trascrizione non disponibile in questo momento: riprova piu' tardi"
@@ -32148,6 +32223,8 @@ def _get_whisper():
 def whisper_status() -> dict:
     return {"enabled": WHISPER_ENABLED, "model": WHISPER_MODEL,
             "loaded": WHISPER_OBJ is not None,
+            "low_mem_batch": LOW_MEM,
+            "mem_limit_mb": MEM_LIMIT_MB or None,
             "error": WHISPER_ERROR or None}
 
 
@@ -32857,57 +32934,87 @@ def transcribe_clip_words(wav_path: Path, start: float, end: float,
                 WHISPER_TRANSCRIBE_LOCK.release()
 
         def _run_locked(**kw):
-            segments, info = model.transcribe(
-                audio, language=language, word_timestamps=True,
-                condition_on_previous_text=False, **kw)
+            # V150 LOW_MEM: audio a finestre 8,5s (passo 7s,
+            # overlap 1,5s). Misurato: base su 22s continui
+            # picco RSS 471MB, a finestre 362MB, parole 58/59.
+            # Senza, Whisper da solo sfondava i 512MB di Render.
+            _rate = int(rate) or 16000
+            if LOW_MEM and len(audio) > 9 * _rate:
+                _wins = []
+                _pos = 0
+                while _pos < len(audio):
+                    _wins.append((_pos, min(
+                        len(audio), _pos + int(8.5 * _rate))))
+                    if _pos + int(8.5 * _rate) >= len(audio):
+                        break
+                    _pos += 7 * _rate
+            else:
+                _wins = [(0, len(audio))]
             out: list[tuple[float, float, str]] = []
             probs: list[float] = []
-            for segment in segments:
+            info = None
+            _best_info_words = -1
+            for _wi, (_wa, _wb) in enumerate(_wins):
                 if _past_deadline():
                     raise TimeoutError("deadline trascrizione")
-                # V57 niente piu' scarto all-or-nothing del segmento:
-                # metriche cattive alzano la soglia per-parola, le
-                # parole ad alta probabilita' restano.
-                # V81 segmento malformato (None, senza .words,
-                # words non iterabile, property che solleva
-                # AttributeError): salta LUI, non tutta la clip.
-                try:
-                    _threshold = _whisper_word_threshold(
-                        getattr(segment, "no_speech_prob", None),
-                        getattr(segment, "compression_ratio", None),
-                        getattr(segment, "avg_logprob", None))
-                    _seg_words = getattr(segment, "words", None)
-                    _seg_words = list(_seg_words) \
-                        if _seg_words is not None else []
-                except (AttributeError, TypeError, ValueError):
-                    continue
-                for w in _seg_words:
-                    _raw_word = getattr(w, "word", "")
-                    if not isinstance(_raw_word, str):
-                        continue  # V80 parola malformata: salta lei
-                    text = _raw_word.strip()
-                    _raw_prob = getattr(w, "probability", None)
-                    if _raw_prob is None:
-                        prob = 0.5  # dato mancante: neutro, non zero
-                    else:
-                        try:
-                            prob = float(_raw_prob)
-                        except (TypeError, ValueError, OverflowError):
-                            prob = 0.5
-                        if not math.isfinite(prob):
-                            prob = 0.5
-                    if text and prob >= _threshold:
-                        try:
-                            _ws = float(getattr(w, "start"))
-                            _we = float(getattr(w, "end"))
-                        except (AttributeError, TypeError, ValueError,
-                                OverflowError):
-                            continue  # V81 parola senza tempi: salta lei
-                        if not (math.isfinite(_ws)
-                                and math.isfinite(_we)):
-                            continue
-                        out.append((start + _ws, start + _we, text))
-                        probs.append(prob)
+                _offset = _wa / _rate
+                _keep_lo = _offset + (0.75 if _wi > 0 else -1.0)
+                _keep_hi = (_offset + 7.75
+                            if _wi < len(_wins) - 1 else 1e18)
+                segments, _info = model.transcribe(
+                    audio[_wa:_wb], language=language,
+                    word_timestamps=True,
+                    condition_on_previous_text=False, **kw)
+                _before = len(out)
+                for segment in segments:
+                    if _past_deadline():
+                        raise TimeoutError("deadline trascrizione")
+                    # V57 niente piu' scarto all-or-nothing del segmento:
+                    # metriche cattive alzano la soglia per-parola, le
+                    # parole ad alta probabilita' restano.
+                    # V81 segmento malformato (None, senza .words,
+                    # words non iterabile, property che solleva
+                    # AttributeError): salta LUI, non tutta la clip.
+                    try:
+                        _threshold = _whisper_word_threshold(
+                            getattr(segment, "no_speech_prob", None),
+                            getattr(segment, "compression_ratio", None),
+                            getattr(segment, "avg_logprob", None))
+                        _seg_words = getattr(segment, "words", None)
+                        _seg_words = list(_seg_words) \
+                            if _seg_words is not None else []
+                    except (AttributeError, TypeError, ValueError):
+                        continue
+                    for w in _seg_words:
+                        _raw_word = getattr(w, "word", "")
+                        if not isinstance(_raw_word, str):
+                            continue  # V80 parola malformata: salta lei
+                        text = _raw_word.strip()
+                        _raw_prob = getattr(w, "probability", None)
+                        if _raw_prob is None:
+                            prob = 0.5  # dato mancante: neutro, non zero
+                        else:
+                            try:
+                                prob = float(_raw_prob)
+                            except (TypeError, ValueError, OverflowError):
+                                prob = 0.5
+                            if not math.isfinite(prob):
+                                prob = 0.5
+                        if text and prob >= _threshold:
+                            try:
+                                _ws = float(getattr(w, "start"))
+                                _we = float(getattr(w, "end"))
+                            except (AttributeError, TypeError, ValueError,
+                                    OverflowError):
+                                continue  # V81 parola senza tempi: salta lei
+                            if not (math.isfinite(_ws)
+                                    and math.isfinite(_we)):
+                                continue
+                            out.append((start + _ws, start + _we, text))
+                            probs.append(prob)
+                if len(out) - _before > _best_info_words:
+                    _best_info_words = len(out) - _before
+                    info = _info
             mean_prob = sum(probs) / len(probs) if probs else 0.0
             return out, info, mean_prob, probs
 
@@ -32991,6 +33098,276 @@ def transcribe_clip_words(wav_path: Path, start: float, end: float,
         # lo usa per il rimborso sottotitoli persi.
         return [], None, "errore server sottotitoli"
 
+
+# --- V150 trascrizione batch in subprocess (anti-OOM) ---------------
+# Su host da 512MB Whisper base residente (~332MB) + ffmpeg split
+# (~230MB) uccidevano il container a meta' job. In LOW_MEM tutte
+# le clip necessarie vengono trascritte da un processo figlio che
+# poi ESCE: la sua memoria torna al sistema per intero prima del
+# primo render. Il genitore non carica mai il modello.
+def _transcribe_batch_worker(req_path: str, resp_path: str) -> int:
+    """Figlio: trascrive gli item in sequenza, scrive i risultati
+    parziali dopo ogni item (se ucciso/deadline, il genitore
+    recupera quelli fatti). Ritorna exit code."""
+    try:
+        # Se la RAM finisce, il kernel deve uccidere QUESTO
+        # figlio (poi fallback tiny), mai il server/genitore.
+        Path("/proc/self/oom_score_adj").write_text("800")
+    except OSError:
+        pass
+    try:
+        req = json.loads(Path(req_path).read_text(encoding="utf-8"))
+    except Exception:
+        return 2
+    source = Path(str(req.get("source") or ""))
+    results: dict[str, Any] = {}
+
+    def _flush() -> None:
+        try:
+            tmp = Path(resp_path + ".tmp")
+            tmp.write_text(json.dumps(results), encoding="utf-8")
+            os.replace(tmp, resp_path)
+        except OSError:
+            pass
+
+    for item in req.get("items") or []:
+        key = str(item.get("key"))
+        start = float(item.get("start") or 0)
+        end = float(item.get("end") or 0)
+        # V150 wav pre-estratto dal genitore: ffmpeg non gira
+        # insieme al modello residente nel figlio.
+        _wav = str(item.get("wav") or "")
+        _src_item = Path(_wav) if _wav else source
+        _call_start, _call_end = (0.0, end - start) if _wav \
+            else (start, end)
+        lang = str(item.get("lang") or "auto")
+        deadline = req.get("deadline")
+        words, detected, error = transcribe_clip_words(
+            _src_item, _call_start, _call_end, lang,
+            audio_index=int(req.get("audio_index") or 0),
+            timeline_offset=float(req.get("timeline_offset") or 0.0),
+            deadline=float(deadline) if deadline else None,
+            audio_start_offset=float(
+                req.get("audio_start_offset") or 0.0),
+            packet_pts_offset=float(
+                req.get("packet_pts_offset") or 0.0),
+            seek_gap=bool(item.get("seek_gap")))
+        fallback = False
+        # Lingua forzata con quasi nessuna parola: un tentativo
+        # auto, vince chi ha piu' parole (come V56 nel genitore).
+        if lang != "auto" and (not words or (
+                len(words) < 3 and end - start > 10)):
+            w2, l2, e2 = transcribe_clip_words(
+                _src_item, _call_start, _call_end, "auto",
+                audio_index=int(req.get("audio_index") or 0),
+                timeline_offset=float(req.get("timeline_offset") or 0.0),
+                deadline=float(deadline) if deadline else None,
+                audio_start_offset=float(
+                    req.get("audio_start_offset") or 0.0),
+                packet_pts_offset=float(
+                    req.get("packet_pts_offset") or 0.0),
+                seek_gap=bool(item.get("seek_gap")))
+            if len(w2) > len(words):
+                words, detected, error = w2, l2, e2
+                fallback = True
+        if _wav:
+            words = [(a + start, b + start, t) for a, b, t in words]
+        results[key] = {
+            "words": [[float(a), float(b), str(t)]
+                      for a, b, t in words],
+            "lang": detected, "error": error, "fallback": fallback}
+        _flush()
+    return 0
+
+
+def _transcribe_batch_subprocess(
+        items: list[dict[str, Any]], source: Path, workdir: Path,
+        audio_index: int, timeline_offset: float,
+        audio_start_offset: float, packet_pts_offset: float,
+        deadline: float | None,
+        progress_cb: Any = None) -> dict[str, tuple]:
+    """Trascrive items [{key,start,end,lang,seek_gap}] nel figlio.
+    Ritorna {key: (words, lang, error, fallback)}. Se il figlio
+    muore (OOM) riprova UNA volta col modello tiny per gli item
+    mancanti: sottotitoli un po' meno precisi ma job vivo, mai
+    container ucciso. Item ancora mancanti = errore server."""
+    out: dict[str, tuple] = {}
+    pending = [dict(it) for it in items]
+    # V150 pre-estrazione segmenti audio (stereo 16k) nel
+    # genitore, prima di spawnare il figlio col modello: niente
+    # ffmpeg concorrente alla RAM di Whisper. Casi PTS strani
+    # (seek_gap/traccia ritardata) restano al percorso sorgente.
+    _seg_files: list[Path] = []
+    for _it in pending:
+        if _it.get("seek_gap") or audio_start_offset > float(
+                _it.get("start") or 0):
+            continue
+        _seg = workdir / f"seg-{_it.get('key')}.wav"
+        _dur = max(0.1, float(_it.get("end") or 0)
+                   - float(_it.get("start") or 0))
+        _res = run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-threads", "1",
+             "-protocol_whitelist", "file,crypto,data",
+             "-format_whitelist", _FF_FORMATS,
+             "-ss", str(max(0.0, float(_it.get("start") or 0))
+                        + max(0.0, timeline_offset)),
+             "-t", str(_dur), "-i", str(source),
+             "-map", f"0:a:{audio_index}", "-vn",
+             "-af", "aresample=async=1", "-ac", "2", "-ar", "16000",
+             "-y", str(_seg)],
+            timeout=120, memory_mb=384)
+        if _res.returncode == 0 and _seg.is_file() \
+                and _seg.stat().st_size > 4096:
+            _it["wav"] = str(_seg)
+            _seg_files.append(_seg)
+        else:
+            try:
+                _seg.unlink(missing_ok=True)
+            except OSError:
+                pass
+    for attempt_model in (None, "tiny"):
+        if not pending:
+            break
+        if attempt_model and WHISPER_MODEL == "tiny":
+            break
+        if deadline is not None and time.time() >= deadline:
+            break
+        req_path = workdir / "transcribe-req.json"
+        resp_path = workdir / "transcribe-resp.json"
+        for _p in (req_path, resp_path):
+            try:
+                _p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        req = {"source": str(source), "audio_index": audio_index,
+               "timeline_offset": timeline_offset,
+               "audio_start_offset": audio_start_offset,
+               "packet_pts_offset": packet_pts_offset,
+               "deadline": deadline, "items": pending}
+        try:
+            req_path.write_text(json.dumps(req), encoding="utf-8")
+        except OSError:
+            break
+        env = dict(os.environ)
+        env.update({"WHISPER_THREADS": "1", "OMP_NUM_THREADS": "1",
+                    "OPENBLAS_NUM_THREADS": "1",
+                    "MKL_NUM_THREADS": "1",
+                    "MALLOC_ARENA_MAX": "1",
+                    "PYTHONDONTWRITEBYTECODE": "1"})
+        if attempt_model:
+            env["WHISPER_MODEL"] = attempt_model
+            print("[whisper] figlio batch morto: riprovo col "
+                  "modello tiny per non perdere il job", flush=True)
+        _malloc_trim()
+        try:
+            proc = _track_child(subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__),
+                 "--cf-transcribe-batch",
+                 str(req_path), str(resp_path)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, env=env))
+        except OSError as exc:
+            print("[whisper] avvio figlio batch fallito:",
+                  type(exc).__name__, exc, flush=True)
+            break
+        started = time.time()
+        while proc.poll() is None:
+            if deadline is not None and time.time() >= deadline:
+                try:
+                    os.killpg(proc.pid, 9)
+                except OSError:
+                    proc.kill()
+                break
+            if progress_cb is not None:
+                done_n = 0
+                try:
+                    done_n = len(json.loads(
+                        resp_path.read_text(encoding="utf-8")))
+                except Exception:
+                    pass
+                try:
+                    progress_cb(done_n, len(pending),
+                                time.time() - started)
+                except Exception:
+                    pass
+            time.sleep(2.0)
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+        if proc.returncode not in (0, None):
+            print(f"[whisper] figlio batch uscito rc="
+                  f"{proc.returncode}", flush=True)
+        try:
+            got = json.loads(resp_path.read_text(encoding="utf-8"))
+        except Exception:
+            got = {}
+        still = []
+        for item in pending:
+            key = str(item.get("key"))
+            entry = got.get(key) if isinstance(got, dict) else None
+            if isinstance(entry, dict):
+                words = [(float(a), float(b), str(t))
+                         for a, b, t in (entry.get("words") or [])
+                         if isinstance(a, (int, float))
+                         and isinstance(b, (int, float))]
+                out[key] = (words, entry.get("lang"),
+                            entry.get("error"),
+                            bool(entry.get("fallback")))
+            else:
+                still.append(item)
+        pending = still
+        for _p in (req_path, resp_path):
+            try:
+                _p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        _malloc_trim()
+    for _seg in _seg_files:
+        try:
+            _seg.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for item in pending:
+        out[str(item.get("key"))] = (
+            [], None, "errore server sottotitoli", False)
+    return out
+
+
+# --- V150 checkpoint ripresa dopo riavvio ---------------------------
+# Se il processo muore ma il disco sopravvive (crash, non azzeramento
+# Render), il job riparte da solo: analisi rifatta, ma parole gia'
+# trascritte e clip gia' pronte vengono riusate dal checkpoint.
+# Se il disco e' azzerato (Render free) non c'e' niente da riprendere:
+# resta il messaggio onesto V149. Max 3 riprese, poi errore+rimborso.
+def _checkpoint_path(workdir: Path) -> Path:
+    return workdir / "checkpoint.json"
+
+
+def _load_checkpoint(workdir: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(
+            _checkpoint_path(workdir).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _save_checkpoint(workdir: Path, ckpt: dict[str, Any]) -> None:
+    try:
+        tmp = workdir / "checkpoint.json.tmp"
+        tmp.write_text(json.dumps(ckpt), encoding="utf-8")
+        os.replace(tmp, _checkpoint_path(workdir))
+    except OSError:
+        pass
+
+
+def _moment_key(moment: dict[str, Any]) -> str:
+    try:
+        return f"{float(moment.get('start') or 0):.3f}-" \
+               f"{float(moment.get('end') or 0):.3f}"
+    except (TypeError, ValueError):
+        return "0-0"
 
 def _proportional_credit_refund(job: Job, delivered: int,
                                 reserved: int) -> tuple[int, bool]:
@@ -33205,6 +33582,34 @@ def process_job(job: Job) -> None:
             raise RuntimeError("File caricato non trovato sul server. Ricarica il video e riprova.")
         source = uploaded[0]
         _reconcile_job_ledger(job)  # V66 crash charge/reserve
+        # V150 checkpoint: parole/clip gia' fatte sopravvivono a
+        # un riavvio con disco intatto; restarts cappato a 3.
+        _ckpt = _load_checkpoint(workdir)
+        _resumed = _ckpt is not None
+        if _ckpt is None:
+            _ckpt = {"restarts": 0, "words": {}, "clips": []}
+        else:
+            _ckpt["restarts"] = int(_ckpt.get("restarts") or 0) + 1
+            print(f"[job {job.id}] ripresa dopo riavvio "
+                  f"#{_ckpt['restarts']}: "
+                  f"{len(_ckpt.get('clips') or [])} clip gia' pronte, "
+                  f"{len(_ckpt.get('words') or {})} trascrizioni",
+                  flush=True)
+        _save_checkpoint(workdir, _ckpt)
+        _words_cache: dict[str, tuple] = {}
+        for _k, _v in (_ckpt.get("words") or {}).items():
+            try:
+                _words_cache[str(_k)] = (
+                    [(float(a), float(b), str(t))
+                     for a, b, t in (_v[0] or [])],
+                    _v[1], _v[2], bool(_v[3]))
+            except Exception:
+                pass
+        _done_by_moment: dict[str, dict[str, Any]] = {}
+        for _c in (_ckpt.get("clips") or []):
+            if isinstance(_c, dict) and _c.get("filename") and (
+                    workdir / str(_c["filename"])).is_file():
+                _done_by_moment[_moment_key(_c)] = _c
         set_job(job, "analyzing", 30, "File ricevuto: analizzo il video")
         # Piano vero ORA (upgrade/downgrade durante upload/coda).
         if job.plan != "owner":
@@ -33726,6 +34131,8 @@ def process_job(job: Job) -> None:
         attempt = 0
         _consecutive_failures = 0
         _disk_stop = False
+        _renderable_cache: dict[int, tuple] = {}
+        _malloc_trim()  # V150: arene facecam/analisi rese prima
         for moment in candidates:
           if len(clips) >= target_clips:
               break
@@ -33792,76 +34199,202 @@ def process_job(job: Job) -> None:
           try:
             filename = f"clip-{index}-score-{moment['score']}.mp4"
             out_path = workdir / filename
-            _renderable, _seek_gap = _moment_renderable(
-                    source, moment, video_index,
-                    float(media.get("timeline_offset") or 0.0),
-                    _render_deadline,
-                    packet_pts_offset=float(
-                        media.get("packet_pts_offset") or 0.0),
-                    source_fps=float(
-                        media.get("avg_fps") or media.get("fps")
-                        or 0.0))
+            if attempt in _renderable_cache:
+                _renderable, _seek_gap = _renderable_cache[attempt]
+            else:
+                _renderable, _seek_gap = _moment_renderable(
+                        source, moment, video_index,
+                        float(media.get("timeline_offset") or 0.0),
+                        _render_deadline,
+                        packet_pts_offset=float(
+                            media.get("packet_pts_offset") or 0.0),
+                        source_fps=float(
+                            media.get("avg_fps") or media.get("fps")
+                            or 0.0))
             if not _renderable:
                 raise RuntimeError(
                     "momento non renderizzabile "
                     "(frame oltre i limiti video)")
+            # V150 ripresa: clip di questo momento gia' pronta
+            # prima del riavvio = riusata, niente re-render.
+            _done_clip = _done_by_moment.get(_moment_key(moment))
+            if _done_clip is not None:
+                clips.append(dict(_done_clip))
+                if _done_clip.get("title"):
+                    used_titles.add(str(_done_clip["title"]))
+                _consecutive_failures = 0
+                with JOBS_LOCK:
+                    job.clips = list(clips)
+                _ckpt["clips"] = list(clips)
+                _save_checkpoint(workdir, _ckpt)
+                set_job(
+                    job, "rendering",
+                    65 + int(30 * len(clips)
+                             / max(1, target_clips)),
+                    f"Clip {len(clips)} di {target_clips} pronta "
+                    "(ripresa dopo il riavvio)")
+                continue
             # V21: trascrivi solo questo segmento, poi brucia i sottotitoli.
             clip_words, detected_lang, karaoke_error = ([], None, "niente audio")
             _sub_fallback_clip = False
             if has_audio:
-                set_job(job, "rendering",
-                        65 + int(30 * (index - 1) / max(1, target_clips)),
-                        f"Clip {index} di {target_clips}: ascolto la voce e "
-                        "scrivo i sottotitoli parola per parola",
-                        persist=False)
-                lang_now = job.sub_lang
-                if lang_now == "auto" and job.sub_lang_used:
-                    lang_now = job.sub_lang_used
-                clip_words, detected_lang, karaoke_error = transcribe_clip_words(
-                    source, float(moment["start"]), float(moment["end"]),
-                    lang_now, audio_index=audio_index,
-                    timeline_offset=float(
-                        media.get("timeline_offset") or 0.0),
-                    deadline=_render_deadline,
-                    audio_start_offset=float(
-                        media.get("audio_start_offset") or 0.0),
-                    packet_pts_offset=float(
-                        media.get("packet_pts_offset") or 0.0),
-                    seek_gap=_seek_gap)
-                _fixed_lang = bool(job.sub_lang == "auto"
-                                   and job.sub_lang_used
-                                   and lang_now == job.sub_lang_used)
-                if time.time() <= _render_deadline and (
-                        job.sub_lang in {"it","en","es","fr","de","pt","nl","pl","ru","uk","ar","he","ja","ko","zh","hi","tr","id","sv","da","no","fi","cs","ro","hu","el","bg","hr","sk","sl"}
-                        or _fixed_lang) \
-                        and (not clip_words or (
-                            len(clip_words) < 3
-                            and float(moment["end"]) - float(moment["start"]) > 10)):
-                    # V56 lingua forzata forse sbagliata (tutte le
-                    # lingue UI) e V66 lingua FISSATA da una clip
-                    # precedente con <3 parole: un tentativo auto,
-                    # vince chi ha piu' parole.
-                    w2, l2, e2 = transcribe_clip_words(
-                        source, float(moment["start"]),
-                        float(moment["end"]), "auto",
-                        audio_index=audio_index,
-                        timeline_offset=float(
-                            media.get("timeline_offset") or 0.0),
-                        deadline=_render_deadline,
-                        audio_start_offset=float(
-                            media.get("audio_start_offset") or 0.0),
-                        packet_pts_offset=float(
-                            media.get("packet_pts_offset") or 0.0),
-                        seek_gap=_seek_gap)
-                    if len(w2) > len(clip_words):
-                        clip_words, detected_lang, karaoke_error = w2, l2, e2
+                _mkey = _moment_key(moment)
+                if _mkey in _words_cache:
+                    (clip_words, detected_lang, karaoke_error,
+                     _sub_fallback_clip) = _words_cache[_mkey]
+                    if _sub_fallback_clip:
                         job.sub_fallback = True
-                        _sub_fallback_clip = True
-                        if _fixed_lang:
-                            # Lingua fissata smentita: si aggiorna
-                            # (o si azzera) per le clip seguenti.
-                            with JOBS_LOCK:
-                                job.sub_lang_used = l2
+                elif LOW_MEM:
+                    # V150: batch nel figlio Whisper (muore prima
+                    # dei render, RAM resa). Trascrive le clip che
+                    # servono per arrivare al target, non tutto il
+                    # backfill: se servira', un secondo batch.
+                    _need = max(1, target_clips - len(clips))
+                    _items = []
+                    for _off in range(_need):
+                        _ai = attempt + _off
+                        if _ai > len(candidates):
+                            break
+                        _cand = candidates[_ai - 1]
+                        _ck = _moment_key(_cand)
+                        if _ck in _words_cache or \
+                                _ck in _done_by_moment:
+                            continue
+                        if _ai not in _renderable_cache:
+                            _renderable_cache[_ai] = \
+                                _moment_renderable(
+                                    source, _cand, video_index,
+                                    float(media.get(
+                                        "timeline_offset") or 0.0),
+                                    _render_deadline,
+                                    packet_pts_offset=float(
+                                        media.get(
+                                            "packet_pts_offset")
+                                        or 0.0),
+                                    source_fps=float(
+                                        media.get("avg_fps")
+                                        or media.get("fps") or 0.0))
+                        if not _renderable_cache[_ai][0]:
+                            continue
+                        _items.append({
+                            "key": _ck,
+                            "start": float(_cand["start"]),
+                            "end": float(_cand["end"]),
+                            "lang": job.sub_lang,
+                            "seek_gap": bool(
+                                _renderable_cache[_ai][1])})
+                    set_job(job, "rendering",
+                            65 + int(30 * (index - 1)
+                                     / max(1, target_clips)),
+                            "Ascolto la voce e scrivo i "
+                            f"sottotitoli di {len(_items)} clip "
+                            "parola per parola",
+                            persist=False)
+
+                    def _batch_progress(done_n, total_n, _elapsed):
+                        set_job(
+                            job, "rendering",
+                            65 + int(30 * (index - 1)
+                                     / max(1, target_clips)),
+                            "Ascolto la voce e scrivo i "
+                            f"sottotitoli ({done_n}/{total_n} clip)",
+                            persist=False)
+
+                    _batch = _transcribe_batch_subprocess(
+                        _items, source, workdir, audio_index,
+                        float(media.get("timeline_offset") or 0.0),
+                        float(media.get("audio_start_offset")
+                              or 0.0),
+                        float(media.get("packet_pts_offset")
+                              or 0.0),
+                        _render_deadline,
+                        progress_cb=_batch_progress)
+                    for _k, _v in _batch.items():
+                        _words_cache[_k] = _v
+                        _ckpt.setdefault("words", {})[_k] = [
+                            [[float(a), float(b), str(t)]
+                             for a, b, t in _v[0]],
+                            _v[1], _v[2], bool(_v[3])]
+                    _save_checkpoint(workdir, _ckpt)
+                    (clip_words, detected_lang, karaoke_error,
+                     _sub_fallback_clip) = _words_cache.get(
+                        _mkey, ([], None,
+                                "errore server sottotitoli", False))
+                    if _sub_fallback_clip:
+                        job.sub_fallback = True
+                else:
+                    set_job(job, "rendering",
+                            65 + int(30 * (index - 1)
+                                     / max(1, target_clips)),
+                            f"Clip {index} di {target_clips}: "
+                            "ascolto la voce e scrivo i "
+                            "sottotitoli parola per parola",
+                            persist=False)
+                    lang_now = job.sub_lang
+                    if lang_now == "auto" and job.sub_lang_used:
+                        lang_now = job.sub_lang_used
+                    clip_words, detected_lang, karaoke_error = \
+                        transcribe_clip_words(
+                            source, float(moment["start"]),
+                            float(moment["end"]), lang_now,
+                            audio_index=audio_index,
+                            timeline_offset=float(
+                                media.get("timeline_offset") or 0.0),
+                            deadline=_render_deadline,
+                            audio_start_offset=float(
+                                media.get("audio_start_offset")
+                                or 0.0),
+                            packet_pts_offset=float(
+                                media.get("packet_pts_offset")
+                                or 0.0),
+                            seek_gap=_seek_gap)
+                    _fixed_lang = bool(
+                        job.sub_lang == "auto" and job.sub_lang_used
+                        and lang_now == job.sub_lang_used)
+                    if time.time() <= _render_deadline and (
+                            job.sub_lang in {"it", "en", "es", "fr",
+                                             "de", "pt", "nl", "pl",
+                                             "ru", "uk", "ar", "he",
+                                             "ja", "ko", "zh", "hi",
+                                             "tr", "id", "sv", "da",
+                                             "no", "fi", "cs", "ro",
+                                             "hu", "el", "bg", "hr",
+                                             "sk", "sl"}
+                            or _fixed_lang) and (not clip_words or (
+                                len(clip_words) < 3
+                                and float(moment["end"])
+                                - float(moment["start"]) > 10)):
+                        w2, l2, e2 = transcribe_clip_words(
+                            source, float(moment["start"]),
+                            float(moment["end"]), "auto",
+                            audio_index=audio_index,
+                            timeline_offset=float(
+                                media.get("timeline_offset") or 0.0),
+                            deadline=_render_deadline,
+                            audio_start_offset=float(
+                                media.get("audio_start_offset")
+                                or 0.0),
+                            packet_pts_offset=float(
+                                media.get("packet_pts_offset")
+                                or 0.0),
+                            seek_gap=_seek_gap)
+                        if len(w2) > len(clip_words):
+                            clip_words, detected_lang, \
+                                karaoke_error = w2, l2, e2
+                            job.sub_fallback = True
+                            _sub_fallback_clip = True
+                            if _fixed_lang:
+                                with JOBS_LOCK:
+                                    job.sub_lang_used = l2
+                    _words_cache[_mkey] = (
+                        clip_words, detected_lang, karaoke_error,
+                        _sub_fallback_clip)
+                    _ckpt.setdefault("words", {})[_mkey] = [
+                        [[float(a), float(b), str(t)]
+                         for a, b, t in clip_words],
+                        detected_lang, karaoke_error,
+                        bool(_sub_fallback_clip)]
+                    _save_checkpoint(workdir, _ckpt)
                 if detected_lang and job.sub_lang_used is None:
                     with JOBS_LOCK:
                         job.sub_lang_used = detected_lang
@@ -34036,6 +34569,11 @@ def process_job(job: Job) -> None:
                 65 + int(30 * index / max(1, target_clips)),
                 f"Clip {index} di {target_clips} pronta{eta_note}",
             )
+            # V150 checkpoint clip pronte (ripresa dopo riavvio).
+            _ckpt["clips"] = list(clips)
+            _save_checkpoint(workdir, _ckpt)
+            if LOW_MEM:
+                _malloc_trim()
           except Exception as clip_exc:
             # Una clip fallita non butta via le altre ne' regala tutto.
             failed_clips += 1
@@ -34193,7 +34731,10 @@ def process_job(job: Job) -> None:
         # Sorgente (fino a GB), audio e copia cookie non restano su disco
         # ne in caso di successo ne di errore: niente spreco ne esposizione.
         for temporary in [source, workdir / "audio.wav",
-                          workdir / "_detect.mkv"]:
+                          workdir / "_detect.mkv",
+                          workdir / "checkpoint.json",
+                          workdir / "transcribe-req.json",
+                          workdir / "transcribe-resp.json"]:
             if temporary is not None:
                 try:
                     temporary.unlink(missing_ok=True)
@@ -46041,4 +46582,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 4 and sys.argv[1] == "--cf-transcribe-batch":
+        # V150 figlio Whisper: trascrive e muore, liberando RAM.
+        sys.exit(_transcribe_batch_worker(sys.argv[2], sys.argv[3]))
     main()
