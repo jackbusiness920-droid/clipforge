@@ -367,11 +367,28 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v150-anti-oom"
+VERSION = "v152-fasi2-3-youtube-titoli"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
-WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base").strip() or "base"
+_WHISPER_MODEL_ENV = os.getenv("WHISPER_MODEL", "base").strip() or "base"
+WHISPER_MODEL = _WHISPER_MODEL_ENV
+# V152 hardening memoria (caduta V150 al 65% = batch Whisper
+# iniziale, misurato): batch base 24 clip picco PSS totale
+# 620MB, figlio base su audio quasi muto (passata senza VAD)
+# 556-562MB da solo: su Render free 512MB muore il container.
+# Tiny stesso scenario: figlio ~340-416MB prima delle altre
+# protezioni V152. In LOW_MEM con RAM dichiarata <1GB (o
+# ignota con FAST_CPU, caso Render) il modello effettivo e'
+# tiny anche se render.yaml dice base: Jack carica solo
+# server.py. Base torna da solo su host >=1GB, oppure con
+# CLIPFORGE_WHISPER_FORCE=1 (scelta consapevole, rischio OOM).
+WHISPER_FORCED_TINY = bool(
+    LOW_MEM and WHISPER_MODEL != "tiny"
+    and MEM_LIMIT_MB < 1024
+    and os.getenv("CLIPFORGE_WHISPER_FORCE", "").strip() != "1")
+if WHISPER_FORCED_TINY:
+    WHISPER_MODEL = "tiny"
 WHISPER_THREADS = _env_int(
     "WHISPER_THREADS", 1 if LOW_MEM else HEAVY_THREADS, 1, 32)
 WHISPER_LOCK = threading.Lock()
@@ -768,20 +785,28 @@ def signed_file_url(job_id: str, scope: str) -> str:
     # arbitrario da filename/poster in memoria. Solo clip/poster
     # veri o gli scope ZIP espliciti: un filename manomesso
     # "zip-owner" non deve diventare diritto ZIP proprietario.
+    # V151 scope anteprima "<clip>.mp4:preview": guarda gratis,
+    # non scarica (attachment/inline senza preview = export).
+    _preview = str(scope).endswith(":preview")
+    _scope_file = str(scope)[:-len(":preview")] if _preview else scope
     if scope not in {"zip", "zip-owner"} and not \
-            CLIP_FILE_RE.fullmatch(str(scope)):
+            CLIP_FILE_RE.fullmatch(str(_scope_file)):
+        return ""
+    if _preview and not str(_scope_file).endswith(".mp4"):
         return ""
     exp = int(time.time()) + FILE_URL_TTL_SECONDS
     base = (f"/api/jobs/{job_id}/download.zip"
             if scope in {"zip", "zip-owner"}
-            else f"/api/jobs/{job_id}/files/{scope}")
+            else f"/api/jobs/{job_id}/files/{_scope_file}")
     return f"{base}?exp={exp}&sig={_file_url_sig(job_id, scope, exp)}"
 
 
 def valid_file_url(job_id: str, scope: str, query: str) -> bool:
     # V62: niente dipendenza da OWNER_KEY.
+    _scope_file = (str(scope)[:-len(":preview")]
+                   if str(scope).endswith(":preview") else scope)
     if scope not in {"zip", "zip-owner"} and not \
-            CLIP_FILE_RE.fullmatch(str(scope)):
+            CLIP_FILE_RE.fullmatch(str(_scope_file)):
         return False
     try:
         q = parse_qs(query)
@@ -850,6 +875,14 @@ PADDLE_API_KEY = os.getenv("PADDLE_API_KEY", "").strip()
 PADDLE_WEBHOOK_SECRET = os.getenv("PADDLE_WEBHOOK_SECRET", "").strip()
 PADDLE_PRICE_CREATOR = os.getenv("PADDLE_PRICE_CREATOR", "").strip()
 PADDLE_PRICE_PRO = os.getenv("PADDLE_PRICE_PRO", "").strip()
+# V151 prezzi annuali (Creator 99 / Pro 199 EUR, IVA inclusa).
+# Opzionali: finche' Jack non li crea in Paddle sandbox e non li
+# mette su Render, il checkout annuale risponde errore chiaro e
+# il mensile continua a funzionare. Mai fingere un annuale.
+PADDLE_PRICE_CREATOR_ANNUAL = os.getenv(
+    "PADDLE_PRICE_CREATOR_ANNUAL", "").strip()
+PADDLE_PRICE_PRO_ANNUAL = os.getenv(
+    "PADDLE_PRICE_PRO_ANNUAL", "").strip()
 PADDLE_PRODUCT_CREATOR = os.getenv(
     "PADDLE_PRODUCT_CREATOR", "").strip()
 PADDLE_PRODUCT_PRO = os.getenv("PADDLE_PRODUCT_PRO", "").strip()
@@ -879,6 +912,16 @@ def _paddle_config_state() -> dict[str, Any]:
         re.fullmatch(r"pri_[a-z0-9]{20,}", PADDLE_PRICE_CREATOR)
         and re.fullmatch(r"pri_[a-z0-9]{20,}", PADDLE_PRICE_PRO)
         and PADDLE_PRICE_CREATOR != PADDLE_PRICE_PRO)
+    # V151 annuali validi solo se entrambi presenti, formato pri_
+    # e tutti e quattro distinti. Un annuale sbagliato spegne
+    # solo l'annuale, mai il mensile gia' configurato.
+    _annual_ids = [PADDLE_PRICE_CREATOR_ANNUAL,
+                   PADDLE_PRICE_PRO_ANNUAL]
+    annual_ok = bool(
+        all(re.fullmatch(r"pri_[a-z0-9]{20,}", v)
+            for v in _annual_ids)
+        and len({PADDLE_PRICE_CREATOR, PADDLE_PRICE_PRO,
+                 *_annual_ids}) == 4)
     products_ok = all(
         not v or re.fullmatch(r"pro_[a-z0-9]{20,}", v)
         for v in (PADDLE_PRODUCT_CREATOR, PADDLE_PRODUCT_PRO))
@@ -901,7 +944,8 @@ def _paddle_config_state() -> dict[str, Any]:
             "api_key": bool(PADDLE_API_KEY),
             "webhook_secret": bool(PADDLE_WEBHOOK_SECRET),
             "price_creator": bool(PADDLE_PRICE_CREATOR),
-            "price_pro": bool(PADDLE_PRICE_PRO)}
+            "price_pro": bool(PADDLE_PRICE_PRO),
+            "annual_configured": annual_ok}
 PADDLE_CONFIG = _paddle_config_state()
 PADDLE_ENABLED = bool(PADDLE_CONFIG["configured"])
 PADDLE_API_BASE = ("https://sandbox-api.paddle.com"
@@ -934,35 +978,68 @@ def _live_mode_mismatch(acct: dict[str, Any] | None) -> bool:
                 or acct.get("stripe_subscription_id")
                 or acct.get("stripe_pending_checkout_id"))
 
-# V36 tetti veri (decisione Jack 14-12): tetti clip/mese vicini a
-# quanto si posta in un mese, anti-scorta (paga un mese, scarica
-# tutto, posta per mesi). Free max 10 clip/mese, Creator max 45,
-# Pro max 120. Crediti invariati: 1 credito = 1 minuto caricato.
-# I numeri clip sono MASSIMI ottenibili, non garantiti: dipendono
-# dai momenti forti del video. Niente watermark.
+# V151 specifica abbonamenti definitiva (documento Jack
+# 22-12-2026, sostituisce le decisioni precedenti in conflitto):
+# - quote separate: minuti elaborati, video elaborati, clip
+#   ESPORTATE (download/ZIP/publish). Anteprima di tutte le clip
+#   individuate entro il cap tecnico anteprima; il limite piano
+#   interviene all'export, non all'analisi.
+# - Free 720p, Creator/Pro 1080p, niente watermark, stessa
+#   qualita' AI in tutti i piani.
+# - Creator: collega YouTube e pubblica subito (niente
+#   programmazione). Pro: programmazione data/ora.
+# - Annuale Creator 99 / Pro 199 EUR IVA inclusa, quote
+#   rinnovate mensilmente dalla data di attivazione.
+# - Cap anteprima tecnico (render su host gratuito): Free 20,
+#   Creator 45, Pro 60 clip renderizzate per video; oltre, i
+#   momenti restano conteggiati come non renderizzati. Non e'
+#   un cap export: le esportabili restano 10/45/120 al mese.
 PLANS = {
     "free":    {"name": "Free",    "price_eur": 0,  "credits": 60,
-                "trial": False, "max_clips_job": 8, "max_clips_total": 10,
+                "price_eur_annual": 0, "videos_per_month": 10,
+                "trial": False, "max_clips_job": 20, "max_clips_total": 10,
                 "zip": False, "calendar_entries": 0,
                 "advanced_titles": False, "priority": False,
-                "youtube_auto": False, "youtube_free_lifetime": 0, "history_days": 7, "uhd_4k": False},
+                "youtube_channels": 0, "youtube_history": False,
+                "ai_titles": False, "ai_description": False,
+                "youtube_connect": False, "youtube_schedule": False,
+                "youtube_auto": False, "youtube_free_lifetime": 0,
+                "history_days": 7, "uhd_4k": False,
+                "output_w": 720, "output_h": 1280, "resolution": "720p"},
     "creator": {"name": "Creator", "price_eur": 12, "credits": 300,
-                "trial": False, "max_clips_job": 30, "max_clips_total": 45,
+                "price_eur_annual": 99, "videos_per_month": 30,
+                "trial": False, "max_clips_job": 45, "max_clips_total": 45,
                 "zip": True,  "calendar_entries": 100,
                 "advanced_titles": True, "priority": True,
-                "youtube_auto": False, "youtube_free_lifetime": 0, "history_days": 30, "uhd_4k": False},
+                "youtube_channels": 1, "youtube_history": False,
+                "ai_titles": True, "ai_description": False,
+                "youtube_connect": True, "youtube_schedule": False,
+                "youtube_auto": False, "youtube_free_lifetime": 0,
+                "history_days": 30, "uhd_4k": False,
+                "output_w": 1080, "output_h": 1920, "resolution": "1080p"},
     "pro":     {"name": "Pro",     "price_eur": 24, "credits": 900,
-                "trial": False, "max_clips_job": 40, "max_clips_total": 120,
+                "price_eur_annual": 199, "videos_per_month": 60,
+                "trial": False, "max_clips_job": 60, "max_clips_total": 120,
                 "zip": True,  "calendar_entries": 100,
                 "advanced_titles": True, "priority": True,
-                "youtube_auto": True, "youtube_free_lifetime": None, "history_days": 90, "uhd_4k": True},
+                "youtube_channels": 5, "youtube_history": True,
+                "ai_titles": True, "ai_description": True,
+                "youtube_connect": True, "youtube_schedule": True,
+                "youtube_auto": True, "youtube_free_lifetime": None,
+                "history_days": 90, "uhd_4k": True,
+                "output_w": 1080, "output_h": 1920, "resolution": "1080p"},
     "owner":   {"name": "Proprietario", "price_eur": 0, "credits": None,
+                "price_eur_annual": 0, "videos_per_month": None,
                 "trial": False, "max_clips_job": 100, "max_clips_total": None,
                 "zip": True,  "calendar_entries": 100,
                 "advanced_titles": True, "priority": True,
-                "youtube_auto": True, "history_days": 365, "uhd_4k": True},
+                "youtube_channels": 5, "youtube_history": True,
+                "ai_titles": True, "ai_description": True,
+                "youtube_connect": True, "youtube_schedule": True,
+                "youtube_auto": True, "history_days": 365, "uhd_4k": True,
+                "output_w": 1080, "output_h": 1920, "resolution": "1080p"},
 }
-# Anti-abuso Free mensile: 60 crediti rinnovabili ogni mese
+# Anti-abuso Free mensile: 60 minuti rinnovabili ogni mese
 # (decisione prodotto), tetto per IP anche lui mensile (chiave
 # _ip_trial include il periodo): 240 = quattro account Free pieni
 # dallo stesso IP, tollera IP condivisi senza regalare illimitato.
@@ -987,6 +1064,95 @@ def _period() -> str:
         return datetime.now(ZoneInfo("Europe/Rome")).strftime("%Y-%m")
     except Exception:
         return (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m")
+
+
+# --- V151 quote minuti/video/export -------------------------------
+# Contatori account: used=minuti, videos_used, exports_used.
+# clips_used resta il contatore legacy pre-V151 (prenotazioni a
+# generazione): serve solo ai rimborsi di job nati prima del
+# deploy, non decide piu' niente per i job nuovi.
+
+def _quota_reset_counters(acct: dict[str, Any]) -> None:
+    acct["used"] = 0
+    acct["clips_used"] = 0
+    acct["videos_used"] = 0
+    acct["exports_used"] = 0
+
+
+def _add_months_rome(ts: float, months: int = 1) -> float:
+    """Aggiunge mesi di calendario Europe/Rome conservando il
+    giorno ancora: 31 gen -> 28/29 feb -> 31 mar (il giorno
+    originale si conserva nell'ancora, qui si clampa solo il
+    mese corto). Ora locale conservata (DST incluso)."""
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Europe/Rome")
+    except Exception:
+        tz = timezone(timedelta(hours=1))
+    dt = datetime.fromtimestamp(ts, tz)
+    total = (dt.year * 12 + (dt.month - 1)) + int(months)
+    year, month0 = divmod(total, 12)
+    month = month0 + 1
+    # ultimo giorno del mese target
+    if month == 12:
+        nxt = datetime(year + 1, 1, 1, tzinfo=tz)
+    else:
+        nxt = datetime(year, month + 1, 1, tzinfo=tz)
+    last_day = (nxt - timedelta(days=1)).day
+    day = min(dt.day, last_day)
+    return dt.replace(year=year, month=month, day=day).timestamp()
+
+
+def _quota_cycle_key(acct: dict[str, Any]) -> str:
+    """Chiave del ciclo quote corrente: distingue i reset
+    mensili di un annuale (stesso paid_until per 12 mesi) dai
+    cicli mensili/Free, per rimborsi ed export ledger."""
+    if acct.get("paddle_interval") == "year" and acct.get(
+            "plan") in {"creator", "pro"}:
+        start = int(_safe_float(acct.get("quota_cycle_start")))
+        if start:
+            return f"quota:{start}"
+    return "period:" + _period()
+
+
+def _next_quota_reset_ts(acct: dict[str, Any],
+                         now: float | None = None) -> float:
+    """Prossimo rinnovo quote: annuale = ancora attivazione
+    +1 mese (regola mesi corti); mensile pagato = fine periodo
+    pagato; Free = primo del mese solare successivo."""
+    now = time.time() if now is None else now
+    plan = str(acct.get("plan") or "free")
+    if plan in {"creator", "pro"}:
+        if acct.get("paddle_interval") == "year":
+            nxt = _safe_float(acct.get("quota_next_reset"))
+            if nxt > now:
+                return nxt
+            anchor = _safe_float(acct.get("quota_anchor_at"))
+            if anchor:
+                cand = _add_months_rome(anchor, 1)
+                while cand <= now:
+                    cand = _add_months_rome(cand, 1) \
+                        if False else cand
+                    break
+                return cand
+        end = _safe_float(acct.get("paddle_current_period_end")) \
+            or _safe_float(acct.get("stripe_current_period_end"))
+        if end > now:
+            return end
+        return 0.0
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Europe/Rome")
+    except Exception:
+        tz = timezone(timedelta(hours=1))
+    dt = datetime.fromtimestamp(now, tz)
+    if dt.month == 12:
+        nxt = dt.replace(year=dt.year + 1, month=1, day=1,
+                         hour=0, minute=0, second=0, microsecond=0)
+    else:
+        nxt = dt.replace(month=dt.month + 1, day=1,
+                         hour=0, minute=0, second=0, microsecond=0)
+    return nxt.timestamp()
 
 
 # _safe_int/_safe_float unici in alto (union V56).
@@ -2310,6 +2476,8 @@ def _deleted_meta(data: dict[str, Any], identity: str) -> dict[str, Any]:
                                        _safe_int(raw.get("version"))),
                 "used": max(0, _safe_int(raw.get("used"))),
                 "clips_used": max(0, _safe_int(raw.get("clips_used"))),
+                "videos_used": max(0, _safe_int(raw.get("videos_used"))),
+                "exports_used": max(0, _safe_int(raw.get("exports_used"))),
                 "period": str(raw.get("period") or ""),
                 "stripe_status": str(raw.get("stripe_status") or ""),
                 "stripe_plan": str(raw.get("stripe_plan") or ""),
@@ -2455,15 +2623,22 @@ def _freeze_allowance_zero(acct: dict[str, Any]) -> None:
                        int(PLANS["free"]["credits"]))
     acct["clips_used"] = max(_safe_int(acct.get("clips_used")),
                              int(PLANS["free"]["max_clips_total"]))
+    # V151 freeze chiude anche video ed export Free.
+    acct["videos_used"] = max(
+        _safe_int(acct.get("videos_used")),
+        int(PLANS["free"]["videos_per_month"]))
+    acct["exports_used"] = max(
+        _safe_int(acct.get("exports_used")),
+        int(PLANS["free"]["max_clips_total"]))
 
 
 SUSPENDED_STATUSES = {"refunded", "disputed", "dispute_lost"}
 PAID_ACTIVE_STATUSES = {"active", "trialing", "past_due",
                         "action_required"}
-# Scadenze plausibili: piani mensili, mai oltre ~1 anno. Un
-# timestamp in millisecondi o un futuro assurdo NON e' una scadenza
-# valida (V57 fail-closed): vale come scaduto/assente.
-_MAX_EXPIRY_AHEAD = 366 * 86400
+# Scadenze plausibili: piani mensili e annuali (V151), mai oltre
+# ~13 mesi. Un timestamp in millisecondi o un futuro assurdo NON
+# e' una scadenza valida (V57 fail-closed): scaduto/assente.
+_MAX_EXPIRY_AHEAD = 400 * 86400
 
 
 def _plausible_expiry(value: Any, now: float | None = None) -> float:
@@ -4091,9 +4266,15 @@ def _downgrade_usage(acct: dict[str, Any], expiry_ts: Any = 0,
         acct["clips_used"] = max(
             _safe_int(acct.get("clips_used")),
             int(PLANS["free"]["max_clips_total"]))
+        # V151 niente doppio allowance video/export stesso mese.
+        acct["videos_used"] = max(
+            _safe_int(acct.get("videos_used")),
+            int(PLANS["free"]["videos_per_month"]))
+        acct["exports_used"] = max(
+            _safe_int(acct.get("exports_used")),
+            int(PLANS["free"]["max_clips_total"]))
     else:
-        acct["used"] = 0
-        acct["clips_used"] = 0
+        _quota_reset_counters(acct)
         acct["ip_used"] = {}
 
 
@@ -4126,9 +4307,29 @@ def _normalize_account(acct: dict[str, Any]) -> dict[str, Any]:
     acct["plan"] = plan
     acct.setdefault("used", 0)
     acct.setdefault("clips_used", 0)
+    acct.setdefault("videos_used", 0)
+    acct.setdefault("exports_used", 0)
     acct.setdefault("ip_used", {})
-    for _f in ("used", "clips_used"):
+    for _f in ("used", "clips_used", "videos_used", "exports_used"):
         acct[_f] = max(0, _safe_int(acct.get(_f)))
+    # V151 intervallo/ancora quote/export ledger sanitizzati.
+    if acct.get("paddle_interval") not in {"month", "year"}:
+        acct.pop("paddle_interval", None)
+    for _tf in ("plan_activated_at", "quota_anchor_at",
+                "quota_cycle_start", "quota_next_reset"):
+        if acct.get(_tf):
+            acct[_tf] = int(max(0, _safe_float(acct.get(_tf))))
+    _exp = acct.get("exported_clips")
+    if "exported_clips" in acct and not isinstance(_exp, dict):
+        acct["exported_clips"] = {}
+    elif isinstance(_exp, dict):
+        _clean_exp = {}
+        for _k, _v in list(_exp.items())[-2000:]:
+            if isinstance(_k, str) and ":" in _k \
+                    and isinstance(_v, list) and len(_v) >= 2:
+                _clean_exp[_k[:120]] = [
+                    _safe_float(_v[0]), str(_v[1])[:60]]
+        acct["exported_clips"] = _clean_exp
     if not isinstance(acct.get("ip_used"), dict):
         acct["ip_used"] = {}
     else:
@@ -4394,13 +4595,48 @@ def _normalize_account(acct: dict[str, Any]) -> dict[str, Any]:
                 acct, max(_pend, _consume_expired_freeze(acct, now)),
                 cap_on_expiry_month=True)
             return acct
+    # V151 annuale: quote rinnovate ogni mese dall'attivazione
+    # anche se l'addebito e' annuale. Reset lazy alla prima
+    # lettura dopo la data, mai oltre il periodo pagato (+grazia
+    # gia' gestita sopra: qui il piano pagato e' ancora attivo).
+    # Dormiente piu' mesi: un solo reset, niente accumulo.
+    if plan in {"creator", "pro"} \
+            and acct.get("paddle_interval") == "year" \
+            and _paid_active(acct, now):
+        _anchor = _safe_float(acct.get("quota_anchor_at"))
+        _next = _safe_float(acct.get("quota_next_reset"))
+        if _anchor and not _next:
+            _next = _add_months_rome(_anchor, 1)
+            acct["quota_next_reset"] = int(_next)
+            acct.setdefault("quota_cycle_start", int(_anchor))
+        if _next and now >= _next:
+            _quota_reset_counters(acct)
+            acct["period"] = _period()
+            # Avanza dall'ancora originale (giorno conservato,
+            # mesi corti clampati) fino alla prossima futura.
+            _start = _next
+            if _anchor:
+                for _k in range(1, 25):
+                    _cand = _add_months_rome(_anchor, _k)
+                    if _cand > now:
+                        _start = _add_months_rome(_anchor, _k - 1) \
+                            if _k > 1 else _anchor
+                        acct["quota_next_reset"] = int(_cand)
+                        break
+                else:
+                    acct["quota_next_reset"] = int(
+                        _add_months_rome(_next, 1))
+            else:
+                acct["quota_next_reset"] = int(
+                    _add_months_rome(_next, 1))
+            acct["quota_cycle_start"] = int(_start)
     # Crediti pagati: rinnovo SOLO ciclo Stripe/entitlement, non
     # mese solare (paid_cycle include entitlement dispute-won anche
     # senza subscription attiva).
     paid_cycle = _paid_active(acct, now)
     if acct.get("period") != _period() and not paid_cycle:
-        acct.update({"period": _period(), "used": 0, "clips_used": 0,
-                     "ip_used": {}})
+        acct.update({"period": _period(), "ip_used": {}})
+        _quota_reset_counters(acct)
     elif acct.get("period") != _period():
         acct["period"] = _period()
     return acct
@@ -4410,7 +4646,8 @@ def _normalize_account(acct: dict[str, Any]) -> dict[str, Any]:
 # snapshot "light" usati da sessione/piano/presenza/account pubblico:
 # copiarli a ogni richiesta senza rate limit saturava CPU e lock.
 _ACCOUNT_LIGHT_EXCLUDE = frozenset(
-    {"_job_charges", "_job_refunds", "_job_reserves"})
+    {"_job_charges", "_job_refunds", "_job_reserves",
+     "exported_clips"})
 
 
 def _account_snapshot_full(
@@ -4486,14 +4723,17 @@ def get_account(identity: str, ip: str = "") -> dict[str, Any]:
         acct = data.get(key)
         if not isinstance(acct, dict):
             acct = {"plan": "free", "period": _period(), "used": 0,
-                    "clips_used": 0, "ip_used": {},
-                    "created_at": time.time()}
+                    "clips_used": 0, "videos_used": 0,
+                    "exports_used": 0, "exported_clips": {},
+                    "ip_used": {}, "created_at": time.time()}
             if _is_deleted_identity(data, identity):
                 # Account eliminato: niente resurrezione con crediti
                 # freschi da una vecchia sessione (uso tombstone).
                 _meta = _deleted_meta(data, identity)
                 acct["used"] = _meta.get("used", 0)
                 acct["clips_used"] = _meta.get("clips_used", 0)
+                acct["videos_used"] = _meta.get("videos_used", 0)
+                acct["exports_used"] = _meta.get("exports_used", 0)
                 if _meta.get("stripe_status"):
                     acct["stripe_status"] = _meta["stripe_status"]
                 if _meta.get("stripe_mode"):
@@ -4620,16 +4860,27 @@ def _billing_public(acct: dict[str, Any] | None = None) -> dict[str, Any]:
     _has_customer = bool(acct.get("paddle_customer_id")) \
         if _provider == "paddle" else bool(
             acct.get("stripe_customer_id"))
+    _interval = str(acct.get("paddle_interval") or "")
+    if _interval not in {"month", "year"}:
+        _interval = "month" if _plan in {"creator", "pro"} else ""
     return {"billing_enabled": PADDLE_ENABLED,
             "billing_provider": "paddle",
             "billing_mode": BILLING_MODE,
             "paddle_env": PADDLE_ENV,
+            "annual_available": bool(
+                PADDLE_ENABLED
+                and PADDLE_CONFIG.get("annual_configured")),
             "can_checkout": _can_checkout,
             "checkout_block_reason": _block,
             "subscription": {
                 "provider": _provider,
                 "plan": _plan,
                 "status": _status,
+                "interval": _interval,
+                "activated_at": acct.get("plan_activated_at") or None,
+                "quota_reset_at": (
+                    int(_next_quota_reset_ts(acct)) or None),
+                "next_charge_at": _period_end,
                 "current_period_end": _period_end,
                 "cancel_at_period_end": bool(
                     acct.get("paddle_cancel_at_period_end")
@@ -4707,6 +4958,12 @@ def account_public(identity: str, ip: str = "", owner: bool = False) -> dict[str
                     "picture": _a.get("picture", "")}
         return {"plan": "owner", "plan_name": "Proprietario", "owner": True,
                 "credits_total": None, "credits_used": 0, "credits_left": None,
+                "minutes_total": None, "minutes_used": 0,
+                "minutes_left": None,
+                "videos_total": None, "videos_used": 0,
+                "videos_left": None,
+                "exports_total": None, "exports_used": 0,
+                "exports_left": None,
                 "clips_total": None, "clips_used": 0, "clips_left": None,
                 "trial": False, "logged_in": logged, "user": user,
                 "identity_key": _identity_key,
@@ -4721,6 +4978,12 @@ def account_public(identity: str, ip: str = "", owner: bool = False) -> dict[str
                 "identity_key": _identity_key,
                 "credits_total": PLANS["free"]["credits"], "credits_used": 0,
                 "credits_left": 0, "period": _period(),
+                "minutes_total": PLANS["free"]["credits"],
+                "minutes_used": 0, "minutes_left": 0,
+                "videos_total": PLANS["free"]["videos_per_month"],
+                "videos_used": 0, "videos_left": 0,
+                "exports_total": PLANS["free"]["max_clips_total"],
+                "exports_used": 0, "exports_left": 0,
                 "clips_total": PLANS["free"]["max_clips_total"],
                 "clips_used": 0, "clips_left": 0, "trial": False,
                 **_billing_public(),
@@ -4738,7 +5001,10 @@ def account_public(identity: str, ip: str = "", owner: bool = False) -> dict[str
     total = PLANS[plan]["credits"]
     used = max(0, _safe_int(acct.get("used")))
     clips_total = PLANS[plan]["max_clips_total"]
-    clips_used = max(0, _safe_int(acct.get("clips_used")))
+    # V151 clips_* = clip ESPORTATE (download/ZIP/publish).
+    exports_used = max(0, _safe_int(acct.get("exports_used")))
+    videos_total = PLANS[plan]["videos_per_month"]
+    videos_used = max(0, _safe_int(acct.get("videos_used")))
     user = {"email": acct.get("email", ""), "name": acct.get("name", ""),
             "picture": acct.get("picture", "")}
     return {"plan": plan, "plan_name": PLANS[plan]["name"], "owner": False,
@@ -4746,9 +5012,18 @@ def account_public(identity: str, ip: str = "", owner: bool = False) -> dict[str
             "identity_key": _identity_key,
             "credits_total": total, "credits_used": used,
             "credits_left": max(0, total - used), "period": acct.get("period"),
-            "clips_total": clips_total, "clips_used": clips_used,
+            "minutes_total": total, "minutes_used": used,
+            "minutes_left": max(0, total - used),
+            "videos_total": videos_total, "videos_used": videos_used,
+            "videos_left": (None if videos_total is None else
+                            max(0, videos_total - videos_used)),
+            "exports_total": clips_total,
+            "exports_used": exports_used,
+            "exports_left": (None if clips_total is None else
+                             max(0, clips_total - exports_used)),
+            "clips_total": clips_total, "clips_used": exports_used,
             "clips_left": (None if clips_total is None
-                           else max(0, clips_total - clips_used)),
+                           else max(0, clips_total - exports_used)),
             "ip_credits_left": ip_credits_left,
             "ip_clips_left": ip_clips_left,
             "trial": bool(PLANS[plan].get("trial")),
@@ -4851,8 +5126,9 @@ def charge_credits(identity: str, ip: str, cost: int,
             if _is_deleted_identity(data, identity):
                 return False, account_public(identity, ip)
             acct = {"plan": "free", "period": _period(), "used": 0,
-                    "clips_used": 0, "ip_used": {},
-                    "created_at": time.time()}
+                    "clips_used": 0, "videos_used": 0,
+                    "exports_used": 0, "exported_clips": {},
+                    "ip_used": {}, "created_at": time.time()}
             data[key] = acct
         _normalize_account(acct)
         _was_refunded = False
@@ -4873,6 +5149,11 @@ def charge_credits(identity: str, ip: str, cost: int,
         plan = acct["plan"]
         total = PLANS[plan]["credits"]
         used = max(0, _safe_int(acct.get("used")))
+        # V151 quota video: stesso addebito atomico dei minuti,
+        # idempotente per job (ledger sotto). Errore server con
+        # zero clip consegnate = rimborso video (refund_video_once).
+        videos_total = PLANS[plan]["videos_per_month"]
+        videos_used = max(0, _safe_int(acct.get("videos_used")))
         ip_key = _ip_trial_key("c", _period(), ip)
         ip_map = _purge_ip_trial(data)
         # Anti-abuso: anche creando tanti account, da uno stesso IP
@@ -4884,11 +5165,14 @@ def charge_credits(identity: str, ip: str, cost: int,
             max(0, _safe_int(ip_map.get(_legacy)))
             if _legacy != ip_key else 0)
         if used + cost > total or (
+                videos_total is not None
+                and videos_used + 1 > videos_total) or (
                 plan == "free"
                 and ip_total + cost > FREE_IP_TRIAL_CREDIT_CAP):
             _save_accounts(data)
             return False, account_public(identity, ip)
         acct["used"] = used + cost
+        acct["videos_used"] = videos_used + 1
         if plan == "free":
             ip_map[ip_key] = ip_total + cost
             ip_map.pop(_legacy, None)
@@ -4912,6 +5196,7 @@ def charge_credits(identity: str, ip: str, cost: int,
             # replace), quindi addebito non persistito = non
             # addebitato davvero, anche rileggendo da disco/cache.
             acct["used"] = used
+            acct["videos_used"] = videos_used
             if plan == "free":
                 ip_map[ip_key] = ip_total
             return False, account_public(identity, ip)
@@ -4927,84 +5212,293 @@ def reserve_clips(identity: str, plan: str, wanted: int,
                   ip: str = "",
                   ip_out: dict[str, Any] | None = None,
                   job_id: str = "") -> int:
-    """Prenota clip consegnabili rispettando cap video+totale piano.
+    """V151: quante clip renderizzare in ANTEPRIMA per questo video.
 
-    Ritorna quante clip si possono davvero consegnare ora. Il resto
-    resta 'bloccato' ed e' l'upsell onesto: le abbiamo trovate, il
-    piano superiore le sblocca tutte.
-    """
+    Il limite piano (10/45/120) vale all'export
+    (download/ZIP/publish, consume_exports), non all'analisi:
+    qui si applica solo il cap tecnico anteprima per piano
+    (Free 20, Creator 45, Pro 60, owner 100) per non esplodere
+    CPU/disco dell'host gratuito renderizzando centinaia di
+    clip mai esportate. Nessun contatore mensile viene toccato:
+    export esauriti non bloccano analisi e anteprima.
+    Ledger _job_reserves conservato per idempotenza restore e
+    rimborsi legacy (ip quota sempre 0 nei job nuovi)."""
     wanted = _safe_int(wanted, -1) if not isinstance(wanted, bool) else -1
     if wanted <= 0 or not str(identity or "").strip():
         return 0
     if plan == "owner":
-        return wanted
+        return min(wanted, int(PLANS["owner"]["max_clips_job"]))
     _reserve_period = _period()
     _reserve_cycle = current_cycle_id(identity)
     with ACCOUNTS_LOCK:
         data = _load_accounts()
         acct = data.get(_anon_key(identity))
         if not isinstance(acct, dict):
-            # Mai creare un account (magari Pro) dal nulla: se non
-            # esiste o è stato eliminato, zero clip.
             return 0
         _normalize_account(acct)
-        _was_refunded = False
         if job_id:
             _prev = _job_ledger(acct, "_job_reserves").get(job_id)
             _was_refunded = _refund_already_in_ledger(
                 _job_ledger(acct, "_job_refunds"),
                 job_id + ":undelivered-clips", "clips")
-            if _was_refunded:
-                _prev = None
-            # V86 ledger a 0 non blocca il retry stesso job dopo
-            # upgrade/rimborso clip: 0 prenotate non e' un esito
-            # da idempotenza, si ricalcola. Solo >0 e' vincolante.
-            if isinstance(_prev, list) and len(_prev) >= 2 \
-                    and _safe_int(_prev[0]) > 0:
+            if not _was_refunded and isinstance(_prev, list) \
+                    and len(_prev) >= 2 and _safe_int(_prev[0]) > 0:
                 if ip_out is not None:
                     ip_out["ip_clips_reserved"] = max(
                         0, _safe_int(_prev[1]))
-                return max(0, _safe_int(_prev[0]))
-        # Il piano vero e' quello sull'account ORA, non quello
-        # fotografato all'upload (upgrade/downgrade in coda).
+                return min(wanted, max(0, _safe_int(_prev[0])))
+        # Piano vero ORA (upgrade/downgrade in coda conta).
         spec = PLANS.get(acct.get("plan"), PLANS["free"])
-        cap = min(wanted, int(spec["max_clips_job"]))
-        total = spec["max_clips_total"]
-        used = max(0, _safe_int(acct.get("clips_used")))
-        allowed = cap if total is None else max(0, min(cap, total - used))
-        # V57 cap clip IP mensile Free: 40/mese dallo stesso IP
-        # (4 account Free pieni), come i crediti. Senza IP (vecchi
-        # chiamanti) nessun cap aggiuntivo; paganti non toccati.
-        ip_map = _purge_ip_trial(data)
-        ip_key = _ip_trial_key("k", _period(), ip) if ip else ""
-        ip_used = (max(0, _safe_int(ip_map.get(ip_key)))
-                   if ip_key else 0)
-        _ip_capped = bool(ip_key and acct.get("plan") == "free")
-        if _ip_capped:
-            allowed = max(0, min(allowed, FREE_IP_CLIP_CAP - ip_used))
-        acct["clips_used"] = used + allowed
-        if _ip_capped and allowed:
-            ip_map[ip_key] = ip_used + allowed
+        allowed = min(wanted, int(spec["max_clips_job"]))
         if job_id and allowed > 0:
             _job_ledger(acct, "_job_reserves")[job_id] = [
-                allowed, allowed if _ip_capped else 0,
-                _reserve_period, _reserve_cycle, time.time()]
-            if _was_refunded and allowed:
-                _rl = _job_ledger(acct, "_job_refunds")
-                for _k in [k for k in _rl if isinstance(k, str)
-                           and k.startswith(job_id + ":")
-                           and "clips" in k]:
-                    _rl.pop(_k, None)
+                allowed, 0, _reserve_period, _reserve_cycle,
+                time.time()]
+            try:
+                _save_accounts(data, strict=True)
+            except OSError:
+                return 0
+        if ip_out is not None:
+            ip_out["ip_clips_reserved"] = 0
+        return allowed
+
+
+def refund_video_once(identity: str, job_id: str) -> bool:
+    """V151 rimborso quota video: errore server / zero clip.
+
+    Idempotente per job (ledger _job_refunds), solo se l'addebito
+    job esiste e il ciclo quote e' ancora quello dell'addebito:
+    un rimborso a cavallo di reset non crea video gratis nel
+    ciclo nuovo. True = applicato/gia' applicato/terminale."""
+    if not job_id or not str(identity).startswith("google:"):
+        return True
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        acct = data.get(_anon_key(identity))
+        if not isinstance(acct, dict):
+            return True
+        _normalize_account(acct)
+        key = job_id + ":video-refund"
+        led = _job_ledger(acct, "_job_refunds")
+        if key in led:
+            return True
+        charge = _job_ledger(acct, "_job_charges").get(job_id)
+        if not isinstance(charge, list) or len(charge) < 4:
+            return True  # mai addebitato: niente da rimborsare
+        period = charge[2] if isinstance(charge[2], str) else ""
+        cycle = charge[3] if isinstance(charge[3], str) else ""
+        if not _refund_cycle_ok(acct, period, cycle):
+            led[key] = [0, time.time()]
+            try:
+                _save_accounts(data, strict=True)
+            except OSError:
+                return False
+            return True
+        acct["videos_used"] = max(
+            0, _safe_int(acct.get("videos_used")) - 1)
+        led[key] = [1, time.time()]
         try:
             _save_accounts(data, strict=True)
         except OSError:
-            acct["clips_used"] = used
-            if _ip_capped and allowed:
-                ip_map[ip_key] = ip_used
-            return 0
-        if ip_out is not None:
-            ip_out["ip_clips_reserved"] = allowed if _ip_capped else 0
-        return allowed
+            return False
+        return True
+
+
+def _seed_legacy_exports(data: dict[str, Any], key: str,
+                         acct: dict[str, Any]) -> None:
+    """V151 transizione: clip di job esistenti gia' contate a
+    generazione col vecchio modello = gia' esportate, senza
+    incrementare exports_used (niente doppio conteggio). Una
+    volta sola per account; job scaduti non ricostruibili."""
+    if acct.get("v151_export_seeded"):
+        return
+    identity = "google:" + str(acct.get("google_sub") or "")
+    exported = acct.get("exported_clips")
+    if not isinstance(exported, dict):
+        exported = {}
+    try:
+        jobs_dir = DATA_DIR / "jobs"
+        for job_dir in jobs_dir.iterdir():
+            job_file = job_dir / "job.json"
+            if not job_file.is_file():
+                continue
+            try:
+                raw = _read_json_dict(job_file)
+            except Exception:
+                raw = None
+            if not isinstance(raw, dict) \
+                    or raw.get("identity") != identity:
+                continue
+            job_id = str(raw.get("id") or job_dir.name)
+            for name in _delivered_file_names(raw.get("clips")):
+                if name.endswith(".mp4"):
+                    exported.setdefault(
+                        f"{job_id}:{name}",
+                        [time.time(), "legacy"])
+    except OSError:
+        pass
+    acct["exported_clips"] = exported
+    acct["v151_export_seeded"] = True
+
+
+def consume_exports(identity: str, job_id: str,
+                    filenames: list[str],
+                    owner: bool = False) -> dict[str, Any]:
+    """V151 conteggio export atomico all-or-nothing.
+
+    Download MP4, ZIP (solo clip nuove) e publish YouTube
+    passano da qui: clip gia' esportata non riconta mai
+    (ri-download gratis anche il mese dopo), nuove contano 1
+    ciascuna contro exports_used del ciclo corrente. Se le
+    nuove superano il residuo: rifiuto intero, nessun conteggio
+    parziale. Owner illimitato (marca comunque le esportate
+    dell'account Google collegato, se presente)."""
+    names = list(dict.fromkeys(
+        str(f) for f in filenames
+        if isinstance(f, str) and f.endswith(".mp4")))
+    if not names:
+        return {"ok": True, "new": [], "already": [],
+                "exports_left": None}
+    if owner and not str(identity).startswith("google:"):
+        return {"ok": True, "new": names, "already": [],
+                "exports_left": None, "unlimited": True}
+    if not str(identity).startswith("google:"):
+        return {"ok": False, "code": "login_required",
+                "new": [], "already": [], "exports_left": 0}
+    key = _anon_key(identity)
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        acct = data.get(key)
+        if not isinstance(acct, dict) or _is_deleted_identity(
+                data, identity):
+            return {"ok": False, "code": "login_required",
+                    "new": [], "already": [], "exports_left": 0}
+        _normalize_account(acct)
+        _seed_legacy_exports(data, key, acct)
+        exported = acct.get("exported_clips")
+        if not isinstance(exported, dict):
+            exported = {}
+            acct["exported_clips"] = exported
+        # Prune: record oltre 400 giorni via (job scaduti da
+        # tempo); tetto duro 2000 voci, le piu' vecchie prima.
+        _cut = time.time() - 400 * 86400
+        for _k in [k for k, v in exported.items()
+                   if not isinstance(v, list)
+                   or _safe_float(v[0] if v else 0) < _cut]:
+            exported.pop(_k, None)
+        while len(exported) > 2000:
+            exported.pop(next(iter(exported)), None)
+        already = [n for n in names
+                   if f"{job_id}:{n}" in exported]
+        new = [n for n in names if n not in already]
+        plan = str(acct.get("plan") or "free")
+        total = PLANS.get(plan, PLANS["free"])["max_clips_total"]
+        used = max(0, _safe_int(acct.get("exports_used")))
+        if owner:
+            total = None
+        if total is not None and used + len(new) > int(total):
+            try:
+                _save_accounts(data, strict=True)
+            except OSError:
+                pass
+            return {"ok": False, "code": "exports_exhausted",
+                    "new": [], "already": already,
+                    "needed": len(new),
+                    "exports_left": max(0, int(total) - used),
+                    "exports_total": int(total), "plan": plan}
+        cycle = _quota_cycle_key(acct)
+        now = time.time()
+        for name in new:
+            exported[f"{job_id}:{name}"] = [now, cycle]
+        if new and not owner:
+            acct["exports_used"] = used + len(new)
+        try:
+            _save_accounts(data, strict=True)
+        except OSError:
+            return {"ok": False, "code": "disk_full",
+                    "new": [], "already": already,
+                    "exports_left": (None if total is None else
+                                     max(0, int(total) - used))}
+        return {"ok": True, "new": new, "already": already,
+                "exports_left": (None if total is None else
+                                 max(0, int(total)
+                                     - _safe_int(
+                                         acct.get("exports_used")))),
+                "exports_total": total, "plan": plan}
+
+
+def release_exports(identity: str, job_id: str,
+                    filenames: list[str]) -> bool:
+    """Rilascia export contati in questo ciclo (publish fallita
+    in modo certo prima dell'upload). Solo voci del ciclo
+    corrente: una clip esportata in un ciclo precedente resta
+    esportata e non libera quota nuova."""
+    names = [str(f) for f in filenames if f]
+    if not names or not str(identity).startswith("google:"):
+        return True
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        acct = data.get(_anon_key(identity))
+        if not isinstance(acct, dict):
+            return True
+        _normalize_account(acct)
+        exported = acct.get("exported_clips")
+        if not isinstance(exported, dict):
+            return True
+        cycle = _quota_cycle_key(acct)
+        released = 0
+        for name in names:
+            rec = exported.get(f"{job_id}:{name}")
+            if isinstance(rec, list) and len(rec) >= 2 \
+                    and str(rec[1]) == cycle:
+                exported.pop(f"{job_id}:{name}", None)
+                released += 1
+        if released:
+            acct["exports_used"] = max(
+                0, _safe_int(acct.get("exports_used")) - released)
+            try:
+                _save_accounts(data, strict=True)
+            except OSError:
+                return False
+        return True
+
+
+def exports_precheck(identity: str, job_id: str,
+                     filenames: list[str],
+                     owner: bool = False) -> dict[str, Any]:
+    """Sola lettura per UI: l'export passerebbe? Non conta."""
+    names = list(dict.fromkeys(
+        str(f) for f in filenames
+        if isinstance(f, str) and f.endswith(".mp4")))
+    if owner or not names:
+        return {"ok": True, "needed": 0, "exports_left": None}
+    if not str(identity).startswith("google:"):
+        return {"ok": False, "code": "login_required",
+                "needed": len(names), "exports_left": 0}
+    key = _anon_key(identity)
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        acct = data.get(key)
+        if not isinstance(acct, dict):
+            return {"ok": False, "code": "login_required",
+                    "needed": len(names), "exports_left": 0}
+        _normalize_account(acct)
+        _seed_legacy_exports(data, key, acct)
+        try:
+            _save_accounts(data, strict=True)
+        except OSError:
+            pass
+        exported = acct.get("exported_clips") or {}
+        new = [n for n in names if f"{job_id}:{n}" not in exported]
+        plan = str(acct.get("plan") or "free")
+        total = PLANS.get(plan, PLANS["free"])["max_clips_total"]
+        used = max(0, _safe_int(acct.get("exports_used")))
+        left = None if total is None else max(0, int(total) - used)
+        return {"ok": left is None or len(new) <= left,
+                "code": "" if left is None or len(new) <= left
+                else "exports_exhausted",
+                "needed": len(new), "exports_left": left,
+                "exports_total": total, "plan": plan}
 
 
 def current_cycle_id(identity: str) -> str:
@@ -5019,6 +5513,13 @@ def current_cycle_id(identity: str) -> str:
     except Exception:
         acct = None
     if isinstance(acct, dict) and _paid_active(acct):
+        # V151 annuale Paddle: paid_until uguale per 12 reset
+        # mensili; il ciclo vero e' l'inizio ciclo quote,
+        # altrimenti rimborsi del mese scorso toccano il nuovo.
+        if acct.get("paddle_interval") == "year":
+            _qs = int(_safe_float(acct.get("quota_cycle_start")))
+            if _qs:
+                return f"quota:{_qs}"
         # V57: ciclo fattura/sub SOLO per piano pagato attivo. Un
         # Free con vecchia invoice/sub non eredita quel ciclo:
         # il suo ciclo e' il periodo solare corrente.
@@ -5051,6 +5552,11 @@ def _refund_cycle_ok(acct: dict[str, Any], period: str, cycle: str) -> bool:
                    else f"sub:{sub}:{pend}" if sub and pend
                    else f"ent:{ent}" if ent > time.time()
                    else cur)
+            if acct.get("paddle_interval") == "year":
+                _qs = int(_safe_float(
+                    acct.get("quota_cycle_start")))
+                if _qs:
+                    cur = f"quota:{_qs}"
         return cycle == cur
     # Senza ciclo: periodo dichiarato deve essere quello corrente;
     # vuoto = job legacy pre-campo, vale il periodo account attuale.
@@ -5427,6 +5933,11 @@ def record_cancellation_event(name: str = "", email: str = "",
 # (normalize), quelle live restano bloccanti finche' attive.
 FREE_YOUTUBE_LIFETIME = 0  # V136: Free5 rimosso da Jack
 PADDLE_PLAN_AMOUNTS = {"creator": 1200, "pro": 2400}
+# V151 importi attesi per (piano, intervallo), centesimi EUR
+# IVA inclusa: mensile 12/24, annuale 99/199.
+PADDLE_PRICE_AMOUNTS = {
+    ("creator", "month"): 1200, ("creator", "year"): 9900,
+    ("pro", "month"): 2400, ("pro", "year"): 19900}
 PADDLE_EVENTS = {
     "subscription.created", "subscription.activated",
     "subscription.updated", "subscription.canceled",
@@ -5440,17 +5951,28 @@ PADDLE_EVENTS = {
 _PADDLE_ID_RE = re.compile(r"^(?:ctm|sub|txn|adj|pri|pro)_[a-z0-9]{20,}$")
 
 
-def _paddle_price_plan(price_id: Any) -> str:
+def _paddle_price_info(price_id: Any) -> tuple[str, str]:
+    """(piano, intervallo) dal price ID configurato, o ("","")."""
     pid = str(price_id or "")
     if pid and pid == PADDLE_PRICE_CREATOR:
-        return "creator"
+        return "creator", "month"
     if pid and pid == PADDLE_PRICE_PRO:
-        return "pro"
-    return ""
+        return "pro", "month"
+    if pid and PADDLE_PRICE_CREATOR_ANNUAL \
+            and pid == PADDLE_PRICE_CREATOR_ANNUAL:
+        return "creator", "year"
+    if pid and PADDLE_PRICE_PRO_ANNUAL \
+            and pid == PADDLE_PRICE_PRO_ANNUAL:
+        return "pro", "year"
+    return "", ""
 
 
-def _paddle_items_plan(obj: dict[str, Any]) -> str:
-    plans = set()
+def _paddle_price_plan(price_id: Any) -> str:
+    return _paddle_price_info(price_id)[0]
+
+
+def _paddle_items_info(obj: dict[str, Any]) -> tuple[str, str]:
+    infos = set()
     items = obj.get("items") if isinstance(obj, dict) else None
     if isinstance(items, list):
         for item in items[:20]:
@@ -5460,13 +5982,17 @@ def _paddle_items_plan(obj: dict[str, Any]) -> str:
             pid = price.get("id") if isinstance(price, dict) else ""
             pid = pid or item.get("price_id") or ""
             if _safe_int(item.get("quantity") or 1) != 1:
-                return ""
-            plan = _paddle_price_plan(pid)
-            if plan:
-                plans.add(plan)
+                return "", ""
+            info = _paddle_price_info(pid)
+            if info[0]:
+                infos.add(info)
             elif pid:
-                return ""
-    return plans.pop() if len(plans) == 1 else ""
+                return "", ""
+    return infos.pop() if len(infos) == 1 else ("", "")
+
+
+def _paddle_items_plan(obj: dict[str, Any]) -> str:
+    return _paddle_items_info(obj)[0]
 
 
 def _paddle_iso_ts(value: Any) -> float:
@@ -5555,8 +6081,7 @@ def _paddle_reset_cycle(acct: dict[str, Any], plan: str,
         seen = []
     if cycle_key and cycle_key in seen:
         return False
-    acct["used"] = 0
-    acct["clips_used"] = 0
+    _quota_reset_counters(acct)
     acct["period"] = _period()
     acct["paddle_cycle_plan"] = plan
     if cycle_key:
@@ -5565,29 +6090,50 @@ def _paddle_reset_cycle(acct: dict[str, Any], plan: str,
 
 
 def _paddle_grant(acct: dict[str, Any], plan: str, end: float,
-                  cycle_key: str = "", status: str = "active") -> bool:
+                  cycle_key: str = "", status: str = "active",
+                  interval: str = "") -> bool:
     if plan not in {"creator", "pro"}:
         return False
     now = time.time()
+    if interval not in {"month", "year"}:
+        interval = str(acct.get("paddle_interval") or "month")
+        if interval not in {"month", "year"}:
+            interval = "month"
     if not end or end <= now:
-        end = now + 32 * 86400
+        end = now + (366 if interval == "year" else 32) * 86400
     previous_plan = str(acct.get("plan") or "free")
+    previous_interval = str(acct.get("paddle_interval") or "")
     acct["plan"] = plan
     acct["paddle_plan"] = plan
     acct["paddle_status"] = status
+    acct["paddle_interval"] = interval
     acct["paddle_current_period_end"] = int(end)
     acct["paddle_paid_until"] = int(end)
     acct.pop("stripe_freeze_until", None)
     acct.pop("stripe_entitlement_until", None)
     acct.pop("stripe_entitlement_kind", None)
     # Nuovo ciclo pagato o primo grant: allowance piena una volta.
-    # Upgrade a meta' ciclo: uso conservato (niente doppio pieno).
+    # Upgrade/cambio intervallo a meta' ciclo (proration, niente
+    # cycle_key): uso conservato, niente doppio pieno.
+    _reset_done = False
     if cycle_key:
-        _paddle_reset_cycle(acct, plan, cycle_key)
+        _reset_done = _paddle_reset_cycle(acct, plan, cycle_key)
     elif previous_plan == "free":
-        acct["used"] = 0
-        acct["clips_used"] = 0
+        _quota_reset_counters(acct)
         acct["period"] = _period()
+        _reset_done = True
+    if _reset_done or not acct.get("plan_activated_at"):
+        acct["plan_activated_at"] = int(now)
+    if interval == "year":
+        if _reset_done or previous_interval != "year" \
+                or not acct.get("quota_anchor_at"):
+            # Ancora quote = attivazione/rinnovo annuale (o
+            # passaggio a annuale): reset mensile da qui.
+            acct["quota_anchor_at"] = int(now)
+            acct["quota_cycle_start"] = int(now)
+            acct["quota_next_reset"] = int(_add_months_rome(now, 1))
+    else:
+        acct.pop("quota_next_reset", None)
     if plan == "pro":
         try:
             globals()["_free_publish_reconcile_account"](acct, release_queued=True)
@@ -5716,10 +6262,25 @@ def _legacy_stripe_active(acct: dict[str, Any]) -> bool:
 
 
 def create_paddle_checkout(identity: str, plan_wanted: str,
-                           origin: str) -> tuple[int, dict[str, Any]]:
-    """Config overlay Paddle.js; nessun piano attivato qui."""
+                           origin: str,
+                           interval: str = "month"
+                           ) -> tuple[int, dict[str, Any]]:
+    """Config overlay Paddle.js; nessun piano attivato qui.
+
+    V151 intervallo month/year: annuale senza prezzi annuali
+    configurati = errore chiaro, nessun addebito, mai fingere.
+    Chi e' gia' abbonato cambia piano/intervallo dal portale
+    Paddle (niente secondo checkout = niente doppio addebito)."""
     if plan_wanted not in {"creator", "pro"}:
         return 400, {"ok": False, "error": "Piano non valido."}
+    if interval not in {"month", "year"}:
+        return 400, {"ok": False, "error": "Modalita' non valida."}
+    if interval == "year" and not PADDLE_CONFIG.get(
+            "annual_configured"):
+        return 503, {"ok": False, "code": "annual_not_configured",
+                     "error": ("Prezzi annuali non ancora "
+                               "configurati. Nessun addebito: "
+                               "puoi scegliere il mensile.")}
     if not PADDLE_ENABLED:
         return 503, {"ok": False, "code": "billing_not_active",
                      "error": ("Pagamenti Paddle non ancora "
@@ -5762,8 +6323,8 @@ def create_paddle_checkout(identity: str, plan_wanted: str,
                                    "e riprova.")}
         token = uuid.uuid4().hex
         acct["paddle_checkout_pending"] = {
-            "plan": plan_wanted, "at": now, "token": token,
-            "env": PADDLE_ENV}
+            "plan": plan_wanted, "interval": interval,
+            "at": now, "token": token, "env": PADDLE_ENV}
         acct["paddle_env"] = PADDLE_ENV
         try:
             _save_accounts(data, strict=True)
@@ -5775,11 +6336,16 @@ def create_paddle_checkout(identity: str, plan_wanted: str,
     return 200, {
         "ok": True, "provider": "paddle", "env": PADDLE_ENV,
         "client_token": PADDLE_CLIENT_TOKEN,
-        "price_id": (PADDLE_PRICE_CREATOR
-                     if plan_wanted == "creator" else PADDLE_PRICE_PRO),
-        "plan": plan_wanted, "email": email,
+        "price_id": {
+            ("creator", "month"): PADDLE_PRICE_CREATOR,
+            ("pro", "month"): PADDLE_PRICE_PRO,
+            ("creator", "year"): PADDLE_PRICE_CREATOR_ANNUAL,
+            ("pro", "year"): PADDLE_PRICE_PRO_ANNUAL,
+        }[(plan_wanted, interval)],
+        "plan": plan_wanted, "interval": interval, "email": email,
         "custom_data": {"clipforge_user": key,
-                        "clipforge_plan": plan_wanted},
+                        "clipforge_plan": plan_wanted,
+                        "clipforge_interval": interval},
         "checkout_token": token,
         "success_url": origin.rstrip("/") + "/?billing=success#piani",
     }
@@ -5881,11 +6447,16 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
                 and not (_stored_active and sub_id != _stored_sub):
             acct["paddle_subscription_id"] = sub_id
         acct["paddle_env"] = PADDLE_ENV
-        plan = _paddle_items_plan(obj) or str(
-            (obj.get("custom_data") or {}).get("clipforge_plan")
-            if isinstance(obj.get("custom_data"), dict) else "")
+        # V151 piano+intervallo SOLO da price ID configurato.
+        plan, interval = _paddle_items_info(obj)
+        if plan not in {"creator", "pro"}:
+            plan = str(
+                (obj.get("custom_data") or {}).get("clipforge_plan")
+                if isinstance(obj.get("custom_data"), dict) else "")
+            interval = ""
         if plan not in {"creator", "pro"}:
             plan = str(acct.get("paddle_plan") or "")
+            interval = str(acct.get("paddle_interval") or "")
         end = _paddle_period_end(obj)
         status = str(obj.get("status") or "")
         scheduled = obj.get("scheduled_change")
@@ -5915,7 +6486,8 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
                 if paid_until > time.time() and plan in {
                         "creator", "pro"}:
                     _paddle_grant(acct, plan, max(end, paid_until),
-                                  status="active")
+                                  status="active",
+                                  interval=interval)
                 else:
                     # V149 attiva/trialing senza pagamento: mai
                     # piano gratis, mai blocco checkout per sempre.
@@ -5981,15 +6553,21 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
                 total = int(total_raw)
             except (TypeError, ValueError):
                 total = -1
-            expected = PADDLE_PLAN_AMOUNTS.get(plan, -1)
-            # Prezzi EUR IVA inclusa 12/24. Valuta diversa da EUR
-            # puo' essere conversione Paddle: accetta solo se il
-            # price ID e' quello configurato (plan noto da items).
+            expected = PADDLE_PRICE_AMOUNTS.get(
+                (plan, interval or "month"), -1)
+            # Prezzi EUR IVA inclusa 12/24 mensili, 99/199
+            # annuali. Valuta diversa da EUR puo' essere
+            # conversione Paddle: accetta solo se il price ID
+            # e' quello configurato (plan noto da items).
+            # Proration cambio piano/intervallo: importo parziale
+            # positivo entro il prezzo annuale massimo, piano
+            # comunque solo da price ID, niente reset quote.
             _origin = str(obj.get("origin") or "")
             amount_ok = bool(plan in {"creator", "pro"} and (
                 (currency == "EUR" and total == expected)
-                or (currency != "EUR" and total >= expected // 2)
-                or (currency == "EUR" and 0 < total <= expected
+                or (currency != "EUR" and expected > 0
+                    and total >= expected // 2)
+                or (currency == "EUR" and 0 < total <= 19900
                     and _origin == "subscription_update")))
             if event_type in {"transaction.completed",
                               "transaction.paid"} and status in {
@@ -6026,7 +6604,8 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
                     _safe_float(acct.get("paddle_current_period_end"))
                     if _safe_float(
                         acct.get("paddle_current_period_end"))
-                    > time.time() else time.time() + 32 * 86400)
+                    > time.time() else time.time()
+                    + (366 if interval == "year" else 32) * 86400)
                 was_paid = txn_id in (
                     acct.get("paddle_paid_transaction_ids") or [])
                 # V149 proration update: cambio piano senza reset
@@ -6035,7 +6614,7 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
                               cycle_key=("" if _origin ==
                                          "subscription_update"
                                          else txn_id),
-                              status="active")
+                              status="active", interval=interval)
                 acct.pop("paddle_checkout_pending", None)
                 if not was_paid:
                     record = {"kind": "payment", "name": name,
@@ -6066,7 +6645,10 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
                     _adj_total = abs(int(_adj_raw))
                 except (TypeError, ValueError):
                     _adj_total = -1
-                _expected_refund = PADDLE_PLAN_AMOUNTS.get(plan, -1)
+                _expected_refund = PADDLE_PRICE_AMOUNTS.get(
+                    (plan, interval
+                     or str(acct.get("paddle_interval")
+                            or "month")), -1)
                 if (str(obj.get("currency_code") or "") == "EUR"
                         and 0 < _adj_total < _expected_refund):
                     # Rimborso parziale: registra, non revocare il
@@ -6124,7 +6706,8 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
                 if plan in {"creator", "pro"} and \
                         paid_until > time.time():
                     _paddle_grant(acct, plan, paid_until,
-                                  status="active")
+                                  status="active",
+                                  interval=interval)
                 else:
                     _paddle_downgrade(acct, "canceled", paid_until)
                 if not already:
@@ -6352,7 +6935,10 @@ def free_publish_reserve(identity: str, job_id: str,
     secondo posto. Sesta clip = rifiuto intero batch.
     """
     plan = current_plan_for_identity(identity, "free")
-    if plan in {"pro", "owner"} or identity == "owner:clipforge":
+    # V151 Creator pubblica manualmente subito, Pro programma:
+    # nessuna prenotazione legacy per entrambi. Free solo legacy.
+    if plan in {"creator", "pro", "owner"} \
+            or identity == "owner:clipforge":
         return True, {}, {"unlimited": True, "remaining": None}
     key = _anon_key(identity)
     wanted = list(dict.fromkeys(str(f) for f in filenames if f))
@@ -6363,7 +6949,7 @@ def free_publish_reserve(identity: str, job_id: str,
                 data, identity):
             return False, {}, {"remaining": 0}
         _normalize_account(acct)
-        if acct.get("plan") == "pro":
+        if acct.get("plan") in {"creator", "pro"}:
             return True, {}, {"unlimited": True, "remaining": None}
         _free_publish_seed_legacy(data, key, acct)
         reservations = _free_publish_reconcile_account(acct)
@@ -6472,11 +7058,11 @@ def free_publish_can_connect(identity: str,
     if owner or identity == "owner:clipforge":
         return True
     plan = current_plan_for_identity(identity, "free")
-    if plan == "pro":
+    if plan in {"creator", "pro"}:
         return True
-    if plan in {"free", "creator"}:
+    if plan == "free":
         # Solo per completare programmazioni gia' riservate prima
-        # della V136; nessuna nuova pubblicazione Free/Creator.
+        # della V136; nessuna nuova pubblicazione Free.
         return free_publish_status(identity)["reserved"] > 0
     return False
 
@@ -11295,8 +11881,7 @@ def handle_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
                             _reset_keys.append(_rkey)
                             acct["stripe_cycle_reset_keys"] = _reset_keys[-240:]
                             acct["period"] = _period()
-                            acct["used"] = 0
-                            acct["clips_used"] = 0
+                            _quota_reset_counters(acct)
                         acct.pop("stripe_pre_dispute_status", None)
                         # Avviso pagamento subito (prima aspettava invoice.paid
                         # e sembrava perso). Dedup: la prima fattura dello
@@ -12476,6 +13061,8 @@ def handle_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
                                 acct.get("clips_used"))
                             acct["used"] = 0
                             acct["clips_used"] = 0
+                            acct["videos_used"] = 0
+                            acct["exports_used"] = 0
                             _floor = acct.get(
                                 "stripe_proration_floor")
                             if _keep_higher and isinstance(
@@ -16506,6 +17093,8 @@ def _delete_google_account_inner(identity: str,
                 "version": _safe_int(acct.get("session_version")) + 1,
                 "used": max(0, _safe_int(acct.get("used"))),
                 "clips_used": max(0, _safe_int(acct.get("clips_used"))),
+                "videos_used": max(0, _safe_int(acct.get("videos_used"))),
+                "exports_used": max(0, _safe_int(acct.get("exports_used"))),
                 "period": str(acct.get("period") or _period()),
                 "stripe_status": str(acct.get("stripe_status") or ""),
                 "stripe_plan": str(acct.get("stripe_plan") or ""),
@@ -16691,6 +17280,7 @@ def _delete_google_account_inner(identity: str,
                                if str(e.get("email", "")).lower() != email]
             _save_events(edata)
     _purge_json_backups(identity, email)
+    _history_purge(identity)
     return "ok"
 
 
@@ -17159,54 +17749,55 @@ e delle altre piattaforme. Se riceviamo una segnalazione credibile di
 violazione dei diritti, possiamo rimuovere il progetto interessato e, in
 caso di violazioni ripetute, sospendere o chiudere l'account. Per le
 segnalazioni scrivi {email}.</p>
-<h2>Piani, crediti e limiti</h2>
+<h2>Piani, quote e limiti</h2>
 <ul>
-<li>1 credito = 1 minuto di video caricato, con durata
-<b>arrotondata per eccesso al minuto intero</b> e <b>minimo 3 crediti
-per video</b> (esempio: un video di 61 secondi costa 3 crediti).</li>
-<li><b>Free</b> €0: <b>fino a 60 minuti</b> di video gratuiti al mese
-(60 crediti, si rinnovano ogni mese di calendario e non si
-accumulano), massimo 8 clip per video e <b>massimo 10 clip al
-mese</b>, qualità 1080p. Calendario, collegamento YouTube e
-pubblicazione automatica non sono inclusi nel Free; ZIP solo
-Creator/Pro.</li>
-<li><b>Creator</b> €12 al mese IVA inclusa: fino a 300 minuti di video
-per periodo di abbonamento (300 crediti), massimo 30 clip per video e
-massimo 45 clip per periodo di abbonamento, ZIP e calendario
-per preparare le uscite. Collegamento e pubblicazione
-automatica YouTube non sono inclusi in Creator.</li>
-<li><b>Pro</b> €24 al mese IVA inclusa: fino a 900 minuti di video per
-periodo di abbonamento (900 crediti), massimo 40 clip per video e
-massimo 120 clip per periodo di abbonamento, qualità 1080p,
-pubblicazione automatica su YouTube senza limite
-dedicato, entro tetti clip e quota giornaliera condivisa.</li>
+<li>Quote separate: <b>minuti</b> elaborati (durata arrotondata per
+eccesso, minimo 3 minuti per video), <b>video</b> elaborati e
+<b>clip esportabili</b> (download, ZIP o pubblicazione YouTube).
+L'anteprima delle clip trovate non consuma clip esportabili.
+Ri-scaricare una clip gia' esportata non conta di nuovo; lo ZIP conta
+solo le clip nuove. Errori del server non consumano quote.</li>
+<li><b>Free</b> €0: 60 minuti, 10 video e 10 clip esportabili al mese,
+qualita' 720p, niente watermark, progetti 7 giorni. ZIP,
+collegamento YouTube, titoli AI, descrizioni AI, multi-canale e
+storico pubblicazioni non inclusi.</li>
+<li><b>Creator</b> €12 al mese o €99 all'anno IVA inclusa: 300 minuti,
+30 video e 45 clip esportabili al mese, qualita' 1080p, ZIP,
+priorita', progetti 30 giorni, collegamento di 1 canale YouTube,
+pubblicazione manuale immediata, 3 proposte titolo AI per clip ed
+esiti delle pubblicazioni manuali. Programmazione automatica,
+descrizioni/hashtag/keyword AI e multi-canale non inclusi.</li>
+<li><b>Pro</b> €24 al mese o €199 all'anno IVA inclusa: 900 minuti,
+60 video e 120 clip esportabili al mese, qualita' 1080p, ZIP,
+priorita' massima, progetti 90 giorni, pubblicazione YouTube
+immediata e programmazione automatica data e ora, fino a 5 canali
+YouTube collegati, 3 proposte titolo AI per clip,
+descrizioni/hashtag/keyword AI e storico pubblicazioni, entro quota
+giornaliera condivisa YouTube (mai illimitata).</li>
 </ul>
-<p>Per i piani a pagamento crediti e tetti clip valgono per
-<b>periodo di abbonamento</b> (dal giorno del pagamento al rinnovo
-successivo), non per mese di calendario. Le date e le ore del
-calendario di pubblicazione sono sempre <b>ora italiana
-(Europe/Rome)</b>, anche se il tuo dispositivo è in un altro fuso
-orario.</p>
-<p>I numeri di clip sono <b>massimi, non garantiti</b>: le clip effettive
-dipendono dai momenti forti presenti nel video. Nei piani a pagamento
-crediti e tetti si rinnovano a ogni periodo di abbonamento e non si
-accumulano; anche i crediti Free si rinnovano ogni mese e non si
-accumulano. I progetti salvati restano
-disponibili 7 giorni nel piano Free, 30 giorni in Creator e 90 giorni in
-Pro; scaduto il periodo vengono eliminati.</p>
-<p>Il calendario per preparare le uscite è incluso in Creator e Pro.
-Collegamento del canale e pubblicazione automatica su YouTube sono
-inclusi solo in Pro. Eventuali programmazioni già create prima di un
-cambio piano restano valide fino a pubblicazione o annullamento.</p>
+<p>Proposte titolo, descrizioni, hashtag e keyword sono generate
+localmente sul server dalla trascrizione della clip, senza API
+esterne: sono suggerimenti da controllare e modificare prima di
+pubblicare, e possono essere generici se la trascrizione non e'
+disponibile. Se passi a un piano inferiore, i canali collegati in
+piu' restano salvati ma puoi pubblicare solo sul canale principale
+finche' non scolleghi gli extra o torni a Pro.</p>
+<p>Le quote si rinnovano ogni mese: per i mensili a ogni rinnovo, per
+gli annuali ogni mese dalla data di attivazione. Non si accumulano.
+I numeri di clip sono massimi, non garantiti: dipendono dai momenti
+forti del video. Date e ore di programmazione sono ora italiana
+(Europe/Rome).</p>
 <h2>Pagamenti, rinnovo e cancellazione</h2>
 <p>La vendita degli abbonamenti è gestita da <b>Paddle</b> come
 merchant of record: Paddle emette fattura/ricevuta, gestisce IVA e
 tasse sulla vendita e i pagamenti. I prezzi mostrati sono
-<b>IVA inclusa</b>: il totale addebitato è €12 al mese per Creator e
-€24 al mese per Pro, senza IVA aggiunta in fase di pagamento.
+<b>IVA inclusa</b>: Creator €12 al mese o €99 all'anno, Pro €24 al
+mese o €199 all'anno, senza IVA aggiunta in fase di pagamento.
 Ricevute e fatture sono disponibili dal portale Paddle collegato al
 tuo account. Gli abbonamenti a pagamento si rinnovano
-automaticamente ogni mese fino a cancellazione. Puoi cancellare in
+automaticamente ogni mese o ogni anno secondo la scelta, fino a
+cancellazione. Cambi di piano o modalita' avvengono dal portale
+Paddle senza doppi addebiti. Puoi cancellare in
 qualsiasi momento: la cancellazione ferma i rinnovi futuri e il piano
 resta attivo fino alla fine del periodo già pagato. Il prezzo mostrato
 prima del pagamento è quello applicato; eventuali variazioni valgono
@@ -17274,10 +17865,18 @@ legge a loro tutela.</p>
 <ul>
 <li><b>Account Google:</b> nome, email e identificativo account, per
 accesso, crediti, piano e progetti.</li>
-<li><b>Canale YouTube</b> (solo se lo colleghi): dati necessari a
-programmare e pubblicare le clip che scegli tu.</li>
-<li><b>Progetti:</b> video caricati, clip create, titoli e impostazioni di
-pubblicazione, per erogare il servizio.</li>
+<li><b>Canali YouTube</b> (solo se li colleghi, fino a 5 con Pro):
+nome, identificativo e avatar del canale e token di accesso cifrati,
+necessari a programmare e pubblicare le clip che scegli tu sul
+canale scelto.</li>
+<li><b>Storico pubblicazioni:</b> titolo clip, canale, data, stato,
+eventuale errore e identificativo YouTube delle pubblicazioni,
+conservato finche' esiste l'account, con un massimo di 500 voci per
+account (le piu' vecchie concluse vengono rimosse).</li>
+<li><b>Progetti:</b> video caricati, clip create, titoli (incluse le
+proposte generate localmente dalla trascrizione, senza invio a API
+esterne), descrizioni, keyword e impostazioni di pubblicazione, per
+erogare il servizio.</li>
 <li><b>Eventi di accesso e pagamento:</b> registriamo accessi con
 Google e, quando attivi, esiti dei pagamenti (nome, email, piano, ora,
 tipo di evento) per sicurezza, assistenza e per avvisare il
@@ -17878,6 +18477,7 @@ INDEX_HTML = (
     ".cal-row .meta{color:var(--muted)}\n"
     ".cal-status.ok{color:#1e7a3c}.cal-status.err{color:#b3261e}\n"
     ".ytbox{background:#f7f0e1;border:1px solid var(--line)}\n"
+    ".yt-channels{flex-basis:100%;display:grid;gap:6px}.yt-chan-row{display:flex;gap:10px;align-items:center;justify-content:space-between;background:#fffdf8;border:1px solid var(--line);border-radius:10px;padding:8px 10px}.yt-chan-row img{width:36px;height:36px;border-radius:50%;object-fit:cover}.title-opts{display:grid;gap:6px;margin-top:8px}.title-opts button{text-align:left}.hist-row{display:grid;grid-template-columns:48px 1fr;gap:10px;border:1px solid var(--line);border-radius:14px;padding:10px;margin-top:8px;background:#fffdf8}.hist-row img{width:48px;aspect-ratio:9/16;object-fit:cover;border-radius:10px;background:#000}\n"
     ".ytbox b{color:var(--text)}\n"
     ".modal{background:rgba(60,48,28,.45)}\n"
     ".modal .box{background:#ffffff;border:1px solid var(--line2);box-shadow:0 30px 80px rgba(120,95,50,.25)}\n"
@@ -18098,7 +18698,7 @@ INDEX_HTML = (
     "    <label for=\"file\">File video</label>\n"
     "    <div class=\"drop\" id=\"drop\" tabindex=\"0\" role=\"button\" aria-disabled=\"true\" aria-label=\"Scegli il file video da caricare\"><b>Trascina il video</b><br>o tocca per sceglierlo · MP4 · WebM · MKV · MOV · TS · AVI · MTS · max 512 MB Free · 1024 MB Creator · 1500 MB Pro, 2 ore (Creator/Pro)<br><span id=\"filename\"></span><input id=\"file\" type=\"file\" disabled tabindex=\"-1\" aria-hidden=\"true\" accept=\"video/*,.mkv,.mov,.m4v,.ts,.avi,.mts,.m2ts,.wmv,.flv,.mpg,.mpeg,.ogv,.3gp\"></div>\n"
     "    <p class=\"meta\" style=\"margin-top:9px\">Sottotitoli automatici, parola per parola. Serve un video con audio.</p>\n"
-    "    <div class=\"filecost\" id=\"filecost\" tabindex=\"-1\" role=\"status\" aria-live=\"polite\"><b>1 credito = 1 minuto di video, arrotondato per eccesso al minuto intero, minimo 3 crediti per video.</b></div>\n"
+    "    <div class=\"filecost\" id=\"filecost\" tabindex=\"-1\" role=\"status\" aria-live=\"polite\"><b>Minuti arrotondati per eccesso, minimo 3 minuti per video.</b></div>\n"
     "  </div>\n"
     "\n"
     "  <div class=\"grid2\">\n"
@@ -18156,11 +18756,13 @@ INDEX_HTML = (
     "      <button class=\"btn\" id=\"yt-switch\" type=\"button\" style=\"display:none\">Cambia canale</button>\n"
     "      <button class=\"btn\" id=\"yt-disconnect\" type=\"button\" style=\"display:none\">Scollega</button>\n"
     "    </div>\n"
+    "    <div class=\"yt-channels\" id=\"yt-channels\" aria-label=\"Canali YouTube collegati\"></div>\n"
     "    <label class=\"yt-kids\"><input type=\"checkbox\" id=\"yt-kids\"> Destinati ai bambini (made for kids) · vale per le prossime programmazioni</label>\n"
     "    <label class=\"yt-kids\" for=\"yt-category\">Categoria YouTube <select id=\"yt-category\" aria-label=\"Categoria YouTube\"><option value=\"20\" selected>Gaming</option><option value=\"24\">Intrattenimento</option><option value=\"22\">Persone e blog</option><option value=\"23\">Commedia</option><option value=\"10\">Musica</option><option value=\"17\">Sport</option><option value=\"27\">Istruzione</option><option value=\"28\">Scienza e tecnologia</option><option value=\"1\">Film e animazione</option><option value=\"25\">Notizie</option></select></label>\n"
     "  </div>\n"
     "  <div class=\"cal-msg\" id=\"cal-save-msg\" role=\"status\" aria-live=\"polite\"></div>\n"
-    "  <div id=\"cal-list\"><p class=\"cal-empty\">Crea le clip: qui scegli data, ora italiana, titolo e descrizione di ogni uscita. Calendario Creator e Pro; pubblicazione automatica YouTube solo Pro.</p></div>\n"
+    "  <div id=\"cal-list\"><p class=\"cal-empty\">Crea le clip: qui scegli data, ora italiana, titolo e descrizione di ogni uscita. Creator pubblica subito su YouTube. Pro programma data e ora.</p></div>\n"
+    "  <section id=\"yt-history\" aria-labelledby=\"yt-history-title\" style=\"margin-top:18px\"><h3 id=\"yt-history-title\">Storico pubblicazioni</h3><div id=\"yt-history-list\"><p class=\"cal-empty\">Carico lo storico…</p></div></section>\n"
     "</section>\n"
     "\n"
     "\n"
@@ -18170,7 +18772,7 @@ INDEX_HTML = (
     "  <div class=\"cards\">\n"
     "    <div class=\"card\"><div class=\"stepnum\">PASSO 1</div><div class=\"ico\" aria-hidden=\"true\">1</div><h3>Accedi</h3><p>Con Google. Crediti e clip restano tuoi.</p></div>\n"
     "    <div class=\"card\"><div class=\"stepnum\">PASSO 2</div><div class=\"ico\" aria-hidden=\"true\">2</div><h3>Carica</h3><p>Trascina il file. Troviamo i momenti forti.</p></div>\n"
-    "    <div class=\"card\"><div class=\"stepnum\">PASSO 3</div><div class=\"ico\" aria-hidden=\"true\">3</div><h3>Scarica o programma</h3><p>Clip 9:16 pronte. Calendario Creator e Pro. Pubblicazione automatica YouTube solo Pro.</p></div>\n"
+    "    <div class=\"card\"><div class=\"stepnum\">PASSO 3</div><div class=\"ico\" aria-hidden=\"true\">3</div><h3>Scarica o programma</h3><p>Clip 9:16 pronte. Creator pubblica subito su YouTube. Pro programma data e ora.</p></div>\n"
     "  </div>\n"
     "</section>\n"
     "\n"
@@ -18186,16 +18788,59 @@ INDEX_HTML = (
     "\n"
     "<section class=\"block\" id=\"piani\" tabindex=\"-1\" aria-labelledby=\"piani-title\">\n"
     "<h2 id=\"piani-title\">Piani</h2>\n"
-    "<div class=\"plans3\"><div class=\"plan free\"><h3>Free</h3><div class=\"price\">€0</div><div class=\"plan-numbers\"><div><b>60</b><span>minuti di video<br>gratis max al mese</span></div><div><b>10</b><span>MASSIMO clip<br>al mese</span></div></div><ul class=\"feat\"><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Massimo <b>8 clip</b> per video</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Qualità <b>1080p</b>, niente watermark</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> ZIP con tutte le clip</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Calendario per preparare le uscite</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> <b>5 pubblicazioni</b> YouTube di prova</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Progetti salvati · <b>7 giorni</b></li></ul><a class=\"btn\" href=\"#studio\">Inizia gratis</a></div><div class=\"plan creator\"><h3>Creator</h3><div class=\"price\">€12<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>300</b><span>minuti di video<br>max per periodo</span></div><div><b>45</b><span>MASSIMO clip<br>per periodo</span></div></div><ul class=\"feat\"><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Massimo <b>30 clip</b> per video</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Qualità <b>1080p</b>, niente watermark</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> ZIP con tutte le clip</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Calendario per preparare le uscite</li><li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Pubblicazione automatica YouTube</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Progetti salvati · <b>30 giorni</b></li></ul><button class=\"btn primary\" type=\"button\" data-wait=\"creator\" data-buy=\"creator\">Entra in lista d'attesa</button></div><div class=\"plan pro\"><span class=\"tag\">PIÙ COMPLETO</span><h3>Pro</h3><div class=\"price\">€24<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>900</b><span>minuti di video<br>max per periodo</span></div><div><b>120</b><span>MASSIMO clip<br>per periodo</span></div></div><ul class=\"feat\"><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Massimo <b>40 clip</b> per video</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Qualità <b>1080p</b> piena, niente watermark</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> ZIP con tutte le clip</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Calendario per preparare le uscite</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Pubblica da solo su YouTube senza limite, data e ora scelte da te</li><li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span><span class=\"sr-only\">Incluso: </span> Progetti salvati · <b>90 giorni</b></li></ul><button class=\"btn primary\" type=\"button\" data-wait=\"pro\" data-buy=\"pro\">Entra in lista d'attesa</button></div></div>\n"
-    "<p class=\"lead\" style=\"text-align:center;font-size:14px;margin-top:18px\">Le clip sono un massimo, non garantite: dipendono dai momenti forti del video. 1 credito = 1 minuto arrotondato per eccesso, minimo 3 crediti per video anche se dura meno di 3 minuti: i minuti dei piani sono il massimo con video lunghi. Creator e Pro hanno coda prioritaria e titoli dalla frase vera. La pubblicazione YouTube Pro è soggetta a quota giornaliera condivisa della piattaforma: fino a circa le programmazioni indicate nel calendario, senza garanzia.</p>\n"
-    "<label class=\"checkout-consent\" id=\"checkoutconsentwrap\" style=\"display:none\"><input type=\"checkbox\" id=\"checkoutconsent\" aria-describedby=\"billingmsg\"> <span>Accetto i <a href=\"/termini\">Termini di servizio</a> e la <a href=\"/privacy\">Privacy</a> e chiedo l'erogazione immediata del servizio digitale, consapevole che il diritto di recesso si perde per la parte gia' erogata. Prezzo IVA inclusa, rinnovo mensile automatico, cancellabile quando vuoi.</span></label>\n"
-    "<div class=\"cal-msg\" id=\"billingmsg\" role=\"status\" aria-live=\"polite\" style=\"text-align:center;margin-top:22px\"></div><p class=\"lead\" style=\"text-align:center;font-size:14px\">Prezzi IVA inclusa. Abbonamento mensile con rinnovo automatico, cancellabile quando vuoi dal tuo account. Crediti e clip dei piani a pagamento valgono per periodo di abbonamento, non per mese di calendario. <a href=\"/termini\">Termini</a> · <a href=\"/privacy\">Privacy</a></p><p class=\"lead\" id=\"waitlead\" style=\"margin-top:22px;display:none\">Pagamenti in arrivo. Lascia l'email con il tuo consenso: la salviamo solo per avvisarti al lancio.</p>\n"
+    "<div class=\"billing-toggle\" role=\"group\" aria-label=\"Modalita di pagamento\"><button type=\"button\" id=\"toggle-monthly\" class=\"btn primary\" aria-pressed=\"true\">Mensile</button><button type=\"button\" id=\"toggle-annual\" class=\"btn\" aria-pressed=\"false\">Annuale <span id=\"annual-note\"></span></button></div>\n"
+    "<div class=\"plans3\">"
+    "<div class=\"plan free\"><h3>Free</h3><div class=\"price\">€0<small>/mese</small></div><div class=\"plan-numbers\"><div><b>60</b><span>minuti<br>al mese</span></div><div><b>10</b><span>video<br>al mese</span></div><div><b>10</b><span>clip esportabili<br>al mese</span></div></div><ul class=\"feat\">"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>720p</b>, niente watermark</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Sottotitoli automatici, verticale 9:16</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Download singole clip</li>"
+    "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> ZIP con tutte le clip</li>"
+    "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Collegamento YouTube</li>"
+    "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Titoli AI, 3 proposte per clip</li>"
+    "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Descrizioni, hashtag e keyword AI</li>"
+    "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Multi-canale YouTube (fino a 5)</li>"
+    "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Storico pubblicazioni</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Progetti salvati · <b>7 giorni</b></li></ul>"
+    "<a class=\"btn\" href=\"#studio\">Inizia gratis</a></div>"
+    "<div class=\"plan creator\"><span class=\"tag\">CONSIGLIATO</span><h3>Creator</h3><div class=\"price\" data-price-creator>€12<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>300</b><span>minuti<br>al mese</span></div><div><b>30</b><span>video<br>al mese</span></div><div><b>45</b><span>clip esportabili<br>al mese</span></div></div><ul class=\"feat\">"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>1080p Full HD</b>, niente watermark</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> ZIP con tutte le clip</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Elaborazione prioritaria</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Collega YouTube, <b>pubblica subito</b> da ClipForge</li>"
+    "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Programmazione automatica</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Titoli AI, <b>3 proposte</b> per clip</li>"
+    "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Descrizioni, hashtag e keyword AI</li>"
+    "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Multi-canale YouTube (fino a 5)</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Esiti pubblicazioni manuali</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Progetti salvati · <b>30 giorni</b></li></ul>"
+    "<button class=\"btn primary\" type=\"button\" data-wait=\"creator\" data-buy=\"creator\">Entra in lista d'attesa</button></div>"
+    "<div class=\"plan pro\"><h3>Pro</h3><div class=\"price\" data-price-pro>€24<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>900</b><span>minuti<br>al mese</span></div><div><b>60</b><span>video<br>al mese</span></div><div><b>120</b><span>clip esportabili<br>al mese</span></div></div><ul class=\"feat\">"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>1080p Full HD</b>, niente watermark</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> ZIP con tutte le clip</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Priorità massima</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Collega YouTube, pubblica subito</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> <b>Programmazione automatica</b> data e ora</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Titoli AI, <b>3 proposte</b> per clip</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Descrizioni, hashtag e keyword AI</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Multi-canale YouTube, <b>fino a 5 canali</b></li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Storico pubblicazioni</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Progetti salvati · <b>90 giorni</b></li></ul>"
+    "<button class=\"btn primary\" type=\"button\" data-wait=\"pro\" data-buy=\"pro\">Entra in lista d'attesa</button></div></div>\n"
+    "<p class=\"lead\" style=\"text-align:center;font-size:14px;margin-top:18px\">Stessa qualità AI di analisi, taglio e sottotitoli in tutti i piani: titoli, descrizioni e funzioni YouTube cambiano per piano. Vedi in anteprima tutte le clip trovate: il limite vale solo quando esporti (download, ZIP o pubblicazione). Ri-scaricare una clip già esportata non conta di nuovo. Minuti: durata arrotondata per eccesso, minimo 3 minuti per video. Errori del server non consumano quote.</p>\n"
+    "<label class=\"checkout-consent\" id=\"checkoutconsentwrap\" style=\"display:none\"><input type=\"checkbox\" id=\"checkoutconsent\" aria-describedby=\"billingmsg\"> <span>Accetto i <a href=\"/termini\">Termini di servizio</a> e la <a href=\"/privacy\">Privacy</a> e chiedo l'erogazione immediata del servizio digitale, consapevole che il diritto di recesso si perde per la parte gia' erogata. Prezzo IVA inclusa, rinnovo automatico mensile o annuale secondo la scelta, cancellabile quando vuoi.</span></label>\n"
+    "<div class=\"cal-msg\" id=\"billingmsg\" role=\"status\" aria-live=\"polite\" style=\"text-align:center;margin-top:22px\"></div><p class=\"lead\" style=\"text-align:center;font-size:14px\">Prezzi IVA inclusa. Mensile o annuale con rinnovo automatico, cancellabile quando vuoi: piano attivo fino a fine periodo pagato. Quote rinnovate ogni mese. <a href=\"/termini\">Termini</a> · <a href=\"/privacy\">Privacy</a></p><p class=\"lead\" id=\"waitlead\" style=\"margin-top:22px;display:none\">Pagamenti in arrivo. Lascia l'email con il tuo consenso: la salviamo solo per avvisarti al lancio.</p>\n"
     "<form class=\"wait\" id=\"waitform\" style=\"display:none\">\n"
     " <input type=\"email\" id=\"waitemail\" placeholder=\"La tua email\" aria-label=\"La tua email per la lista d'attesa\" aria-describedby=\"waitmsg\" autocomplete=\"email\" required>\n"
     " <label class=\"wait-consent\"><input type=\"checkbox\" id=\"waitconsent\" aria-describedby=\"waitmsg\" required> <span>Acconsento a salvare la mia email solo per avvisarmi del lancio dei pagamenti, come spiegato nella <a href=\"/privacy\">Privacy</a>.</span></label>\n"
     " <button class=\"btn primary\" type=\"submit\">Avvisami al lancio</button>\n"
     "</form>\n"
     "<div class=\"cal-msg\" id=\"waitmsg\" role=\"status\" aria-live=\"polite\" style=\"text-align:center\"></div>\n"
+    "<div class=\"faq-piani\"><h3>Domande sugli abbonamenti</h3>"
+    "<details><summary>Come contano minuti, video e clip?</summary><p>Minuti: durata dei video elaborati. Video: quanti ne elabori. Clip esportabili: quante scarichi, metti in ZIP o pubblichi. L'anteprima è libera.</p></details>"
+    "<details><summary>Ri-scaricare una clip conta di nuovo?</summary><p>No. Una clip già esportata si ri-scarica gratis. Lo ZIP conta solo le clip nuove.</p></details>"
+    "<details><summary>Annuale: le quote arrivano tutte subito?</summary><p>No: minuti, video e clip si rinnovano ogni mese dalla data di attivazione, anche con l'annuale.</p></details>"
+    "<details><summary>Se cancello, perdo subito il piano?</summary><p>No: resta attivo fino a fine periodo pagato, poi torni Free. I progetti non si perdono subito.</p></details>"
+    "<details><summary>Creator o Pro per YouTube?</summary><p>Creator collega 1 canale YouTube, pubblica subito e riceve 3 proposte titolo AI per clip. Pro programma data e ora, collega fino a 5 canali, ha descrizioni/hashtag/keyword AI e lo storico pubblicazioni.</p></details></div>\n"
     "</section>\n"
     "\n"
     "\n"
@@ -18282,7 +18927,7 @@ INDEX_HTML = (
     "$(\"results\").setAttribute(\"aria-busy\",\"true\");$(\"results\").innerHTML=Array.from({length:n||3},()=>'<div class=\"clip\"><div class=\"skel\"></div><div class=\"meta\" style=\"margin-top:12px\">Creazione clip in corso…</div></div>').join(\"\")}\n"
     "function clipCard(c,i){const rs=Array.isArray(c.reasons)?c.reasons.join(\" · \"):\"\";\n"
     "const title=c.title||(\"Momento forte #\"+(i+1));\n"
-    "return '<article class=\"clip\"><video controls preload=\"none\" playsinline aria-label=\"Clip: '+esc(title)+'\" aria-describedby=\"clipmeta-'+i+'\" '+(c.poster_url?'poster=\"'+esc(c.poster_url)+'\" ':'')+'src=\"'+esc(c.download_url)+(c.download_url.indexOf('?')>=0?'&inline=1':'?inline=1')+'\"></video>'\n"
+    "return '<article class=\"clip\"><video controls preload=\"none\" playsinline aria-label=\"Clip: '+esc(title)+'\" aria-describedby=\"clipmeta-'+i+'\" '+(c.poster_url?'poster=\"'+esc(c.poster_url)+'\" ':'')+'src=\"'+esc(c.preview_url||c.download_url)+((c.preview_url||c.download_url).indexOf('?')>=0?'&inline=1':'?inline=1')+'\"></video>'\n"
     "+'<div class=\"score-row\"><div class=\"score\">Punteggio <span>'+esc(c.score)+'</span></div>'+(i===0?'<span class=\"rank\">TOP CLIP</span>':\"\")+'</div>'\n"
     "+'<h3>'+esc(title)+'</h3>'\n"
     "+'<div class=\"meta\" id=\"clipmeta-'+i+'\">Momento forte a '+fmt(c.peak_time)+' · clip '+fmt(c.start)+'–'+fmt(c.end)+' · '+Math.round(c.duration||0)+'s'\n"
@@ -18290,18 +18935,21 @@ INDEX_HTML = (
     "+(c.facecam_detected?'<br> Facecam trovata automaticamente':(c.layout_used===\"blur\"&&c.facecam_detected===false?'<br>Facecam non trovata: layout sfocato':\"\"))\n"
     "+(rs?'<br>'+esc(rs):\"\")+'</div>'\n"
     "+(c.hashtags?'<div class=\"tags\">'+esc(c.hashtags)+'</div>':\"\")\n"
-    "+'<div class=\"row\"><a class=\"dl\" href=\"'+esc(c.download_url)+'\" download aria-label=\"Scarica MP4: '+esc(title)+'\">Scarica MP4</a>'\n"
+    "+((c.title_options&&c.title_options.length)?'<div class=\"title-opts\" role=\"group\" aria-label=\"Proposte titolo AI\">'+c.title_options.map((o,oi)=>'<button class=\"btn\" type=\"button\" data-titleopt=\"'+esc(c.filename||'')+'\" data-oi=\"'+oi+'\" aria-pressed=\"'+(o===title)+'\">'+esc(o)+'</button>').join(\"\")+(c.title_generic?'<div class=\"meta\">titoli generici: trascrizione non disponibile</div>':\"\")+'</div>':\"\")\n"
+    "+'<div class=\"row\"><a class=\"dl\" data-dl=\"'+esc(c.filename||'')+'\" href=\"'+esc(c.download_url)+'\" download aria-label=\"Scarica MP4: '+esc(title)+'\">Scarica MP4</a>'\n"
     "+'<button class=\"copy\" type=\"button\" aria-label=\"Copia titolo: '+esc(title)+'\" data-copy=\"'+esc(title+(c.hashtags?\" \"+c.hashtags:\"\"))+'\">Copia titolo</button></div></article>'}\n"
     "function renderClips(){const sorted=[...allClips].sort((a,b)=>$(\"sort\").value===\"time\"?(a.peak_time-b.peak_time):(b.score-a.score));\n"
     "const _res=$(\"results\"),_ae=document.activeElement,_fk=_ae&&_res.contains(_ae)?_ae.getAttribute(\"aria-label\"):null;\n"
     "_res.innerHTML=sorted.map(clipCard).join(\"\");_res.setAttribute(\"aria-busy\",\"false\");\n"
+    "document.querySelectorAll(\"[data-dl]\").forEach(b=>b.onclick=async(ev)=>{ev.preventDefault();const href=b.href;try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+currentJob+\"/export-check\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({filenames:[b.dataset.dl]})},15000);if(!_fr.r.ok){if(window.showUpsell)showUpsell((_fr.d&&_fr.d.error)||\"Hai raggiunto il limite di esportazione. Scopri i vantaggi di Creator.\");return}location.href=href;setTimeout(()=>{if(typeof loadAccount===\"function\")loadAccount()},1500)}catch(e){location.href=href}});\n"
     "document.querySelectorAll(\"[data-copy]\").forEach(b=>b.onclick=async()=>{let ok=false;try{if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(b.dataset.copy);ok=true}}catch(e){}if(!ok){try{const ta=document.createElement(\"textarea\");ta.value=b.dataset.copy;ta.style.position=\"fixed\";ta.style.opacity=\"0\";document.body.appendChild(ta);ta.select();ok=document.execCommand(\"copy\");ta.remove()}catch(e){}}b.textContent=ok?\"Copiato ✓\":\"Copia non riuscita\";if(ok&&window.__cfAnnounce)window.__cfAnnounce(\"Titolo copiato.\",false);setTimeout(()=>b.textContent=\"Copia titolo\",1800)});\n"
+    "document.querySelectorAll(\"[data-titleopt]\").forEach(b=>b.onclick=()=>{const c=allClips.find(x=>x.filename===b.dataset.titleopt);if(!c||!c.title_options)return;const o=c.title_options[+b.dataset.oi];if(!o)return;c.title=o;if(typeof calPlan!==\"undefined\"){const e=calPlan.find(x=>x.filename===c.filename);if(e&&!e.youtube_id&&!e.youtube_claim){e.title=o;(window.__cfCalModified=window.__cfCalModified||{})[e.filename]=true;window.__cfCalDirty=true;if(typeof calRender===\"function\")calRender();if(typeof calSave===\"function\")calSave()}}renderClips();if(window.__cfAnnounce)window.__cfAnnounce(\"Titolo scelto: \"+o,false)});\n"
     "if(_fk&&document.activeElement===document.body){const _t=[..._res.querySelectorAll(\"[aria-label]\")].find(x=>x.getAttribute(\"aria-label\")===_fk);if(_t)_t.focus()}}\n"
     "$(\"sort\").onchange=()=>{renderClips();window.__cfAnnounce(\"Clip ordinate per \"+($(\"sort\").value===\"time\"?\"momento nel video\":\"punteggio\")+\": \"+allClips.length+\" clip.\",false)};\n"
     "function show(j,partial){if(!j||!j.id||j.id!==currentJob)return;const _prevClips=window.__cfAnnouncedClips||0;allClips=j.clips||[];if(partial&&allClips.length>_prevClips)window.__cfAnnounce(allClips.length+\" clip già pronte, altre in arrivo.\",false);window.__cfAnnouncedClips=allClips.length;$(\"results-head\").style.display=\"flex\";\n"
     "$(\"rt\").textContent=partial?allClips.length+\" clip già pronte (altre in arrivo…)\":allClips.length+\" clip trovate\";\n"
-    "$(\"zip\").href=j.zip_url||(\"/api/jobs/\"+j.id+\"/download.zip\");$(\"zip\").style.display=allClips.length?\"inline-block\":\"none\";\n"
-    "const sig=allClips.map(c=>c.filename||c.download_url).join(\"|\");const _urlSig=allClips.map(c=>c.download_url||\"\").join(\"|\");if(sig!==lastClipSig||_urlSig!==window.__cfClipUrlSig){const _urlsChanged=_urlSig!==window.__cfClipUrlSig;lastClipSig=sig;window.__cfClipUrlSig=_urlSig;window.__cfJobUrlsAt=Date.now();renderClips();if(_urlsChanged&&typeof calPlan!==\"undefined\"&&calPlan.length){calPlan.forEach(e=>{const c=allClips.find(x=>x.filename===e.filename);if(c){e.poster_url=c.poster_url||null;e.download_url=c.download_url}});if(typeof calRender===\"function\")calRender()}if(typeof calInit===\"function\")calInit()}}\n"
+    "$(\"zip\").href=j.zip_url||(\"/api/jobs/\"+j.id+\"/download.zip\");$(\"zip\").style.display=allClips.length?\"inline-block\":\"none\";if(!$(\"zip\").dataset.cfExp){$(\"zip\").dataset.cfExp=\"1\";$(\"zip\").addEventListener(\"click\",async(ev)=>{ev.preventDefault();const href=$(\"zip\").href;try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+currentJob+\"/export-check\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({scope:\"zip\"})},15000);if(!_fr.r.ok){if(window.showUpsell)showUpsell((_fr.d&&_fr.d.error)||\"Hai raggiunto il limite di esportazione. Scopri i vantaggi di Creator.\");return}location.href=href;setTimeout(()=>{if(typeof loadAccount===\"function\")loadAccount()},1500)}catch(e){location.href=href}})}\n"
+    "const sig=allClips.map(c=>(c.filename||c.download_url)+\":\"+(c.title||\"\")+\":\"+(c.title_options||[]).join(\",\")+\":\"+(c.ai_description||\"\")).join(\"|\");const _urlSig=allClips.map(c=>c.download_url||\"\").join(\"|\");if(sig!==lastClipSig||_urlSig!==window.__cfClipUrlSig){const _urlsChanged=_urlSig!==window.__cfClipUrlSig;lastClipSig=sig;window.__cfClipUrlSig=_urlSig;window.__cfJobUrlsAt=Date.now();renderClips();if(_urlsChanged&&typeof calPlan!==\"undefined\"&&calPlan.length){calPlan.forEach(e=>{const c=allClips.find(x=>x.filename===e.filename);if(c){e.poster_url=c.poster_url||null;e.download_url=c.download_url}});if(typeof calRender===\"function\")calRender()}if(typeof calInit===\"function\")calInit()}}\n"
     "// V119 audit UI: URL firmati clip/ZIP/poster scadono in 2h. Pagina aperta a lungo o codice proprietario reinserito: rinnova da solo prima della scadenza, niente download morti/JSON.\n"
     "window.__cfRefreshCurrentJob=async function(force){if(!currentJob||window._cfUploading||window.__cfPublishing||typeof window.__cfFetchJson!==\"function\")return false;const _exp=allClips.length?parseInt((String(allClips[0].download_url||\"\").match(/[?&]exp=(\\d+)/)||[])[1]||\"0\",10):0;if(!force&&_exp&&_exp*1000-Date.now()>30*60*1000)return false;try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+currentJob,{cache:\"no-store\"},20000);if(_fr.r.ok&&_fr.d&&_fr.d.job){show(_fr.d.job,_fr.d.job.status!==\"done\");return true}}catch(e){}return false};\n"
     "setInterval(()=>{if(!document.hidden)window.__cfRefreshCurrentJob(false)},5*60*1000);document.addEventListener(\"visibilitychange\",()=>{if(!document.hidden)window.__cfRefreshCurrentJob(false)});\n"
@@ -18467,7 +19115,7 @@ INDEX_HTML = (
     "if(typeof calReset===\"function\")calReset();\n"
     "{const a=window._account;const dur=window._fileDurationSec;const cost=dur?Math.max(3,Math.ceil(dur/60)):null;\n"
     " const _effClips=(a&&a.ip_clips_left!=null)?Math.min(a.clips_left||0,a.ip_clips_left):(a?a.clips_left:0);const _effCredits=(a&&a.ip_credits_left!=null)?Math.min(a.credits_left||0,a.ip_credits_left):(a?a.credits_left:0);const _ipBound=a&&((a.ip_clips_left!=null&&a.ip_clips_left<(a.clips_left||0))||(a.ip_credits_left!=null&&a.ip_credits_left<(a.credits_left||0)));\n"
-    " if(a&&!a.owner&&a.logged_in&&(_effClips||0)<=0){updateEstimate();return st(_ipBound?\"Limite mensile gratuito di questa connessione raggiunto. Riprova il mese prossimo oppure passa a Creator.\":\"Hai finito le clip di questo periodo. \"+(a.plan===\"creator\"?\"Passa a Pro.\":a.plan===\"pro\"?\"Si rinnovano al prossimo periodo.\":\"Passa a Creator.\"),\"err\")}\n"
+    " if(a&&!a.owner&&a.logged_in&&(a.videos_left||0)<=0){updateEstimate();return st(_ipBound?\"Limite mensile gratuito di questa connessione raggiunto. Riprova il mese prossimo oppure passa a Creator.\":\"Hai utilizzato tutti i video disponibili questo mese. \"+(a.plan===\"creator\"?\"Passa a Pro.\":a.plan===\"pro\"?\"Si rinnovano al prossimo periodo.\":\"Passa a Creator.\"),\"err\")}\n"
     " if(a&&!a.owner&&a.logged_in&&cost&&cost>_effCredits){updateEstimate();\n"
     "  return st(_ipBound&&_effCredits<(a.credits_left||0)?\"Limite mensile gratuito di questa connessione raggiunto. Riprova il mese prossimo oppure passa a Creator.\":\"Ti mancano \"+(cost-_effCredits)+\" crediti. Questo video ne costa \"+cost+\", te ne restano \"+_effCredits+\". \"+(a.plan===\"creator\"?\"Passa a Pro.\":a.plan===\"pro\"?\"I crediti si rinnovano al prossimo periodo.\":\"Passa a Creator.\"),\"err\")}\n"
     " if(dur&&dur>7200){drop.setAttribute(\"aria-invalid\",\"true\");drop.focus();return st(\"Video troppo lungo: massimo 2 ore.\",\"err\")}\n"
@@ -18505,7 +19153,7 @@ INDEX_HTML = (
     "window.calRomeToday=calRomeToday;window.calRomeWallMs=calRomeWallMs;window.calDateReal=calDateReal;\n"
     "function calAddDays(iso,n){const d=new Date(iso+\"T12:00:00Z\");d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10)}\n"
     "function calSlots(){return[\"18:30\",\"21:00\"]}\n"
-    "function calDesc(t,h,d){let s=(d||\"\").trim();if(!s)s=((t||\"\")+\"\\n\\n\"+(h||\"\")).trim();\n"
+    "function calDesc(t,h,d,ai){let s=(d||\"\").trim();if(!s&&ai)s=String(ai).trim();if(!s)s=((t||\"\")+\"\\n\\n\"+(h||\"\")).trim();\n"
     "if(h&&s.indexOf(h)<0)s=(s+\"\\n\\n\"+h).trim();if(!/#shorts/i.test(s))s=(s+\" #Shorts\").trim();return s}\n"
     "function calStatus(e){const s=String(e.youtube_status||\"\");\n"
     "if(s===\"pubblicata\")return[\"Pubblicata \\u2713\",\"ok\"];\n"
@@ -18517,8 +19165,8 @@ INDEX_HTML = (
     "const sorted=[...allClips].sort((a,b)=>((b.score_raw??b.score)||0)-((a.score_raw??a.score)||0)||(a.peak_time||0)-(b.peak_time||0));\n"
     "calPlan=sorted.map((c,i)=>{const e=old[c.filename]||{};return{filename:c.filename,\n"
     "date:e.date||calAddDays(start,Math.floor(i/per)),time:e.time||slots[i%per],\n"
-    "title:e.title||c.title||(\"Momento forte #\"+(i+1)),hashtags:e.hashtags??(c.hashtags||\"\"),description:calDesc(c.title||\"\",e.hashtags??(c.hashtags||\"\"),e.description),selected:true,\n"
-    "score:c.score||0,published:!!e.published,youtube_id:e.youtube_id||\"\",youtube_status:e.youtube_status||\"\",youtube_claim:e.youtube_claim||null,poster_url:c.poster_url||null,download_url:c.download_url}});\n"
+    "title:e.title||c.title||(\"Momento forte #\"+(i+1)),hashtags:e.hashtags??(c.hashtags||\"\"),description:calDesc(c.title||\"\",e.hashtags??(c.hashtags||\"\"),e.description,c.ai_description),selected:true,channel_id:e.channel_id||\"\",channel_title:e.channel_title||\"\",ai_keywords:c.ai_keywords||[],\n"
+    "score:c.score||0,published:!!e.published,youtube_id:e.youtube_id||\"\",youtube_status:e.youtube_status||\"\",youtube_claim:e.youtube_claim||null,free_reservation_id:e.free_reservation_id||\"\",poster_url:c.poster_url||null,download_url:c.download_url}});\n"
     "calRender();if(autosave!==false)calSave(true,null,true)}\n"
     "function calMerge(saved,autosave){const by={};(saved||[]).forEach(e=>by[e.filename]=e);\n"
     "const missing=allClips.filter(c=>!by[c.filename]);\n"
@@ -18528,7 +19176,7 @@ INDEX_HTML = (
     "if(!saved||!saved.length||missing.length){calAuto(saved||[],autosave);return}\n"
     "calPlan=allClips.map(c=>{const e=by[c.filename]||{};\n"
     "return{filename:c.filename,date:e.date||calTomorrow(),time:e.time||\"18:30\",\n"
-    "title:e.title||c.title||\"\",hashtags:e.hashtags??(c.hashtags||\"\"),description:calDesc(c.title||\"\",e.hashtags??(c.hashtags||\"\"),e.description),selected:true,score:c.score||0,\n"
+    "title:e.title||c.title||\"\",hashtags:e.hashtags??(c.hashtags||\"\"),description:calDesc(c.title||\"\",e.hashtags??(c.hashtags||\"\"),e.description,c.ai_description),selected:true,channel_id:e.channel_id||\"\",channel_title:e.channel_title||\"\",ai_keywords:c.ai_keywords||[],score:c.score||0,\n"
     "published:!!e.published,youtube_id:e.youtube_id||\"\",youtube_status:e.youtube_status||\"\",youtube_claim:e.youtube_claim||null,poster_url:c.poster_url||null,download_url:c.download_url}})\n"
     ".sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time)||b.score-a.score);\n"
     "calRender()}\n"
@@ -18545,31 +19193,32 @@ INDEX_HTML = (
     "const _focusRes=_ae&&_list.contains(_ae)&&_ae.dataset&&_ae.dataset.calresolve?_ae.dataset.calresolve+\":\"+_ae.dataset.i:null;\n"
     "const _focusYt=_ae&&_list.contains(_ae)&&_ae.getAttribute&&(_ae.getAttribute(\"href\")||\"\").indexOf(\"youtube.com/shorts/\")>=0?_ae.getAttribute(\"href\"):null;\n"
     "const _hadFocusInList=!!(_ae&&_list.contains(_ae));\n"
-    "if(!calPlan.length){_list.innerHTML='<p class=\"cal-empty\">Crea le clip: qui scegli data, ora italiana, titolo e descrizione di ogni uscita. Calendario Creator e Pro; pubblicazione automatica YouTube solo Pro.</p>';return}\n"
-    "const _a=window._account;const _canPub=!!(_a&&(_a.owner||_a.plan===\"pro\"));window.__cfFreeYtSync&&window.__cfFreeYtSync();const _minD=calRomeToday(),_maxD=(calMaxDate&&calMaxDate<calAddDays(_minD,730))?calMaxDate:calAddDays(_minD,730);\n"
+    "if(!calPlan.length){_list.innerHTML='<p class=\"cal-empty\">Crea le clip: qui scegli data, ora italiana, titolo e descrizione di ogni uscita. Creator pubblica subito su YouTube. Pro programma data e ora.</p>';return}\n"
+    "const _a=window._account;const _canPub=!!(_a&&(_a.owner||_a.plan===\"creator\"||_a.plan===\"pro\"));const _isCreator=!!(_a&&!_a.owner&&_a.plan===\"creator\");window.__cfFreeYtSync&&window.__cfFreeYtSync();const _minD=calRomeToday(),_maxD=(calMaxDate&&calMaxDate<calAddDays(_minD,730))?calMaxDate:calAddDays(_minD,730);\n"
     "$(\"cal-list\").innerHTML=calPlan.map((e,i)=>{const st=calStatus(e);\n"
     "const claim=e.youtube_claim||null;\n"
     "const ambiguous=!e.youtube_id&&((claim&&claim.state===\"ambiguous\")||String(e.youtube_status||\"\").indexOf(\"verifica\")===0);\n"
     "const locked=!!e.youtube_id||!!claim;\n"
     "const publishing=window.__cfPublishingNames&&window.__cfPublishingNames.indexOf(e.filename)>=0;\n"
     "const busy=publishing||(claim&&(claim.state===\"queued\"||claim.state===\"uploading\"))||st[0].indexOf(\"in corso\")>=0||st[0].indexOf(\"in coda\")>=0;\n"
-    "return '<article class=\"cal-row'+(e.youtube_id?\" done\":\"\")+'\">'\n"
+    'const _chans=window.__cfYtChannels||[];const _isProCh=!!(_a&&(_a.owner||_a.plan==="pro"));const _chHtml=(_isProCh&&_chans.length>1)?\'<span><label for="cchan\'+i+\'">Canale YouTube</label><select id="cchan\'+i+\'" data-f="channel_id" data-i="\'+i+\'" aria-label="Canale YouTube per: \'+esc(e.title)+\'"\'+(locked?" disabled":"")+\'>\'+_chans.map(ch=>\'<option value="\'+esc(ch.channel_id)+\'"\'+(((e.channel_id||(_chans[0]&&_chans[0].channel_id))===ch.channel_id)?" selected":"")+\'>\'+esc(ch.channel_title||ch.title||ch.channel_id)+(ch.is_default?" (principale)":"")+\'</option>\').join("")+\'</select></span>\':(_chans.length?\'<span class="cal-status">Canale: \'+esc(e.channel_title||(_chans[0]&&(_chans[0].channel_title||_chans[0].title))||"")+\'</span>\':"");\n'
+    'return \'<article class="cal-row\'+(e.youtube_id?" done":"")+\'">\'\n'
     "+(e.poster_url?'<img alt=\"\" loading=\"lazy\" decoding=\"async\" width=\"48\" height=\"85\" src=\"'+esc(e.poster_url)+'\">':'<span aria-hidden=\"true\"></span>')\n"
     "+'<div><div class=\"cal-fields\">'\n"
     "+'<div><label for=\"ct'+i+'\">Titolo · '+esc(e.score)+'/100</label>'\n"
     "+'<input type=\"text\" id=\"ct'+i+'\" maxlength=\"100\" aria-label=\"Titolo clip: '+esc(e.title)+' · punteggio '+esc(e.score)+'/100\" data-f=\"title\" data-i=\"'+i+'\" value=\"'+esc(e.title)+'\"'+(locked?\" disabled\":\"\")+'></div>'\n"
     "+'<div><label for=\"cdesc'+i+'\">Descrizione</label>'\n"
-    "+'<textarea id=\"cdesc'+i+'\" maxlength=\"5000\" aria-label=\"Descrizione clip: '+esc(e.title)+'\" data-f=\"description\" data-i=\"'+i+'\"'+(locked?\" disabled\":\"\")+'>'+esc(e.description||\"\")+'</textarea></div>'\n"
-    "+'</div><div class=\"cal-when\">'\n"
-    "+'<span><label for=\"cdate'+i+'\">Data</label><input type=\"date\" id=\"cdate'+i+'\" aria-label=\"Data di pubblicazione (ora italiana Europe/Rome): '+esc(e.title)+'\" data-f=\"date\" data-i=\"'+i+'\" value=\"'+esc(e.date)+'\"'+(locked?\" disabled\":' min=\"'+_minD+'\" max=\"'+_maxD+'\"')+'></span>'\n"
-    "+'<span><label for=\"ctime'+i+'\">Ora italiana</label><input type=\"time\" id=\"ctime'+i+'\" aria-label=\"Ora italiana di pubblicazione (Europe/Rome): '+esc(e.title)+'\" data-f=\"time\" data-i=\"'+i+'\" value=\"'+esc(e.time)+'\"'+(locked?\" disabled\":\"\")+'></span>'\n"
+    "+'<textarea id=\"cdesc'+i+'\" maxlength=\"5000\" aria-label=\"Descrizione clip: '+esc(e.title)+'\" data-f=\"description\" data-i=\"'+i+'\"'+(locked?\" disabled\":\"\")+'>'+esc(e.description||\"\")+'</textarea>'+((e.ai_keywords&&e.ai_keywords.length&&_a&&(_a.owner||_a.plan===\"pro\"))?'<div class=\"meta\">Keyword AI: '+esc(e.ai_keywords.join(\", \"))+'</div>':\"\")+'</div>'\n"
+    "+'</div><div class=\"cal-when\">'+_chHtml\n"
+    "+(_isCreator?'':'<span><label for=\"cdate'+i+'\">Data</label><input type=\"date\" id=\"cdate'+i+'\" aria-label=\"Data di pubblicazione (ora italiana Europe/Rome): '+esc(e.title)+'\" data-f=\"date\" data-i=\"'+i+'\" value=\"'+esc(e.date)+'\"'+(locked?\" disabled\":' min=\"'+_minD+'\" max=\"'+_maxD+'\"')+'></span>'\n"
+    "+'<span><label for=\"ctime'+i+'\">Ora italiana</label><input type=\"time\" id=\"ctime'+i+'\" aria-label=\"Ora italiana di pubblicazione (Europe/Rome): '+esc(e.title)+'\" data-f=\"time\" data-i=\"'+i+'\" value=\"'+esc(e.time)+'\"'+(locked?\" disabled\":\"\")+'></span>')\n"
     "+'<span class=\"cal-links\">'\n"
     "+(st[0]?'<span class=\"cal-status '+st[1]+'\">'+esc(st[0])+'</span>':\"\")\n"
     "+(e.youtube_id?'<a class=\"btn\" href=\"https://youtube.com/shorts/'+esc(e.youtube_id)+'\" target=\"_blank\" rel=\"noopener\" aria-label=\"Vedi su YouTube: '+esc(e.title)+' (si apre in una nuova scheda)\">Vedi su YouTube</a>'\n"
     ":ambiguous?'<button class=\"btn primary\" type=\"button\" data-calresolve=\"published\" data-i=\"'+i+'\" aria-label=\"È su YouTube: '+esc(e.title)+'\">\\u00c8 su YouTube</button><button class=\"btn\" type=\"button\" data-calresolve=\"not_found\" data-i=\"'+i+'\" aria-label=\"Non c’è, riprova: '+esc(e.title)+'\">Non c\\u2019\\u00e8: riprova</button>'\n"
-    ":(claim&&claim.state===\"queued\"?'<button class=\"btn\" type=\"button\" data-calcancel=\"'+i+'\" aria-label=\"Annulla programmazione: '+esc(e.title)+'\">Annulla programmazione</button>':'<button class=\"btn primary\" type=\"button\" data-calpub=\"'+i+'\" aria-label=\"Programma subito su YouTube: '+esc(e.title)+'\"'+(busy?\" disabled\":\"\")+'>'+(busy?\"Programmo…\":((_canPub||e.free_reservation_id)?\"Programma subito\":\"Programma · Pro\"))+'</button>'))\n"
+    ":(claim&&claim.state===\"queued\"?'<button class=\"btn\" type=\"button\" data-calcancel=\"'+i+'\" aria-label=\"Annulla programmazione: '+esc(e.title)+'\">Annulla programmazione</button>':'<button class=\"btn primary\" type=\"button\" data-calpub=\"'+i+'\" aria-label=\"Programma subito su YouTube: '+esc(e.title)+'\"'+(busy?\" disabled\":\"\")+'>'+(busy?(_isCreator?\"Pubblico…\":\"Programmo…\"):(_isCreator?\"Pubblica subito\":((_canPub||e.free_reservation_id)?\"Programma subito\":\"Pubblica · Creator\")))+'</button>'))\n"
     "+'</span></div></div></article>'}).join(\"\");\n"
-    "document.querySelectorAll(\"#cal-list [data-f]\").forEach(el=>{const _apply=()=>{const e=calPlan[+el.dataset.i];if(!e)return null;el.removeAttribute(\"aria-invalid\");el.removeAttribute(\"aria-describedby\");e[el.dataset.f]=el.value;if(el.dataset.f===\"description\")e.hashtags=\"\";window.__cfCalDirty=true;(window.__cfCalModified=window.__cfCalModified||{})[e.filename]=true;return e};el.addEventListener(\"input\",_apply);el.addEventListener(\"change\",()=>{if(_apply())calSave()})});\n"
+    "document.querySelectorAll(\"#cal-list [data-f]\").forEach(el=>{const _apply=()=>{const e=calPlan[+el.dataset.i];if(!e)return null;el.removeAttribute(\"aria-invalid\");el.removeAttribute(\"aria-describedby\");e[el.dataset.f]=el.value;if(el.dataset.f===\"description\")e.hashtags=\"\";if(el.dataset.f===\"channel_id\"){const _ch=(window.__cfYtChannels||[]).find(x=>x.channel_id===el.value);e.channel_title=_ch?(_ch.channel_title||_ch.title||\"\"):\"\"}window.__cfCalDirty=true;(window.__cfCalModified=window.__cfCalModified||{})[e.filename]=true;return e};el.addEventListener(\"input\",_apply);el.addEventListener(\"change\",()=>{if(_apply())calSave()})});\n"
     "document.querySelectorAll(\"[data-calresolve]\").forEach(b=>b.onclick=async()=>{\n"
     "const e=calPlan[+b.dataset.i];if(!e||!calJob)return;const jobAtClick=calJob;const action=b.dataset.calresolve;let vid=\"\";\n"
     "if(action===\"published\"){vid=prompt(\"Controlla il canale: incolla il link o l'ID del video programmato.\");if(!vid)return}\n"
@@ -18582,8 +19231,8 @@ INDEX_HTML = (
     "document.querySelectorAll(\"[data-calpub]\").forEach(b=>b.onclick=async()=>{\n"
     "const e=calPlan[+b.dataset.calpub];\n"
     "const a=window._account;\n"
-    "if(!(a&&(a.owner||a.plan===\"pro\"||(e&&e.free_reservation_id)))){calError(\"Pubblicazione automatica YouTube inclusa solo in Pro.\");\n"
-    "  if(window.showUpsell)showUpsell(\"Con Pro colleghi YouTube e programmi le clip in automatico.\");return}\n"
+    "if(!(a&&(a.owner||a.plan===\"creator\"||a.plan===\"pro\"||(e&&e.free_reservation_id)))){calError(\"Pubblicazione YouTube inclusa in Creator e Pro.\");\n"
+    "  if(window.showUpsell)showUpsell(\"Con Creator colleghi YouTube e pubblichi subito. Con Pro programmi anche data e ora.\");return}\n"
     "b.disabled=true;b.textContent=\"Programmo…\";window.__cfPublishStarting=true; // V121 beforeunload anche durante refresh canale\n"
     "try{if(!e)throw new Error(\"Clip non trovata nel calendario. Ricarica la pagina.\");\n"
     "if(typeof window.ytPublish!==\"function\")throw new Error(\"Programmazione non caricata. Ricarica la pagina e riprova.\");\n"
@@ -18605,12 +19254,12 @@ INDEX_HTML = (
     "const isTarget=e=>onlySet?onlySet.indexOf(e.filename)>=0:!!modified[e.filename];\n"
     "const _bad=(id,msg)=>{calError(msg);const f=document.getElementById(id);if(f){f.setAttribute(\"aria-invalid\",\"true\");f.setAttribute(\"aria-describedby\",\"cal-save-msg\");if(now&&!silent)f.focus()}return false};\n"
     "let deselected=[],deselectedExpiry=[];\n"
-    "for(let _i=0;_i<calPlan.length;_i++){const e=calPlan[_i];const _locked=!!e.youtube_id||!!e.youtube_claim;const _target=isTarget(e);if(!_target&&!_locked){const _ms0=calRomeWallMs(e.date,e.time);if(!calDateReal(e.date)||_ms0===null||_ms0<=Date.now()+120000||(calMaxDate&&e.date>calMaxDate))continue} // V121 avviso deselezione automatica riproposto a ogni salvataggio finche non riselezionata a mano: un save fallito o un altro campo invalido non lo perdeva piu in silenzio\n"
-    "  if(!calDateReal(e.date))return _bad(\"cdate\"+_i,\"Data inesistente per \\\"\"+(e.title||e.filename)+\"\\\": correggila e riprova.\");\n"
-    "  if(!_locked&&e.date>calAddDays(calRomeToday(),730))return _bad(\"cdate\"+_i,\"Data troppo lontana per \\\"\"+(e.title||e.filename)+\"\\\": massimo 2 anni da oggi (ora italiana Europe/Rome).\");\n"
-    "  if(!_locked&&calMaxDate&&e.date>calMaxDate){if(_target)return _bad(\"cdate\"+_i,\"Data oltre la scadenza del progetto (\"+calMaxDate.split(\"-\").reverse().join(\"/\")+\") per \\\"\"+(e.title||e.filename)+\"\\\": scegli una data entro la scadenza. Un piano superiore allunga la conservazione del progetto.\");continue}\n"
-    "  if(!/^([01]\\d|2[0-3]):[0-5]\\d$/.test(e.time||\"\"))return _bad(\"ctime\"+_i,\"Ora non valida per \\\"\"+(e.title||e.filename)+\"\\\": correggila e riprova.\");\n"
-    "  if(!_locked){const _ms=calRomeWallMs(e.date,e.time);\n"
+    "const _creatorSave=!!(window._account&&!window._account.owner&&window._account.plan===\"creator\");for(let _i=0;_i<calPlan.length;_i++){const e=calPlan[_i];const _locked=!!e.youtube_id||!!e.youtube_claim;const _target=isTarget(e);if(!_target&&!_locked){const _ms0=calRomeWallMs(e.date,e.time);if(!calDateReal(e.date)||_ms0===null||_ms0<=Date.now()+120000||(calMaxDate&&e.date>calMaxDate))continue} // V121 avviso deselezione automatica riproposto a ogni salvataggio finche non riselezionata a mano: un save fallito o un altro campo invalido non lo perdeva piu in silenzio\n"
+    "  if(!_creatorSave&&!calDateReal(e.date))return _bad(\"cdate\"+_i,\"Data inesistente per \\\"\"+(e.title||e.filename)+\"\\\": correggila e riprova.\");\n"
+    "  if(!_creatorSave&&!_locked&&e.date>calAddDays(calRomeToday(),730))return _bad(\"cdate\"+_i,\"Data troppo lontana per \\\"\"+(e.title||e.filename)+\"\\\": massimo 2 anni da oggi (ora italiana Europe/Rome).\");\n"
+    "  if(!_creatorSave&&!_locked&&calMaxDate&&e.date>calMaxDate){if(_target)return _bad(\"cdate\"+_i,\"Data oltre la scadenza del progetto (\"+calMaxDate.split(\"-\").reverse().join(\"/\")+\") per \\\"\"+(e.title||e.filename)+\"\\\": scegli una data entro la scadenza. Un piano superiore allunga la conservazione del progetto.\");continue}\n"
+    "  if(!_creatorSave&&!/^([01]\\d|2[0-3]):[0-5]\\d$/.test(e.time||\"\"))return _bad(\"ctime\"+_i,\"Ora non valida per \\\"\"+(e.title||e.filename)+\"\\\": correggila e riprova.\");\n"
+    "  if(!_creatorSave&&!_locked){const _ms=calRomeWallMs(e.date,e.time);\n"
     "   if(_ms===null||_ms<=Date.now()+120000){\n"
     "    if(_target)return _bad(\"cdate\"+_i,\"Data e ora troppo vicine, gia' passate o inesistenti (ora italiana Europe/Rome) per \\\"\"+(e.title||e.filename)+\"\\\": scegli un momento nel futuro.\");\n"
     "    }"
@@ -18619,7 +19268,7 @@ INDEX_HTML = (
     "if(deselected.length||deselectedExpiry.length){calRender();calError((deselected.length?\"Clip con data passata non programmate: \"+deselected.join(\", \")+\". Scegli una data futura e premi Programma subito. \":\"\")+(deselectedExpiry.length?\"Clip oltre la scadenza del progetto non programmate: \"+deselectedExpiry.join(\", \")+\". Scegli una data entro la scadenza (\"+calMaxDate.split(\"-\").reverse().join(\"/\")+\") e premi Programma subito.\":\"\"))}\n"
     "// V68 snapshot fissato ora: job, payload e chiavi modificate. La coda\n"
     "// seriale impedisce che una risposta vecchia vinca su una nuova.\n"
-    "const payload=calPlan.map(e=>({filename:e.filename,date:e.date,time:e.time,title:e.title,hashtags:e.hashtags,description:e.description,selected:onlySet?isTarget(e):e.selected===true}));\n"
+    "const payload=calPlan.map(e=>({filename:e.filename,date:e.date,time:e.time,title:e.title,hashtags:e.hashtags,description:e.description,channel_id:e.channel_id||\"\",channel_title:e.channel_title||\"\",selected:onlySet?isTarget(e):e.selected===true}));\n"
     "const modifiedKeys=Object.keys(modified);(onlySet||[]).forEach(fn=>{if(modifiedKeys.indexOf(fn)<0)modifiedKeys.push(fn)});\n"
     "const entrySig={};payload.forEach(e=>entrySig[e.filename]=JSON.stringify(e));\n"
     "const snap={jobId:jobId,payload:payload,modifiedKeys:modifiedKeys,entrySig:entrySig,seq:++calSaveSeq,deselected:deselected,deselectedExpiry:deselectedExpiry,version:calVersion};\n"
@@ -18652,8 +19301,8 @@ INDEX_HTML = (
     " if(!stale){\n"
     "  const mod=window.__cfCalModified||{};\n"
     "  let _synced=false;snap.modifiedKeys.forEach(fn=>{const cur=calPlan.find(e=>e.filename===fn);\n"
-    "   const curSig=cur?JSON.stringify({filename:cur.filename,date:cur.date,time:cur.time,title:cur.title,hashtags:cur.hashtags,description:cur.description,selected:JSON.parse(snap.entrySig[fn]).selected}):null;\n"
-    "   if(curSig===null||curSig===snap.entrySig[fn]){delete mod[fn];const _srv=(d.schedule||[]).find(x=>x.filename===fn);if(cur&&_srv){[\"date\",\"time\",\"title\",\"hashtags\",\"description\",\"selected\"].forEach(k=>{if(cur[k]!==_srv[k]){cur[k]=_srv[k];_synced=true}})}}});if(_synced)calRender();\n"
+    "   const curSig=cur?JSON.stringify({filename:cur.filename,date:cur.date,time:cur.time,title:cur.title,hashtags:cur.hashtags,description:cur.description,channel_id:cur.channel_id||\"\",channel_title:cur.channel_title||\"\",selected:JSON.parse(snap.entrySig[fn]).selected}):null;\n"
+    "   if(curSig===null||curSig===snap.entrySig[fn]){delete mod[fn];const _srv=(d.schedule||[]).find(x=>x.filename===fn);if(cur&&_srv){[\"date\",\"time\",\"title\",\"hashtags\",\"description\",\"selected\",\"channel_id\",\"channel_title\"].forEach(k=>{if(cur[k]!==_srv[k]){cur[k]=_srv[k];_synced=true}})}}});if(_synced)calRender();\n"
     "  window.__cfCalModified=mod;window.__cfCalDirty=Object.keys(mod).length>0;\n"
     "  const serverDeselected=Array.isArray(d.deselected_past)?d.deselected_past:[];\n"
     "  if(serverDeselected.length&&!snap.deselected.length&&!(snap.deselectedExpiry||[]).length)calError(\"Clip con data passata non programmate: \"+serverDeselected.join(\", \")+\". Scegli una data futura e premi Programma subito.\");\n"
@@ -18672,14 +19321,14 @@ INDEX_HTML = (
     "if(sc!==ec){e.youtube_claim=s.youtube_claim||null;changed=true}\n"
     "if(!!s.published!==!!e.published){e.published=!!s.published;changed=true}\n"
     "if((s.free_reservation_id||\"\")!==(e.free_reservation_id||\"\")){e.free_reservation_id=s.free_reservation_id||\"\";changed=true}\n"
-    "if(!((window.__cfCalModified||{})[e.filename])&&!!s.selected!==!!e.selected){e.selected=!!s.selected;changed=true}});\n"
+    "if(!((window.__cfCalModified||{})[e.filename])&&!!s.selected!==!!e.selected){e.selected=!!s.selected;changed=true}if(!((window.__cfCalModified||{})[e.filename])&&(s.channel_id||\"\")!==(e.channel_id||\"\")){e.channel_id=s.channel_id||\"\";e.channel_title=s.channel_title||\"\";changed=true}});\n"
     "if(changed){calRender()}\n"
     "return changed}\n"
     "async function calRefresh(){if(!calJob)return false;\n"
     "const jobAtStart=calJob;\n"
     "try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+jobAtStart+\"/schedule\",{cache:\"no-store\"},15000),r=_fr.r;\n"
     "const d=_fr.d;if(jobAtStart!==calJob||jobAtStart!==currentJob)return false;if(r.ok&&d&&d.ok&&d.schedule){if(d.schedule_max_date)calMaxDate=d.schedule_max_date;if(d.project_expires_at)calExpiresAt=+d.project_expires_at||0;\n"
-    "if(!Object.keys(window.__cfCalModified||{}).length&&!window.__cfCalDirty){if(typeof d.schedule_version===\"number\")calVersion=d.schedule_version;const _by={};d.schedule.forEach(e=>_by[e.filename]=e);let _ch=false;calPlan.forEach(e=>{const s=_by[e.filename];if(!s)return;[\"date\",\"time\",\"title\",\"hashtags\",\"description\",\"selected\"].forEach(k=>{if(e[k]!==s[k]){e[k]=s[k];_ch=true}})});if(_ch)calRender()}\n"
+    "if(!Object.keys(window.__cfCalModified||{}).length&&!window.__cfCalDirty){if(typeof d.schedule_version===\"number\")calVersion=d.schedule_version;const _by={};d.schedule.forEach(e=>_by[e.filename]=e);let _ch=false;calPlan.forEach(e=>{const s=_by[e.filename];if(!s)return;[\"date\",\"time\",\"title\",\"hashtags\",\"description\",\"selected\",\"channel_id\",\"channel_title\"].forEach(k=>{if(e[k]!==s[k]){e[k]=s[k];_ch=true}})});if(_ch)calRender()}\n"
     "calMergeServer(d.schedule,jobAtStart);return true}}catch(e){}\n"
     "return false}\n"
     "function calPending(e){const s=String(e.youtube_status||\"\");return !e.youtube_id&&((e.youtube_claim&&(e.youtube_claim.state===\"queued\"||e.youtube_claim.state===\"uploading\"))||s.indexOf(\"in coda\")>=0||s.indexOf(\"in corso\")>=0)}\n"
@@ -18769,7 +19418,7 @@ INDEX_HTML = (
     "t.textContent=msg||\"Hai raggiunto un limite del piano Free.\";\n"
     "const title=$(\"upsell-title\"),note=$(\"upsell-note\"),go=$(\"upsell-go\");m.dataset.kind=login?\"login\":\"plan\";\n"
     "if(title)title.textContent=login?\"Accedi per continuare\":\"Non fermarti qui\";\n"
-    "if(note)note.textContent=login?\"Dopo l'accesso torni qui. Crediti e clip restano legati al tuo account Google.\":((window._account&&window._account.billing_enabled)?\"Si attiva subito dal sito. Prezzo IVA inclusa, rinnovo mensile, cancelli quando vuoi.\":\"Pagamenti in arrivo. Entra in lista d'attesa.\");\n"
+    "if(note)note.textContent=login?\"Dopo l'accesso torni qui. Crediti e clip restano legati al tuo account Google.\":((window._account&&window._account.billing_enabled)?\"Si attiva subito dal sito. Prezzo IVA inclusa, rinnovo mensile o annuale, cancelli quando vuoi.\":\"Pagamenti in arrivo. Entra in lista d'attesa.\");\n"
     "if(go){go.textContent=login?\"Accedi con Google\":\"Vedi i piani\";go.href=login?\"/api/auth/login\":\"#piani\"}\n"
     "if(m.classList.contains(\"open\"))return;\n"
     "window.__cfOpenModal(m,login?go:$(\"upsell-close\"))}\n"
@@ -18848,8 +19497,8 @@ INDEX_HTML = (
     "else if(a.logged_in){const pct=a.credits_total?Math.round(100*a.credits_left/a.credits_total):0;\n"
     "bar.className=\"credits\"+(pct<=20?\" low\":\"\");\n"
     "setHTML(bar,(a.user?\"<span>\"+(a.user.picture?\"<img src='\"+esc(a.user.picture)+\"' alt='' width='26' height='26' decoding='async' style='width:26px;height:26px;border-radius:50%;vertical-align:middle'> \":\"\")+\"<b>\"+esc(a.user.name||\"\")+\"</b> \"+esc(a.user.email||\"\")+\"</span>\":\"\")+\"<span>🪙 Piano <b>\"+esc(a.plan_name)+\"</b></span><span class='bar2'><i style='width:\"+pct+\"%'></i></span>\"\n"
-    "+\"<span><b>\"+a.credits_left+\"</b> / \"+a.credits_total+\" crediti\"+\" rimasti in questo periodo\"+\" · <b>\"+a.clips_left+\"</b> clip rimaste</span>\"\n"
-    "+(a.subscription&&a.subscription.has_customer?\"<button class='btn' type='button' id='billingportal'>Gestisci abbonamento</button>\":\"\")+(a.subscription&&a.subscription.status===\"refunded\"?\"<span><b>Rimborso registrato:</b> il piano a pagamento è interrotto e sei tornato Free. Se l'abbonamento si rinnova e viene pagato, il piano riparte.</span>\":\"\")+(a.subscription&&(a.subscription.status===\"disputed\"||a.subscription.status===\"dispute_lost\")?\"<span><b>Pagamento contestato con la banca:</b> il piano a pagamento è sospeso fino all'esito della contestazione.</span>\":\"\")+(a.subscription&&!a.can_checkout&&[\"incomplete\",\"action_required\",\"unpaid\",\"paused\"].indexOf(a.subscription.status)>=0?\"<span><b>Pagamento non completato:</b> il piano a pagamento non e' attivo. Completa o aggiorna il pagamento da Gestisci abbonamento.</span>\":\"\")\n"
+    "+\"<span><b>\"+a.credits_left+\"</b> / \"+a.credits_total+\" crediti\"+\" rimasti in questo periodo\"+\" · <b>\"+a.clips_left+\"</b> clip esportabili rimaste</span>\"\n"
+    "+(function(){var _d=function(ts){return ts?new Date(ts*1000).toLocaleDateString(\"it-IT\"):\"\"};var _bar=function(l,u,t){var pc=t?Math.min(100,Math.round(100*u/t)):0;return \"<span>\"+l+\" <b>\"+u+\"</b>/\"+t+\"</span><span class='bar2'><i style='width:\"+pc+\"%'></i></span>\"};var _sub=a.subscription||{};var _h=\"<span><b>Il mio abbonamento</b> · \"+esc(a.plan_name)+(_sub.interval?\" · \"+(_sub.interval===\"year\"?\"Annuale\":\"Mensile\"):\"\")+\"</span>\";_h+=_bar(\"Minuti\",a.minutes_used||0,a.minutes_total||0)+_bar(\"Video\",a.videos_used||0,a.videos_total||0)+_bar(\"Clip esportate\",a.exports_used||0,a.exports_total||0);if(_sub.activated_at)_h+=\"<span>Attivato: \"+_d(_sub.activated_at)+\"</span>\";if(_sub.next_charge_at)_h+=\"<span>Prossimo rinnovo: \"+_d(_sub.next_charge_at)+\"</span>\";if(_sub.quota_reset_at)_h+=\"<span>Quote rinnovate il: \"+_d(_sub.quota_reset_at)+\"</span>\";return _h})()+(a.subscription&&a.subscription.has_customer?\"<button class='btn' type='button' id='billingportal'>Gestisci / cambia / cancella</button>\":\"\")+(a.subscription&&a.subscription.status===\"refunded\"?\"<span><b>Rimborso registrato:</b> il piano a pagamento è interrotto e sei tornato Free. Se l'abbonamento si rinnova e viene pagato, il piano riparte.</span>\":\"\")+(a.subscription&&(a.subscription.status===\"disputed\"||a.subscription.status===\"dispute_lost\")?\"<span><b>Pagamento contestato con la banca:</b> il piano a pagamento è sospeso fino all'esito della contestazione.</span>\":\"\")+(a.subscription&&!a.can_checkout&&[\"incomplete\",\"action_required\",\"unpaid\",\"paused\"].indexOf(a.subscription.status)>=0?\"<span><b>Pagamento non completato:</b> il piano a pagamento non e' attivo. Completa o aggiorna il pagamento da Gestisci abbonamento.</span>\":\"\")\n"
     "+(a.subscription&&a.subscription.status===\"past_due\"?\"<span><b>Pagamento non riuscito:</b> aggiorna la carta da Gestisci abbonamento, il piano resta attivo mentre Paddle riprova.</span>\":\"\")+(a.subscription&&a.subscription.cancel_at_period_end?\"<span>Abbonamento in cancellazione: piano attivo fino a fine periodo pagato\"+(a.subscription.current_period_end?\" (\"+new Date(a.subscription.current_period_end*1000).toLocaleDateString(\"it-IT\")+\")\":\"\")+\".</span>\":\"\")+(pct<=20&&a.plan===\"free\"?\"<a class='btn primary' href='#piani'>Passa a Creator</a>\":\"\"));const bp=$(\"billingportal\");if(bp)bp.onclick=async()=>{if(bp.disabled)return;bp.disabled=true;let _going=false;try{const _fr=await window.__cfFetchJson(\"/api/billing/portal\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:\"{}\"},30000),r=_fr.r,d=_fr.d||{};if(r.ok&&d.url){_going=true;location.href=d.url}else{alert(d.error||\"Portale non disponibile.\");bp.focus()}}catch(e){alert(\"Portale non disponibile. \"+e.message);bp.focus()}finally{if(!_going)bp.disabled=false}}}\n"
     "updateEstimate();if(_focusId&&document.activeElement===document.body){const fe=document.getElementById(_focusId);if(fe)fe.focus()}}catch(e){if(!window._account){const _go=$(\"go\");if(_go){_go.disabled=true;_go.textContent=\"Carico…\"}const _fi=$(\"file\");if(_fi)_fi.disabled=true;drop.setAttribute(\"aria-disabled\",\"true\")}if(bar.dataset.cfHtml!==\"err\"){bar.dataset.cfHtml=\"err\";bar.textContent=\"Crediti non caricati: ricarica la pagina.\";window.__cfAnnounce(\"Crediti non caricati: ricarica la pagina.\",true)}}}\n"
     "function updateEstimate(){const a=window._account;const fc=$(\"filecost\");{const _f=(typeof droppedFile!==\"undefined\"&&droppedFile)||(typeof fileInput!==\"undefined\"&&fileInput.files&&fileInput.files[0]);if(_f&&typeof cfFileProblem===\"function\"){const _p=cfFileProblem(_f);if(_p)window._fileInvalid=_p;else if(/^File (vuoto|troppo grande)|^Questo non sembra/.test(window._fileInvalid||\"\"))window._fileInvalid=\"\"}const _dur0=window._fileDurationSec;if(_f&&a&&!a.owner&&a.logged_in&&_dur0&&_f.size>Math.max(64*1024*1024,_dur0*4*1024*1024)&&!window._fileInvalid){if(fc){fc.style.display=\"\";fc.innerHTML=\"<b>File troppo pesante per la sua durata: massimo circa \"+Math.max(64,Math.floor(_dur0*4))+\" MB per questo video. Comprimilo e riprova.</b>\"}const _go0=$(\"go\");if(_go0&&_go0.textContent.indexOf(\"Lavoro in corso\")!==0){_go0.disabled=true;_go0.textContent=\"File troppo pesante\"}return}}const setFC=h=>{if(fc&&fc.dataset.cfHtml!==h){fc.innerHTML=h;fc.dataset.cfHtml=h}};const dur=window._fileDurationSec;\n"
@@ -18863,22 +19512,23 @@ INDEX_HTML = (
     "if(window._fileMetaPending){if(fc){fc.style.display=\"\";setFC(\"<b>Leggo durata e qualita' del file…</b>\")}setGo(true,\"Leggo il file…\");return}\n"
     "if(a&&a.owner){if(fc){setFC(\"\");fc.style.display=\"none\"}est.innerHTML=\"\";setGo(false);return}\n"
     "if(fc)fc.style.display=\"\";\n"
-    "if(!a||!a.logged_in){if(fc)setFC(\"<b>1 credito = 1 minuto di video, arrotondato per eccesso al minuto intero, minimo 3 crediti per video.</b>\");est.innerHTML=\"\";return}\n"
+    "if(!a||!a.logged_in){if(fc)setFC(\"<b>Minuti arrotondati per eccesso, minimo 3 minuti per video.</b>\");est.innerHTML=\"\";return}\n"
     "est.innerHTML=\"\";\n"
-    "if((a.clips_left||0)<=0){if(fc)setFC(\"<b>Hai finito le clip di questo periodo.</b> \"+(a.plan===\"pro\"?\"Si rinnovano al prossimo periodo.\":\"<a href='#piani'>Passa a \"+(a.plan===\"creator\"?\"Pro\":\"Creator\")+\"</a>\"));setGo(true,\"Clip finite\");return}\n"
+    "if((a.videos_left||0)<=0){if(fc)setFC(\"<b>Hai utilizzato tutti i video disponibili questo mese.</b> \"+(a.plan===\"pro\"?\"Si rinnovano al prossimo periodo.\":\"<a href='#piani'>Passa a \"+(a.plan===\"creator\"?\"Pro\":\"Creator\")+\"</a>\"));setGo(true,\"Video finiti\");return}\n"
     "if(cost&&cost>a.credits_left){const missing=cost-a.credits_left;\n"
-    " if(fc)setFC(\"<b>Ti mancano \"+missing+\" crediti.</b> Questo video ne costa \"+cost+\", te ne restano \"+a.credits_left+\". \"+(a.plan===\"pro\"?\"I crediti si rinnovano al prossimo periodo.\":\"<a href='#piani'>Passa a \"+(a.plan===\"creator\"?\"Pro\":\"Creator\")+\"</a>\"));\n"
-    " setGo(true,\"Crediti insufficienti\");return}\n"
-    "if(cost){if(fc)setFC(\"<b>Video di \"+fmt(dur)+\": costa \"+cost+\" crediti</b> (minuti arrotondati per eccesso, minimo 3). Te ne restano \"+a.credits_left+\", dopo questo video \"+(a.credits_left-cost)+\".\")}\n"
-    "else if(fc)setFC(\"<b>1 credito = 1 minuto di video, arrotondato per eccesso, minimo 3 crediti.</b> Te ne restano \"+a.credits_left+\".\");\n"
+    " if(fc)setFC(\"<b>Hai utilizzato tutti i minuti disponibili questo mese.</b> Questo video ne costa \"+cost+\", te ne restano \"+a.credits_left+\". \"+(a.plan===\"pro\"?\"I crediti si rinnovano al prossimo periodo.\":\"<a href='#piani'>Passa a \"+(a.plan===\"creator\"?\"Pro\":\"Creator\")+\"</a>\"));\n"
+    " setGo(true,\"Minuti insufficienti\");return}\n"
+    "if(cost){if(fc)setFC(\"<b>Video di \"+fmt(dur)+\": costa \"+cost+\" minuti</b> (minuti arrotondati per eccesso, minimo 3). Te ne restano \"+a.credits_left+\", dopo questo video \"+(a.credits_left-cost)+\".\")}\n"
+    "else if(fc)setFC(\"<b>Minuti arrotondati per eccesso, minimo 3 minuti per video.</b> Te ne restano \"+a.credits_left+\".\");\n"
     "setGo(false)}\n"
     "window.updateEstimate=updateEstimate;window.loadAccount=loadAccount;\n"
     "loadAccount();setInterval(()=>{if(!document.hidden)loadAccount()},30000);\n"
     "// V58: piani gia' completi in HTML statico (SEO + niente\n"
     "// re-render identico via JS: -5,9KB e zero CLS da innerHTML).\n"
     "let waitPlan=\"creator\";\n"
-    "window.__cfFreeYtSync=function(){const a=window._account;const el=document.getElementById(\"yt-free\");if(!el)return;const f=(a&&a.free_youtube)||{};el.textContent=(a&&(a.owner||a.plan===\"pro\"))?\"Pubblicazione YouTube: inclusa nel tuo piano.\":((+f.reserved||0)>0?\"Programmazioni gia' create: restano valide. Nuove pubblicazioni automatiche solo Pro.\":\"Calendario Creator e Pro. Collegamento e pubblicazione automatica YouTube solo Pro.\");const sec=document.getElementById(\"calendario\");const hasExisting=(typeof calPlan!==\"undefined\"&&calPlan.some(function(e){return e.free_reservation_id||e.youtube_claim||e.youtube_id}));if(sec)sec.style.display=(!a||a.owner||a.plan===\"creator\"||a.plan===\"pro\"||hasExisting)?\"block\":\"none\"};\n"
-    "function billingSync(){const a=window._account;window.__cfFreeYtSync();const msg=$(\"billingmsg\");const un=$(\"upsell-note\");const _um=$(\"upsell\");if(un&&!(_um&&_um.classList.contains(\"open\")&&_um.dataset.kind===\"login\"))window.__cfSetText(un,(a&&a.billing_enabled)?\"Si attiva subito dal sito. Prezzo IVA inclusa, rinnovo mensile, cancelli quando vuoi.\":\"Pagamenti in arrivo. Entra in lista d'attesa.\");if(window._billingBusy)return;\n"
+    "window.__cfBillingInterval=\"month\";(function(){var tm=document.getElementById(\"toggle-monthly\"),ta=document.getElementById(\"toggle-annual\");if(!tm||!ta)return;var setI=function(iv){window.__cfBillingInterval=iv;var ann=iv===\"year\";tm.className=\"btn\"+(ann?\"\":\" primary\");ta.className=\"btn\"+(ann?\" primary\":\"\");tm.setAttribute(\"aria-pressed\",ann?\"false\":\"true\");ta.setAttribute(\"aria-pressed\",ann?\"true\":\"false\");var pc=document.querySelector(\"[data-price-creator]\"),pp=document.querySelector(\"[data-price-pro]\");if(pc)pc.innerHTML=ann?\"€99<small>/anno IVA inclusa · €8,25/mese · risparmi €45</small>\":\"€12<small>/mese IVA inclusa</small>\";if(pp)pp.innerHTML=ann?\"€199<small>/anno IVA inclusa · €16,58/mese · risparmi €89</small>\":\"€24<small>/mese IVA inclusa</small>\"};tm.onclick=function(){setI(\"month\")};ta.onclick=function(){var a=window._account;if(a&&a.annual_available===false){var m=document.getElementById(\"billingmsg\");if(m)m.textContent=\"Prezzi annuali non ancora configurati. Nessun addebito: puoi scegliere il mensile.\";return}setI(\"year\")}} )();\n"
+    "window.__cfFreeYtSync=function(){const a=window._account;const el=document.getElementById(\"yt-free\");if(!el)return;const f=(a&&a.free_youtube)||{};el.textContent=(a&&(a.owner||a.plan===\"pro\"))?\"Pubblicazione YouTube: inclusa nel tuo piano.\":((+f.reserved||0)>0?\"Programmazioni gia' create: restano valide. Nuove pubblicazioni automatiche solo Pro.\":\"Calendario Creator e Pro. Collegamento YouTube in Creator e Pro.\");const sec=document.getElementById(\"calendario\");const hasExisting=(typeof calPlan!==\"undefined\"&&calPlan.some(function(e){return e.free_reservation_id||e.youtube_claim||e.youtube_id}));if(sec)sec.style.display=(!a||a.owner||a.plan===\"creator\"||a.plan===\"pro\"||hasExisting)?\"block\":\"none\"};\n"
+    "function billingSync(){const a=window._account;window.__cfFreeYtSync();const msg=$(\"billingmsg\");const un=$(\"upsell-note\");const _um=$(\"upsell\");if(un&&!(_um&&_um.classList.contains(\"open\")&&_um.dataset.kind===\"login\"))window.__cfSetText(un,(a&&a.billing_enabled)?\"Si attiva subito dal sito. Prezzo IVA inclusa, rinnovo mensile o annuale, cancelli quando vuoi.\":\"Pagamenti in arrivo. Entra in lista d'attesa.\");if(window._billingBusy)return;\n"
     "document.querySelectorAll(\"[data-buy]\").forEach(b=>{const setBtn=(txt,dis)=>{if(b.textContent!==txt)b.textContent=txt;if(b.disabled!==dis)b.disabled=dis};const plan=b.dataset.buy;\n"
     "const name=plan===\"creator\"?\"Creator\":\"Pro\";\n"
     "if(a&&a.owner){setBtn(\"Proprietario illimitato\",true)}\n"
@@ -18895,7 +19545,7 @@ INDEX_HTML = (
     "if(cw)cw.style.display=(a&&a.billing_enabled&&a.logged_in&&!a.owner)?\"flex\":\"none\";\n"
     "if(a&&a.billing_enabled){if(wl)wl.style.display=\"none\";if(wf)wf.style.display=\"none\";\n"
     "if(msg&&a.subscription&&!a.can_checkout&&[\"incomplete\",\"action_required\"].indexOf(a.subscription.status)>=0)window.__cfSetText(msg,\"Pagamento non completato: il piano non e' attivo finche' non completi il pagamento.\");\n"
-    "else if(msg&&a.can_checkout===false&&a.logged_in&&!a.owner&&!(a.subscription&&(a.subscription.active||a.subscription.suspended))){window.__cfSetText(msg,\"Pagamenti momentaneamente sospesi: nessun addebito possibile ora. Riprova tra poco; il piano Free resta attivo.\")}else if(msg&&!msg.textContent)window.__cfSetText(msg,a.billing_mode===\"sandbox\"?\"Pagamenti Paddle in modalità sandbox: nessun soldo vero.\":\"Pagamento con Paddle: fattura, ricevuta e IVA gestite da Paddle. Prezzo IVA inclusa. Rinnovo mensile, cancelli quando vuoi.\")}\n"
+    "else if(msg&&a.can_checkout===false&&a.logged_in&&!a.owner&&!(a.subscription&&(a.subscription.active||a.subscription.suspended))){window.__cfSetText(msg,\"Pagamenti momentaneamente sospesi: nessun addebito possibile ora. Riprova tra poco; il piano Free resta attivo.\")}else if(msg&&!msg.textContent)window.__cfSetText(msg,a.billing_mode===\"sandbox\"?\"Pagamenti Paddle in modalità sandbox: nessun soldo vero.\":\"Pagamento con Paddle: fattura, ricevuta e IVA gestite da Paddle. Prezzo IVA inclusa. Rinnovo mensile o annuale, cancelli quando vuoi.\")}\n"
     "else if(a){if(wl)wl.style.display=\"\";if(wf)wf.style.display=\"\"}}\n"
     "billingSync();\n"
     "if(new URLSearchParams(location.search).has(\"_ptxn\")){(async()=>{try{const _r=await fetch(\"/api/billing/paddle-config\",{cache:\"no-store\"});const _d=await _r.json();if(!_d.client_token)return;if(!window.Paddle){await new Promise((res,rej)=>{const sc=document.createElement(\"script\");sc.src=\"https://cdn.paddle.com/paddle/v2/paddle.js\";sc.onload=res;sc.onerror=rej;document.head.appendChild(sc)})}if(_d.env===\"sandbox\")window.Paddle.Environment.set(\"sandbox\");if(!window.Paddle.Initialized)window.Paddle.Initialize({token:_d.client_token})}catch(e){const _m=$(\"billingmsg\");if(_m)_m.textContent=\"Link di pagamento non aperto: ricarica la pagina o scrivici.\"}})()}\n"
@@ -18908,10 +19558,10 @@ INDEX_HTML = (
     " const consentEl=$(\"checkoutconsent\");\n"
     " if(endpoint===\"/api/billing/checkout\"&&!(consentEl&&consentEl.checked)){if(msg)msg.textContent=\"Spunta la casella di accettazione dei Termini e di richiesta di erogazione immediata (recesso) per continuare.\";window.__cfAnnounce(\"Spunta la casella di accettazione dei Termini per continuare.\",true);if(consentEl){consentEl.setAttribute(\"aria-invalid\",\"true\");consentEl.focus()}window._billingBusy=false;billingSync();return}\n"
     " if(msg)msg.textContent=\"Apro il pagamento sicuro Paddle…\";\n"
-    " let _going=false;try{const _fr=await window.__cfFetchJson(endpoint,{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({plan:b.dataset.buy,consent:endpoint===\"/api/billing/checkout\"?true:undefined})},30000),r=_fr.r;\n"
+    " let _going=false;try{const _fr=await window.__cfFetchJson(endpoint,{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({plan:b.dataset.buy,interval:window.__cfBillingInterval||\"month\",consent:endpoint===\"/api/billing/checkout\"?true:undefined})},30000),r=_fr.r;\n"
     " const d=_fr.d||{};\n"
     " if(r.ok&&d.url&&endpoint===\"/api/billing/portal\"){_going=true;location.href=d.url;return}\n"
-    " if(r.ok&&d.provider===\"paddle\"&&d.price_id&&d.client_token){_going=true;const _tok=d.checkout_token||\"\";const _unlock=()=>{window._billingBusy=false;document.querySelectorAll(\"[data-buy]\").forEach(x=>x.disabled=false);billingSync()};let _done=false;const _closePending=()=>{if(_done)return;if(_tok)fetch(\"/api/billing/checkout-close\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({checkout_token:_tok}),keepalive:true}).catch(()=>{})};try{if(!window.Paddle){await new Promise((res,rej)=>{const sc=document.createElement(\"script\");sc.src=\"https://cdn.paddle.com/paddle/v2/paddle.js\";sc.onload=res;sc.onerror=()=>rej(new Error(\"Paddle non caricato\"));document.head.appendChild(sc)})}if(d.env===\"sandbox\")window.Paddle.Environment.set(\"sandbox\");const _cb=function(ev){if(!ev)return;if(ev.name===\"checkout.error\"){if(msg)msg.textContent=\"Pagamento non partito: \"+((ev.data&&ev.data.error)||\"controlla e riprova.\")+\" Nessun addebito.\";_unlock()}else if(ev.name===\"checkout.completed\"){_done=true;if(msg)msg.textContent=\"Pagamento ricevuto: attivo il piano appena Paddle conferma…\";let _t=0;const _iv=setInterval(async()=>{_t++;try{await loadAccount();const _a=window._account;if(_a&&(_a.plan===\"creator\"||_a.plan===\"pro\")){clearInterval(_iv);if(msg)msg.textContent=\"Piano \"+_a.plan_name+\" attivo. Crediti aggiornati.\";_unlock();return}}catch(e){}if(_t>=15){clearInterval(_iv);if(msg)msg.textContent=\"Pagamento ricevuto. Se il piano non compare tra un minuto, ricarica la pagina.\";_unlock()}},2000)}else if(ev.name===\"checkout.closed\"){if(!_done)_closePending();if(msg&&msg.textContent.indexOf(\"Pagamento ricevuto\")!==0)msg.textContent=\"Pagamento chiuso. Nessun piano attivato dal browser.\";_unlock()}};if(window.Paddle.Initialized){window.Paddle.Update({eventCallback:_cb})}else{window.Paddle.Initialize({token:d.client_token,eventCallback:_cb})}const _opts={items:[{priceId:d.price_id,quantity:1}],customData:d.custom_data||{},settings:{displayMode:\"overlay\",theme:\"light\",locale:\"it\"}};if(d.email)_opts.customer={email:d.email};if(d.success_url)_opts.settings.successUrl=d.success_url;window.Paddle.Checkout.open(_opts);if(msg)msg.textContent=\"Pagamento sicuro Paddle aperto: fattura, ricevuta e IVA gestite da Paddle.\";return}catch(e){_closePending();_going=false;throw e}}\n"
+    " if(r.ok&&d.provider===\"paddle\"&&d.price_id&&d.client_token){_going=true;const _tok=d.checkout_token||\"\";const _unlock=()=>{window._billingBusy=false;document.querySelectorAll(\"[data-buy]\").forEach(x=>x.disabled=false);billingSync()};let _done=false;const _closePending=()=>{if(_done)return;if(_tok)fetch(\"/api/billing/checkout-close\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({checkout_token:_tok}),keepalive:true}).catch(()=>{})};try{if(!window.Paddle){await new Promise((res,rej)=>{const sc=document.createElement(\"script\");sc.src=\"https://cdn.paddle.com/paddle/v2/paddle.js\";sc.onload=res;sc.onerror=()=>rej(new Error(\"Paddle non caricato\"));document.head.appendChild(sc)})}if(d.env===\"sandbox\")window.Paddle.Environment.set(\"sandbox\");const _cb=function(ev){if(!ev)return;if(ev.name===\"checkout.error\"){if(msg)msg.textContent=\"Pagamento non partito: \"+((ev.data&&ev.data.error)||\"controlla e riprova.\")+\" Nessun addebito.\";_unlock()}else if(ev.name===\"checkout.completed\"){_done=true;if(msg)msg.textContent=\"Pagamento ricevuto: attivo il piano appena Paddle conferma…\";let _t=0;const _iv=setInterval(async()=>{_t++;try{await loadAccount();const _a=window._account;if(_a&&(_a.plan===\"creator\"||_a.plan===\"pro\")){clearInterval(_iv);if(msg)msg.textContent=\"Piano \"+_a.plan_name+\" attivo. Quote aggiornate.\";_unlock();return}}catch(e){}if(_t>=15){clearInterval(_iv);if(msg)msg.textContent=\"Pagamento ricevuto. Se il piano non compare tra un minuto, ricarica la pagina.\";_unlock()}},2000)}else if(ev.name===\"checkout.closed\"){if(!_done)_closePending();if(msg&&msg.textContent.indexOf(\"Pagamento ricevuto\")!==0)msg.textContent=\"Pagamento chiuso. Nessun piano attivato dal browser.\";_unlock()}};if(window.Paddle.Initialized){window.Paddle.Update({eventCallback:_cb})}else{window.Paddle.Initialize({token:d.client_token,eventCallback:_cb})}const _opts={items:[{priceId:d.price_id,quantity:1}],customData:d.custom_data||{},settings:{displayMode:\"overlay\",theme:\"light\",locale:\"it\"}};if(d.email)_opts.customer={email:d.email};if(d.success_url)_opts.settings.successUrl=d.success_url;window.Paddle.Checkout.open(_opts);if(msg)msg.textContent=\"Pagamento sicuro Paddle aperto: fattura, ricevuta e IVA gestite da Paddle.\";return}catch(e){_closePending();_going=false;throw e}}\n"
     " if(msg)msg.textContent=d.error||\"Pagamento non partito. Nessun addebito: riprova.\";window.__cfAnnounce(msg?msg.textContent:\"Pagamento non partito.\",true)}\n"
     " catch(e){if(msg)msg.textContent=\"Pagamento non partito. Nessun addebito: riprova.\";window.__cfAnnounce(\"Pagamento non partito. Nessun addebito: riprova.\",true)}finally{if(!_going){b.disabled=false;window._billingBusy=false;billingSync();if(document.activeElement===document.body)b.focus()}}return}\n"
     " // riabilitazione nel finally qui sopra (V71)\n"
@@ -18934,7 +19584,7 @@ INDEX_HTML = (
     "let tries=0,a=null;const iv=setInterval(async()=>{tries++;\n"
     "try{await loadAccount();a=window._account;\n"
     "if(a&&(a.plan===\"creator\"||a.plan===\"pro\")){clearInterval(iv);\n"
-    "if(msg)msg.textContent=\"Piano \"+a.plan_name+\" attivo. Crediti aggiornati.\";billingSync();return}}catch(e){}\n"
+    "if(msg)msg.textContent=\"Piano \"+a.plan_name+\" attivo. Quote aggiornate.\";billingSync();return}}catch(e){}\n"
     "if(tries>=15){clearInterval(iv);\n"
     "if(msg)msg.textContent=(a&&a.subscription&&!a.can_checkout&&[\"incomplete\",\"action_required\"].indexOf(a.subscription.status)>=0)?\"Pagamento non completato: completa il pagamento da Gestisci abbonamento, il piano non e' ancora attivo.\":\"Pagamento ricevuto. Se il piano non compare tra un minuto, ricarica la pagina.\"}},2000)})();\n"
     "$(\"waitform\").onsubmit=async e=>{e.preventDefault();\n"
@@ -19041,6 +19691,11 @@ INDEX_HTML = (
     "title=document.getElementById(\"yt-title\"),avatar=document.getElementById(\"yt-avatar\");\n"
     "if(!st)return;\n"
     "var connected=false,configured=false;\n"
+    'window.__cfYtChannels=[];\n'
+    'function renderChannels(y){var chans=(y&&y.channels)||[];window.__cfYtChannels=chans;var box=document.getElementById("yt-channels");if(!box)return;if(!chans.length){box.innerHTML="";return}box.innerHTML=chans.map(function(ch){return \'<div class="yt-chan-row">\'+(ch.channel_avatar?\'<img alt="" src="\'+esc(ch.channel_avatar)+\'">\':"")+\'<span><b>\'+esc(ch.channel_title||ch.title||"Canale YouTube")+\'</b> \'+(ch.is_default?"(principale) ":"")+(ch.connected?"Collegato \\u2713":(ch.needs_reconnect?"Da ricollegare":"Non collegato"))+\'</span><button class="btn" type="button" data-yt-disc="\'+esc(ch.channel_id)+\'">Scollega</button></div>\'}).join("");box.querySelectorAll("[data-yt-disc]").forEach(function(b){b.onclick=async function(){if(!confirm("Scollegare questo canale YouTube? Gli altri canali restano collegati."))return;b.disabled=true;try{var _fr=await window.__cfFetchJson("/api/youtube/disconnect",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({channel_id:b.dataset.ytDisc})},30000);if(!_fr.r.ok)throw new Error((_fr.d&&_fr.d.error)||"Scollegamento non riuscito.")}catch(e){st.textContent="Errore: "+e.message;if(window.calError)calError(e.message)}await refresh();if(typeof calRender==="function")calRender()}})}\n'
+    'var _histAt=0;\n'
+    'async function loadHistory(force){var box=document.getElementById("yt-history-list");var ttl=document.getElementById("yt-history-title");if(!box)return;var a=window._account;if(ttl)ttl.textContent=(a&&!a.owner&&a.plan==="creator")?"Esiti pubblicazioni manuali":"Storico pubblicazioni";if(!force&&Date.now()-_histAt<5000)return;_histAt=Date.now();try{var _fr=await window.__cfFetchJson("/api/youtube/history?limit=50",{cache:"no-store"},15000),r=_fr.r,d=_fr.d||{};if(r.status===402){box.innerHTML=\'<p class="cal-empty">Lo storico pubblicazioni e\\u2019 incluso in Pro. Con Creator vedi gli esiti delle pubblicazioni manuali.</p>\';return}if(!r.ok||!d.ok)throw new Error(d.error||"Storico non caricato.");var items=d.history||[];if(!items.length){box.innerHTML=\'<p class="cal-empty">Nessuna pubblicazione ancora.</p>\';return}box.innerHTML=items.map(function(h){var when=h.scheduled_for||(h.published_at?new Date(h.published_at*1000).toLocaleString("it-IT"):(h.created_at?new Date(h.created_at*1000).toLocaleString("it-IT"):""));return \'<article class="hist-row">\'+(h.poster_url?\'<img alt="" loading="lazy" src="\'+esc(h.poster_url)+\'">\':"<span></span>")+\'<div><b>\'+esc(h.title||h.filename||"Clip")+\'</b><div class="meta">\'+esc(h.channel_title||"Canale non registrato")+(when?" \\u00b7 "+esc(when):"")+\'</div><div class="cal-status">\'+esc(h.display_status||h.status||"")+\'</div>\'+(h.error?\'<div class="meta">\'+esc(h.error)+\'</div>\':"")+(h.youtube_url?\'<a class="btn" href="\'+esc(h.youtube_url)+\'" target="_blank" rel="noopener">Vedi su YouTube</a>\':"")+\'</div></article>\'}).join("")}catch(e){box.innerHTML=\'<p class="cal-empty">Storico non caricato: \'+esc(e.message)+\'</p>\'}}\n'
+    'window.__cfLoadHistory=loadHistory;\n'
     "try{var _k=document.getElementById(\"yt-kids\"),_c=document.getElementById(\"yt-category\");if(_k){_k.checked=localStorage.getItem(\"cf_yt_kids\")===\"1\";_k.addEventListener(\"change\",function(){try{localStorage.setItem(\"cf_yt_kids\",_k.checked?\"1\":\"0\")}catch(e){}})}if(_c){var _sv=localStorage.getItem(\"cf_yt_category\");if(_sv)_c.value=_sv;_c.addEventListener(\"change\",function(){try{localStorage.setItem(\"cf_yt_category\",_c.value)}catch(e){}})}}catch(e){}\n"
     "var q=new URLSearchParams(location.search).get(\"youtube\");\n"
     "function ytFail(msg){window.__cfYtError=msg;st.textContent=msg;\n"
@@ -19050,7 +19705,7 @@ INDEX_HTML = (
     " if(m){m.textContent=msg;m.classList.remove(\"err\")}}\n"
     "async function refresh(){var _loaded=false;\n"
     " try{var _fr=await window.__cfFetchJson(\"/api/youtube/status\",{cache:\"no-store\"},15000),r=_fr.r,d=_fr.d||{},y=d.youtube||{};\n"
-    "  configured=!!y.configured;connected=!!y.connected;_loaded=!!(r.ok&&d.youtube);\n"
+    "  configured=!!y.configured;connected=!!y.connected;_loaded=!!(r.ok&&d.youtube);renderChannels(y);\n"
     "  if(!configured){\n"
     "   title.textContent=\"Il tuo canale YouTube\";\n"
     "   st.textContent=\"Non ancora disponibile.\";\n"
@@ -19069,10 +19724,10 @@ INDEX_HTML = (
     "   title.textContent=y.channel_title||\"Canale collegato\";\n"
     "   st.textContent=\"Collegato \\u2713\";\n"
     "   if(y.channel_avatar){avatar.src=y.channel_avatar;avatar.style.display=\"block\"}else avatar.style.display=\"none\";\n"
-    "   conn.style.display=\"none\";disc.style.display=\"\";sw.style.display=\"\";\n"
+    "   var _ap=window._account;var _nch=(y.channels||[]).length;if(_ap&&(_ap.owner||_ap.plan===\"pro\")){conn.textContent=\"Aggiungi canale\";conn.style.display=_nch>=5?\"none\":\"\";sw.style.display=\"none\"}else{conn.style.display=\"none\";sw.textContent=\"Cambia canale\";sw.style.display=\"\"}disc.style.display=\"\";disc.textContent=_nch>1?\"Scollega tutto\":\"Scollega\";\n"
     "  }else{\n"
     "   title.textContent=\"Il tuo canale YouTube\";\n"
-    "   var _a2=window._account;st.textContent=(_a2&&_a2.logged_in&&!_a2.owner&&_a2.plan!==\"pro\"&&!((_a2.free_youtube||{}).reserved>0))?\"Collegamento e pubblicazione automatica YouTube solo Pro.\":\"\";window.__cfFreeYtSync&&window.__cfFreeYtSync();\n"
+    "   var _a2=window._account;st.textContent=(_a2&&_a2.logged_in&&!_a2.owner&&_a2.plan!==\"pro\"&&!((_a2.free_youtube||{}).reserved>0))?\"Collegamento YouTube in Creator e Pro.\":\"\";window.__cfFreeYtSync&&window.__cfFreeYtSync();\n"
     "   avatar.style.display=\"none\";\n"
     "   conn.style.display=\"\";disc.style.display=\"none\";sw.style.display=\"none\";\n"
     "  }\n"
@@ -19084,11 +19739,11 @@ INDEX_HTML = (
     "if(q===\"connected\")ytBanner(\"Canale YouTube collegato \\u2713 Ora puoi programmare le clip dal calendario.\");\n"
     "if(q===\"error\")ytBanner(\"Collegamento YouTube non riuscito. Riprova dal pulsante qui sopra.\");\n"
     "if(q===\"setup\")ytBanner(\"Collegamento YouTube non ancora disponibile. Puoi comunque creare e scaricare le clip.\");\n"
-    "if(q===\"pro\"){ytBanner(\"Collegamento e pubblicazione automatica YouTube solo Pro.\");if(window.showUpsell)showUpsell(\"Con Pro colleghi YouTube e programmi le clip in automatico.\")}\n"
+    "if(q===\"pro\"){ytBanner(\"Collegamento YouTube in Creator e Pro.\");if(window.showUpsell)showUpsell(\"Con Creator colleghi YouTube e pubblichi subito. Con Pro programmi anche data e ora.\")}\n"
     "if(q){try{history.replaceState(null,\"\",location.pathname+location.hash)}catch(e){}}\n"
     "window.__cfYtRefresh=refresh;\n"
     "async function goConnect(ev){if(ev)ev.preventDefault();if(window.__cfYtConnecting)return;window.__cfYtConnecting=true;var _going=false;conn.setAttribute(\"aria-disabled\",\"true\");sw.disabled=true;try{if(!(await refresh())){st.textContent=\"Stato YouTube non caricato: controlla la connessione e riprova.\";if(window.calError)calError(st.textContent);return}\n"
-    " var _ac=window._account;if(_ac&&_ac.logged_in&&!_ac.owner&&_ac.plan!==\"pro\"&&!((_ac.free_youtube||{}).reserved>0)){if(window.showUpsell)showUpsell(\"Con Pro colleghi YouTube e programmi le clip in automatico.\");st.textContent=\"Collegamento e pubblicazione automatica YouTube solo Pro.\";if(window.calError)calError(st.textContent);return}\n"
+    " var _ac=window._account;if(_ac&&_ac.logged_in&&!_ac.owner&&_ac.plan===\"free\"&&!((_ac.free_youtube||{}).reserved>0)){if(window.showUpsell)showUpsell(\"Con Creator colleghi YouTube e pubblichi subito. Con Pro programmi anche data e ora.\");st.textContent=\"Collegamento YouTube in Creator e Pro.\";if(window.calError)calError(st.textContent);return}\n"
     " if(!configured){note.textContent=\"Collegamento YouTube non ancora configurato sul server.\";return}\n"
     " st.textContent=\"Apro il collegamento YouTube…\";\n"
     " try{var _fr=await window.__cfFetchJson(\"/api/youtube/connect-url\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:\"{}\"},30000),r=_fr.r;\n"
@@ -19107,7 +19762,7 @@ INDEX_HTML = (
     " window.__cfYtError=\"\";window.__cfYtBanner=\"\";\n"
     " var jobAtStart=(typeof currentJob!==\"undefined\")?currentJob:null;\n"
     " if(_busyRetryJob&&jobAtStart!==_busyRetryJob)ytFail(\"Hai cambiato progetto: programmazione fermata. Riapri il progetto e riprova.\");\n"
-    " st.textContent=\"Controllo canale e data…\";if(!(await refresh()))ytFail(\"Stato YouTube non caricato: controlla la connessione e riprova. Programmazione non partita.\");\n"
+    " st.textContent=\"Controllo canale…\";if(!(await refresh()))ytFail(\"Stato YouTube non caricato: controlla la connessione e riprova. Programmazione non partita.\");\n"
     " var job=(typeof currentJob!==\"undefined\")?currentJob:null;\n"
     " if(jobAtStart&&job!==jobAtStart)ytFail(\"Hai cambiato progetto: programmazione fermata. Riapri il progetto e riprova.\");\n"
     " if(!job)ytFail(\"Prima crea le clip, poi programma.\");\n"
@@ -19118,9 +19773,9 @@ INDEX_HTML = (
     " var plan=(typeof calPlan!==\"undefined\")?calPlan:[];\n"
     " var chosen=plan.filter(function(e){return !e.youtube_id&&(!filenames||!filenames.length||filenames.indexOf(e.filename)>=0)});chosen.forEach(function(e){e.selected=true});\n"
     " if(!chosen.length)ytFail(\"Nessuna clip da programmare: potrebbe essere gia' programmata.\");\n"
-    " var bad=chosen.filter(function(e){var ms=(typeof calRomeWallMs===\"function\")?calRomeWallMs(e.date,e.time):null;return ms===null||ms<=Date.now()+120000});\n"
+    " var _creatorNow=!!(_a&&!_a.owner&&_a.plan===\"creator\");var bad=_creatorNow?[]:chosen.filter(function(e){var ms=(typeof calRomeWallMs===\"function\")?calRomeWallMs(e.date,e.time):null;return ms===null||ms<=Date.now()+120000});\n"
     " if(bad.length)ytFail(\"Data passata o ora non valida per: \"+bad.map(function(e){return e.title||e.filename}).join(\", \")+\". Scegli una data e un'ora italiana (Europe/Rome) nel futuro, almeno tra qualche minuto.\");\n"
-    " var tooFar=chosen.filter(function(e){var ms=(typeof calRomeWallMs===\"function\")?calRomeWallMs(e.date,e.time):null;return typeof calExpiresAt!==\"undefined\"&&calExpiresAt&&ms!==null&&ms>calExpiresAt*1000});\n"
+    " var tooFar=_creatorNow?[]:chosen.filter(function(e){var ms=(typeof calRomeWallMs===\"function\")?calRomeWallMs(e.date,e.time):null;return typeof calExpiresAt!==\"undefined\"&&calExpiresAt&&ms!==null&&ms>calExpiresAt*1000});\n"
     " if(tooFar.length)ytFail(\"Data oltre la scadenza del progetto per: \"+tooFar.map(function(e){return e.title||e.filename}).join(\", \")+\". Scegli una data entro la scadenza del progetto.\");\n"
     " // V68: se cambi progetto durante la programmazione, merge/render/\n"
     " // banner non toccano il progetto aperto; l'esito resta visibile.\n"
@@ -19128,7 +19783,7 @@ INDEX_HTML = (
     " var clearPublishing=function(){window.__cfPublishing=false;window.__cfPublishingNames=[];window.__cfPublishingJob=null;if(window.__cfSessionClearPending&&typeof window.loadAccount===\"function\")window.loadAccount()};\n"
     " window.__cfPublishing=true;window.__cfPublishingJob=job;\n"
     " window.__cfPublishingNames=chosen.map(function(e){return e.filename});\n"
-    " st.textContent=\"Programmo su YouTube: \"+chosen.length+\" clip…\";\n"
+    " st.textContent=(_creatorNow?\"Pubblico su YouTube: \":\"Programmo su YouTube: \")+chosen.length+\" clip…\";\n"
     " if(stillCurrent()&&typeof calRender===\"function\")calRender();\n"
     " try{\n"
     "  if(typeof calSave===\"function\"&&!(await calSave(true,chosen.map(function(e){return e.filename})))){\n"
@@ -19138,7 +19793,7 @@ INDEX_HTML = (
     "  if(!stillCurrent()){clearPublishing();\n"
     "   ytFail(\"Hai cambiato progetto: programmazione fermata prima dell'invio. Riapri il progetto e riprova.\")}\n"
     "  var r,d;try{var _fr=await window.__cfFetchJson(\"/api/jobs/\"+job+\"/publish-youtube\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},\n"
-    "   body:JSON.stringify({schedule:plan.map(function(e){return{filename:e.filename,date:e.date,time:e.time,title:e.title,hashtags:e.hashtags,description:e.description,selected:chosen.some(function(c){return c.filename===e.filename})}}),schedule_version:(typeof calVersion!==\"undefined\"?calVersion:null),filenames:chosen.map(function(e){return e.filename}),\n"
+    "   body:JSON.stringify({schedule:plan.map(function(e){return{filename:e.filename,date:e.date,time:e.time,title:e.title,hashtags:e.hashtags,description:e.description,channel_id:e.channel_id||\"\",channel_title:e.channel_title||\"\",selected:chosen.some(function(c){return c.filename===e.filename})}}),schedule_version:(typeof calVersion!==\"undefined\"?calVersion:null),filenames:chosen.map(function(e){return e.filename}),\n"
     "    made_for_kids:document.getElementById(\"yt-kids\").checked,category_id:(document.getElementById(\"yt-category\")?document.getElementById(\"yt-category\").value:\"20\")})},30000);r=_fr.r;d=_fr.d||{}}catch(e){if(!(e&&e.__cfTimeout))throw e;var _started=false;try{var _sr=await window.__cfFetchJson(\"/api/jobs/\"+job+\"/schedule\",{cache:\"no-store\"},15000);var _names0=chosen.map(function(x){return x.filename});_started=((_sr.d&&_sr.d.schedule)||[]).some(function(x){var s=String(x.youtube_status||\"\");return _names0.indexOf(x.filename)>=0&&(x.youtube_id||(x.youtube_claim&&(x.youtube_claim.state===\"queued\"||x.youtube_claim.state===\"uploading\"||x.youtube_claim.state===\"ambiguous\"))||s.indexOf(\"in coda\")>=0||s.indexOf(\"in corso\")>=0||s.indexOf(\"verifica\")===0)})}catch(_e){}if(_started){r={ok:true};d={message:\"Programmazione in corso… controllo lo stato.\",filenames:chosen.map(function(x){return x.filename})}}else throw new Error(\"Esito programmazione non confermato (tempo scaduto): controlla lo stato qui sotto prima di riprovare.\")}\n"
     "  // d gia' letto da __cfFetchJson (timeout incluso body)\n"
     "  if(!r.ok&&d.code===\"busy\"&&!_busyRetryJob&&(+d.retry_after||0)<=5){st.textContent=\"Calendario occupato: riprovo tra poco…\";var _retryNames=chosen.map(function(e){return e.filename});setTimeout(function(){if(typeof currentJob===\"undefined\"||currentJob!==job){clearPublishing();st.textContent=\"Hai cambiato progetto: programmazione fermata. Riapri il progetto e riprova.\";if(window.__cfAnnounce)window.__cfAnnounce(st.textContent,true);return}clearPublishing();ytPublish(_retryNames,job).catch(function(){})},Math.max(1000,(+d.retry_after||2)*1000+500));return}\n"
@@ -19150,7 +19805,7 @@ INDEX_HTML = (
     "  var names=(Array.isArray(d.filenames)&&d.filenames.length)?d.filenames:chosen.map(function(e){return e.filename});\n"
     "  if(stillCurrent()){if(typeof calRefresh===\"function\")await calRefresh();if(typeof calRender===\"function\")calRender()}\n"
     "  var delay=3000,fails=0,pollStarted=Date.now();\n"
-    "  var finish=function(){clearPublishing();if(stillCurrent()&&typeof calRender===\"function\")calRender();refresh()};\n"
+    "  var finish=function(){clearPublishing();if(stillCurrent()&&typeof calRender===\"function\")calRender();refresh();loadHistory(true)};\n"
     "  var step=async function(){if(Date.now()-pollStarted>7200000){window.__cfYtError=\"Programmazione bloccata da troppo tempo: ricarica la pagina e controlla il canale prima di riprovare.\";st.textContent=window.__cfYtError;if(stillCurrent()&&window.calError)calError(window.__cfYtError);finish();return}\n"
     "   try{var _fr2=await window.__cfFetchJson(\"/api/jobs/\"+job+\"/schedule\",{cache:\"no-store\"},15000),rr=_fr2.r,dd=_fr2.d||{};\n"
     "    if(!rr.ok||!dd.schedule)throw new Error(\"stato non caricato\");\n"
@@ -19161,8 +19816,8 @@ INDEX_HTML = (
     "    var failedList=mine.filter(function(e){var s=String(e.youtube_status||\"\");return s.indexOf(\"errore\")===0||s.indexOf(\"verifica\")===0||s.indexOf(\"quota\")===0});\n"
     "    var pending=mine.filter(function(e){var s=String(e.youtube_status||\"\");return !e.youtube_id&&((e.youtube_claim&&(e.youtube_claim.state===\"queued\"||e.youtube_claim.state===\"uploading\"))||s.indexOf(\"in coda\")>=0||s.indexOf(\"in corso\")>=0)});\n"
     "    if(done>=names.length){window.__cfYtError=\"\";\n"
-    "     if(stillCurrent()){if(window.calClearError)calClearError();ytBanner(\"Programmata ✓ La trovi sul canale alla data e ora scelte.\")}\n"
-    "     else{st.textContent=\"Programmata ✓ La trovi sul canale alla data e ora scelte.\";if(window.__cfAnnounce)window.__cfAnnounce(st.textContent,false)}\n"
+    "     if(stillCurrent()){if(window.calClearError)calClearError();ytBanner(_creatorNow?\"Pubblicata ✓ La trovi subito sul canale.\":\"Programmata ✓ La trovi sul canale alla data e ora scelte.\")}\n"
+    "     else{st.textContent=_creatorNow?\"Pubblicata ✓ La trovi subito sul canale.\":\"Programmata ✓ La trovi sul canale alla data e ora scelte.\";if(window.__cfAnnounce)window.__cfAnnounce(st.textContent,false)}\n"
     "     finish();return}\n"
     "    if(!pending.length&&done+failedList.length>=names.length){var fe=failedList[0];var _fm=fe?(fe.youtube_status+\" (\"+(fe.title||fe.filename)+\")\"):\"Programmazione non riuscita. Riprova.\";window.__cfYtError=_fm;st.textContent=_fm;\n"
     "     if(stillCurrent()&&window.calError)calError(_fm);else if(window.__cfAnnounce)window.__cfAnnounce(_fm,true);\n"
@@ -19183,7 +19838,7 @@ INDEX_HTML = (
     "  if(window.__cfYtError)throw e;\n"
     "  ytFail(e&&e.message?e.message:\"Programmazione non partita: connessione o server. Riprova.\")}\n"
     "};\n"
-    "refresh();\n"
+    "refresh();loadHistory(true);\n"
     "})();\n"
     "</script>\n"
     "<script>\n"
@@ -19558,10 +20213,25 @@ class Job:
     def public(self, owner: bool = False) -> dict[str, Any]:
         q = _queue_info(self) if self.status == "queued" else {}
         _clips = copy.deepcopy(self.clips)
+        # V152 downgrade: opzioni/descrizione AI generate da
+        # Creator/Pro non si mostrano a chi ora e' Free (e la
+        # descrizione/keyword AI non a Creator). Owner sempre.
+        _cur_plan = "owner" if owner else current_plan_for_identity(
+            self.identity, "free")
+        _cur_spec = PLANS.get(_cur_plan, PLANS["free"])
         for _c in _clips:
+            if isinstance(_c, dict):
+                if not _cur_spec.get("ai_titles"):
+                    _c["title_options"] = []
+                if not _cur_spec.get("ai_description"):
+                    _c["ai_description"] = ""
+                    _c["ai_hashtags"] = ""
+                    _c["ai_keywords"] = []
             if isinstance(_c, dict) and _c.get("filename"):
                 _c["download_url"] = signed_file_url(
                     self.id, str(_c["filename"]))
+                _c["preview_url"] = signed_file_url(
+                    self.id, str(_c["filename"]) + ":preview")
                 _poster = str(_c.get("poster_url") or "").rsplit("/", 1)[-1]
                 _poster = _poster.split("?", 1)[0]
                 if _poster:
@@ -20762,6 +21432,9 @@ def _restore_refund(job: Job) -> None:
     job.clips_reserved = delivered + min(
         max(0, job.clips_reserved - delivered),
         _pending_partial_due(job, "clips"))
+    if delivered == 0:
+        # V151 errore server senza clip: quota video restituita.
+        refund_video_once(job.identity, job.id)
     job.refunded = True
 
 
@@ -21129,7 +21802,9 @@ def _schedule_lock(job_id: str) -> threading.RLock:
 
 
 def _publish_register(job_id: str, identity_key: str = "",
-                      filenames: Any = None, queued: bool = False) -> Any:
+                      filenames: Any = None, queued: bool = False,
+                      channel_id: str = "",
+                      channel_ids: Any = None) -> Any:
     """Registra publish queued/active: ritorna il token della
     PROPRIA registrazione (truthy) o False se coda piena/
     duplicato. V71 record per-registrazione: identity_key e
@@ -21202,8 +21877,11 @@ def _publish_register(job_id: str, identity_key: str = "",
         if not records and len(_PUBLISH_ACTIVE) >= _PUBLISH_QUEUE_MAX:
             return False
         token = uuid.uuid4().hex
+        _ch_ids = {str(c) for c in (channel_ids or [])
+                   if c} | ({channel_id} if channel_id else set())
         records.append({
             "token": token, "identity_key": identity_key,
+            "channel_ids": _ch_ids,
             "job_identity": _job_identity, "job_plan": _job_plan,
             "filenames": names, "queued": bool(queued),
             "started_at": time.time()})
@@ -21235,19 +21913,29 @@ def _publish_unregister(job_id: str, queued: bool = False,
             _PUBLISH_ACTIVE.pop(job_id, None)
 
 
-def _publish_active(job_id: str = "", identity_key: str = "") -> bool:
+def _publish_active(job_id: str = "", identity_key: str = "",
+                    channel_id: str = "") -> bool:
     with _PUBLISH_ACTIVE_LOCK:
         if job_id:
             return bool(_PUBLISH_ACTIVE.get(job_id))
         if identity_key:
-            return any(rec.get("identity_key") == identity_key
-                       for records in _PUBLISH_ACTIVE.values()
-                       for rec in records)
+            for records in _PUBLISH_ACTIVE.values():
+                for rec in records:
+                    if rec.get("identity_key") != identity_key:
+                        continue
+                    if channel_id:
+                        _chs = rec.get("channel_ids") or set()
+                        # Record senza canale noto = busy sicuro.
+                        if _chs and channel_id not in _chs:
+                            continue
+                    return True
+            return False
         return bool(_PUBLISH_ACTIVE)
 
 
 def _publish_promote(job_id: str, tok: Any, identity_key: str = "",
-                     filenames: Any = None) -> bool:
+                     filenames: Any = None,
+                     channel_id: str = "") -> bool:
     """V72: promuove in-place la registrazione queued del batch.
 
     Prima ogni batch creava 2 record (queued in route + attivo in
@@ -21269,6 +21957,8 @@ def _publish_promote(job_id: str, tok: Any, identity_key: str = "",
                     rec["identity_key"] = identity_key
                 if filenames:
                     rec["filenames"] = {str(f) for f in filenames}
+                if channel_id:
+                    rec["channel_ids"] = {channel_id}
                 rec["promoted_at"] = time.time()
                 return True
         return False
@@ -21784,6 +22474,8 @@ def _sanitize_claim(raw: Any) -> dict[str, Any] | None:
     _res = str(raw.get("reservation_id") or "")
     if re.fullmatch(r"(?:fp|legacy)-[A-Za-z0-9_-]{8,64}", _res):
         out["reservation_id"] = _res
+    if raw.get("mode") in {"now", "schedule"}:
+        out["mode"] = raw["mode"]
     return out
 
 
@@ -21795,7 +22487,8 @@ def _entry_protected(entry: dict[str, Any]) -> bool:
 def _sanitize_yt_status(value: Any) -> str:
     text = _clean_metadata_text(value, collapse_ws=True)
     allowed_exact = {"programmata", "pubblicata", "programmazione in corso",
-                     "programmazione in coda"}
+                     "programmazione in coda",
+                     "pubblicazione in corso", "pubblicazione in coda"}
     if text in allowed_exact:
         return text
     if text.startswith(("errore:", "verifica:", "quota:")):
@@ -21949,6 +22642,28 @@ def _sanitize_schedule_detailed(
             hashtags = _sanitize_hashtags(prev.get("hashtags") or hashtags, bare=True)
             description = _truncate_utf8_bytes(_clean_metadata_text(
                 prev.get("description") or description), 5000)
+        # V152 canale scelto per clip: omesso = preserva prev,
+        # formato invalido = preserva prev (la route valida strict
+        # e rifiuta prima), protetta = congelato dal claim.
+        _ch_raw = item.get("channel_id", prev.get("channel_id", ""))
+        _ch_id = str(_ch_raw or "") if isinstance(_ch_raw, str) else ""
+        if _ch_id and not _YT_CHANNEL_RE.fullmatch(_ch_id):
+            _ch_id = str(prev.get("channel_id") or "")
+            if _ch_id and not _YT_CHANNEL_RE.fullmatch(_ch_id):
+                _ch_id = ""
+        _ch_title_raw = item.get(
+            "channel_title", prev.get("channel_title", ""))
+        _ch_title = _clean_metadata_text(
+            _ch_title_raw, collapse_ws=True)[:120] \
+            if isinstance(_ch_title_raw, str) else ""
+        if protected:
+            _ch_id = str(prev.get("channel_id") or "")
+            if _ch_id and not _YT_CHANNEL_RE.fullmatch(_ch_id):
+                _ch_id = ""
+            _ch_title = _clean_metadata_text(
+                prev.get("channel_title", ""), collapse_ws=True)[:120]
+        if not _ch_id:
+            _ch_title = ""
         selected_raw = item.get("selected", prev.get("selected", True))
         selected = selected_raw if isinstance(selected_raw, bool) \
             else (prev.get("selected") if isinstance(prev.get("selected"), bool)
@@ -21963,6 +22678,7 @@ def _sanitize_schedule_detailed(
             "score": _safe_int(clip.get("score", 0)),
             "published": prev.get("published") is True or bool(prev_id),
             "youtube_id": prev_id, "youtube_status": yt_status,
+            "channel_id": _ch_id, "channel_title": _ch_title,
         }
         if prev_claim:
             entry_out["youtube_claim"] = prev_claim
@@ -22003,6 +22719,14 @@ def _sanitize_schedule_detailed(
             "youtube_status": _sanitize_yt_status(
                 prev.get("youtube_status", ""))
             or ("programmata" if prev_id else ""),
+            "channel_id": (str(prev.get("channel_id") or "")
+                           if _YT_CHANNEL_RE.fullmatch(
+                               str(prev.get("channel_id") or ""))
+                           else ""),
+            "channel_title": (_clean_metadata_text(
+                prev.get("channel_title", ""), collapse_ws=True)[:120]
+                if _YT_CHANNEL_RE.fullmatch(
+                    str(prev.get("channel_id") or "")) else ""),
         }
         if prev_claim:
             entry_out["youtube_claim"] = prev_claim
@@ -22091,7 +22815,8 @@ def merge_schedule_detailed(
             return sorted(
                 (e["filename"], e.get("date"), e.get("time"),
                  e.get("title"), e.get("hashtags"),
-                 e.get("description"), e.get("selected"))
+                 e.get("description"), e.get("selected"),
+                 e.get("channel_id"), e.get("channel_title"))
                 for e in plan)
         _bump = _user_sig(merged) != _user_sig(current)
         if merged == current:
@@ -22140,7 +22865,8 @@ def _merge_schedule_fields_result(
             if entry is None:
                 continue
             for key in ("youtube_id", "youtube_status", "published",
-                        "youtube_claim", "free_reservation_id"):
+                        "youtube_claim", "free_reservation_id",
+                        "channel_id", "channel_title"):
                 if key in fields:
                     if fields[key] is None:
                         entry.pop(key, None)
@@ -22263,6 +22989,8 @@ def _reconcile_stale_claims_locked(job: "Job") -> list[dict[str, Any]]:
                     entry.pop(key, None)
                 else:
                     entry[key] = value
+        _history_sync_job(job, str(getattr(job, "identity", "") or ""),
+                          list(updates))
         return plan
     return plan
 
@@ -22324,9 +23052,14 @@ def default_schedule(job: "Job", per_day: int = 2,
             "filename": clip.get("filename", ""), "date": d.isoformat(),
             "time": slots[i % per_day], "title": clip.get("title", ""),
             "hashtags": clip.get("hashtags", ""), "score": clip.get("score", 0),
-            "description": (f"{clip.get('title','')}\n\n"
-                            f"{clip.get('hashtags','')} #Shorts").strip(),
+            # V152 descrizione AI (solo clip generate Pro/owner
+            # la portano) come default modificabile.
+            "description": (str(clip.get("ai_description") or "")
+                            or (f"{clip.get('title','')}\n\n"
+                                f"{clip.get('hashtags','')} #Shorts")
+                            .strip()),
             "selected": True, "published": False,
+            "channel_id": "", "channel_title": "",
         })
     return sanitize_schedule(plan, job) or []
 
@@ -29646,9 +30379,13 @@ def probe_video_size(path: Path) -> tuple[int, int]:
 def output_size(source: Path, allow_4k: bool = False,
                 source_size: tuple[int, int] | None = None,
                 source_sar: float = 1.0,
-                rotation: float = 0) -> tuple[int, int]:
-    """1080x1920 standard. 2160x3840 solo piano Pro/proprietario e
-    sorgente >=2160p (OUTPUT_4K=auto) o OUTPUT_4K=1. Mai upscale finto."""
+                rotation: float = 0,
+                output_h: int = 1920) -> tuple[int, int]:
+    """V151: Free 720x1280, Creator/Pro 1080x1920 reali.
+    2160x3840 solo piano Pro/proprietario e sorgente >=2160p
+    (OUTPUT_4K=auto) o OUTPUT_4K=1. Mai upscale finto."""
+    if output_h and int(output_h) <= 1280:
+        return 720, 1280
     if not allow_4k:
         return 1080, 1920
     if OUTPUT_4K == "1":
@@ -31119,6 +31856,7 @@ def render_clip(
     facecam: dict[str, Any] | None = None,
     has_audio: bool = True,
     allow_4k: bool = False,
+    output_h: int = 1920,
     source_size: tuple[int, int] | None = None,
     audio_index: int = 0, source_sar: float = 1.0, video_index: int = 0, field_order: str = "",
     audio_indexes: list[int] | None = None, source_fps: float = 0.0,
@@ -31183,9 +31921,11 @@ def render_clip(
     out_w, out_h = output_size(source, allow_4k=allow_4k,
                                source_size=src_size,
                                source_sar=source_sar,
-                               rotation=rotation)
+                               rotation=rotation,
+                               output_h=output_h)
     moment["width"], moment["height"] = out_w, out_h
-    moment["resolution"] = "4K" if out_h >= 3840 else "1080p"
+    moment["resolution"] = ("4K" if out_h >= 3840 else
+                            "720p" if out_h <= 1280 else "1080p")
     try:
         has_subs = make_ass_karaoke(
             subtitle_words, moment["start"], moment["end"],
@@ -31545,18 +32285,32 @@ def render_clip(
         "libx264",
         "-preset",
         "superfast" if FAST_CPU else "veryfast",
-        "-x264-params", "rc-lookahead=0:sync-lookahead=0",
+        # V152 LOW_MEM x264: niente B-frame/ref multipli =
+        # meno frame buffer tenuti in RAM (qualita' CRF
+        # invariata, file un po' piu' grande). Misurato in
+        # NOTA-V152 contro i parametri precedenti.
+        "-x264-params", ("rc-lookahead=0:sync-lookahead=0:"
+                         "bframes=0:ref=1" if LOW_MEM else
+                         "rc-lookahead=0:sync-lookahead=0"),
         "-threads",
         str(RENDER_THREADS),
         # V150: coda muxing piccola (default enorme = RAM su
         # skew audio/video), qualita' invariata.
-        "-max_muxing_queue_size", "512",
+        "-max_muxing_queue_size", "128" if LOW_MEM else "512",
         "-crf",
         crf,
         # V64 tetto VBV proporzionale output: CRF resta, ma picchi
         # su rumore/grain non fanno esplodere file/disco.
-        "-maxrate", "50M" if out_h >= 3840 else ("14M" if FAST_CPU else "20M"),
-        "-bufsize", "100M" if out_h >= 3840 else ("28M" if FAST_CPU else "40M"),
+        # V151 VBV proporzionale: 720p Free non deve pesare
+        # come 1080p su disco/banda dell'host gratuito.
+        "-maxrate", ("50M" if out_h >= 3840 else
+                     "8M" if out_h <= 1280 and FAST_CPU else
+                     "12M" if out_h <= 1280 else
+                     "14M" if FAST_CPU else "20M"),
+        "-bufsize", ("100M" if out_h >= 3840 else
+                     "16M" if out_h <= 1280 and FAST_CPU else
+                     "24M" if out_h <= 1280 else
+                     "28M" if FAST_CPU else "40M"),
         "-profile:v", "high",
         "-pix_fmt", "yuv420p",
         "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -32187,6 +32941,252 @@ def suggest_title(moment: dict[str, Any], words: list[tuple[float, float, str]],
     hashtags = _sanitize_hashtags(" ".join(tags[:5]), limit=5)
     return title, hashtags
 
+def suggest_title_options(moment: dict[str, Any],
+                          words: list[tuple[float, float, str]],
+                          plan: str = "free",
+                          used_titles: set[str] | None = None,
+                          index: int = 0) -> dict[str, Any]:
+    """V152 Fase3: 3 proposte titolo Creator/Pro, descrizione AI Pro.
+
+    Generazione LOCALE deterministica dalla trascrizione vera:
+    nessuna API esterna, nessuna frase inventata. Ogni proposta
+    e' ancorata a frase/parola chiave reale della clip; senza
+    trascrizione utilizzabile le proposte sono generiche oneste
+    e title_generic=True (la UI lo dichiara). Free: solo il
+    titolo generico storico, nessuna opzione/descrizione.
+    """
+    spec = PLANS.get(plan, PLANS["free"])
+    ai_titles = bool(spec.get("ai_titles"))
+    ai_desc = bool(spec.get("ai_description"))
+    used = used_titles if used_titles is not None else set()
+    title, hashtags = suggest_title(
+        moment, words, advanced=ai_titles,
+        used_titles=used, index=index)
+    peak = _safe_float(moment.get("peak_time"))
+    start = _safe_float(moment.get("start"), peak - 10)
+    end = _safe_float(moment.get("end"), peak + 15)
+    if end < start:
+        start, end = end, start
+    near: list[tuple[float, float, str]] = []
+    for w in words or []:
+        try:
+            ws, we, wt = _safe_float(w[0], -1), _safe_float(w[1], -1), w[2]
+        except (TypeError, IndexError):
+            continue
+        if isinstance(wt, str) and wt.strip() and start <= ws <= end:
+            near.append((ws, max(we, ws), wt.strip()))
+    near.sort(key=lambda w: w[0])
+    transcript = _clean_metadata_text(
+        _join_word_texts([w[2] for w in near]), collapse_ws=True)
+    has_transcript = len(near) >= 4 and sum(
+        1 for c in transcript if c.isalpha()) >= 12
+
+    def _fold(text: str) -> str:
+        folded = "".join(
+            ch for ch in unicodedata.normalize(
+                "NFKD", str(text).casefold())
+            if not unicodedata.combining(ch))
+        return re.sub(r"[^a-z0-9]+", "", folded)
+
+    _stop = {
+        "il", "lo", "la", "di", "che", "un", "una", "non", "per",
+        "con", "sono", "come", "questo", "questa", "anche", "piu",
+        "the", "and", "is", "you", "that", "was", "for", "are",
+        "with", "this", "have", "not", "what", "just", "like",
+        "allora", "ragazzi", "cioe", "praticamente", "insomma",
+        "diciamo", "tipo", "davvero", "proprio", "ancora", "sempre",
+        "molto", "tanto", "cosa", "quando", "dove", "perche",
+        "really", "very", "thing", "something", "going", "gonna",
+        "yeah", "okay", "right", "know", "think", "avete", "visto",
+        "credo", "successo", "succede", "detto", "dice", "fatto",
+        "fare", "essere", "avere", "guarda", "aspetta", "wait",
+        "look", "incredibile", "assurdo", "impossibile", "pazzesco",
+        "insane", "unbelievable", "crazy", "never", "adesso",
+        "subito", "prima", "dopo", "tutti", "tutto", "quello",
+    }
+    _counts: dict[str, int] = {}
+    _dist: dict[str, float] = {}
+    _display: dict[str, str] = {}
+    for ws, _we, wt in near:
+        tok = _fold(wt)
+        if len(tok) >= 4 and tok not in _stop \
+                and any(c.isalpha() for c in tok) \
+                and not _MOD_PROFANITY_RE.search(tok) \
+                and not _metadata_moderation_error(tok):
+            _counts[tok] = _counts.get(tok, 0) + 1
+            _dist[tok] = min(_dist.get(tok, 1e9), abs(ws - peak))
+            _display.setdefault(
+                tok, re.sub(r"[^\w' -]+", "", wt, flags=re.UNICODE))
+    keywords = [tok for tok, _n in sorted(
+        _counts.items(),
+        key=lambda kv: (-kv[1], _dist.get(kv[0], 1e9)))][:8]
+    # Lingua: stopword italiane vs inglesi nella clip.
+    _toks = [_fold(w[2]) for w in near]
+    _it = sum(1 for t in _toks if t in {
+        "il", "che", "non", "sono", "questo", "anche", "perche"})
+    _en = sum(1 for t in _toks if t in {
+        "the", "and", "you", "that", "this", "what", "with"})
+    lang = "en" if _en > _it else "it"
+    # Frasi reali ripulite e moderate, migliori prima.
+    phrases: list[str] = []
+    _chunks: list[list[tuple[float, float, str]]] = []
+    _cur: list[tuple[float, float, str]] = []
+    for word in near:
+        if _cur and word[0] - _cur[-1][1] > 1.2:
+            _chunks.append(_cur)
+            _cur = []
+        _cur.append(word)
+        if word[2].rstrip().endswith((".", "!", "?")) \
+                or len(_cur) >= 9:
+            _chunks.append(_cur)
+            _cur = []
+    if _cur:
+        _chunks.append(_cur)
+    _hook = {"mai", "incredibile", "assurdo", "impossibile",
+             "wow", "pazzesco", "never", "insane", "unbelievable",
+             "crazy", "aspett", "guard"}
+
+    def _phrase_score(chunk: list[tuple[float, float, str]]) -> float:
+        toks = [_fold(w[2]) for w in chunk]
+        text = " ".join(w[2] for w in chunk)
+        center = sum(w[0] for w in chunk) / max(1, len(chunk))
+        return ((3 if "!" in text else 0) + (2.5 if "?" in text else 0)
+                + 1.2 * sum(1 for t in toks if t in _hook)
+                + min(2.0, len(chunk) / 3)
+                - abs(center - peak) / 12)
+
+    for chunk in sorted(_chunks, key=_phrase_score, reverse=True):
+        phrase = _clean_metadata_text(
+            _join_word_texts([w[2] for w in chunk]),
+            collapse_ws=True).strip(" .")
+        if len(phrase.split()) < 3 or len(phrase) < 10:
+            continue
+        if _metadata_moderation_error(phrase) \
+                or _MOD_PROFANITY_RE.search(_moderation_norm(phrase)) \
+                or _MOD_URL_RE.search(phrase) or "@" in phrase:
+            continue
+        if len(phrase) > 64:
+            phrase = phrase[:64].rsplit(" ", 1)[0].rstrip(" ,;:")
+        for i, ch in enumerate(phrase):
+            if ch.isalpha():
+                phrase = phrase[:i] + ch.upper() + phrase[i + 1:]
+                break
+        if _fold(phrase) and _fold(phrase) not in {
+                _fold(p) for p in phrases}:
+            phrases.append(phrase)
+
+    def _ok_option(text: str, seen: set[str]) -> str:
+        text = _truncate_title(_clean_metadata_text(
+            text, collapse_ws=True))
+        if not text or _fold(text) in seen:
+            return ""
+        if _metadata_moderation_error(text):
+            return ""
+        seen.add(_fold(text))
+        return text
+
+    options: list[str] = []
+    if ai_titles:
+        seen: set[str] = set()
+        first = _ok_option(title, seen)
+        if first:
+            options.append(first)
+        if has_transcript and phrases:
+            # 2: altra frase vera, o domanda ancorata alla frase.
+            for phrase in phrases:
+                cand = (f"{phrase} 👀" if phrase.endswith(("?", "!"))
+                        else f'"{phrase.rstrip("!?")}" 👀')
+                got = _ok_option(cand, seen)
+                if got:
+                    options.append(got)
+                    break
+            if len(options) < 2 and keywords:
+                kw = _display.get(keywords[0], keywords[0])
+                cand = (f"What happens with {kw}? 😱" if lang == "en"
+                        else f"Cosa succede con {kw}? 😱")
+                got = _ok_option(cand, seen)
+                if got:
+                    options.append(got)
+            # 3: tema/parola chiave + frase breve.
+            if keywords:
+                kw = _display.get(keywords[0], keywords[0])
+                kw_cap = kw[:1].upper() + kw[1:]
+                short = phrases[-1] if len(phrases) > 1 else phrases[0]
+                for cand in (f"{kw_cap}: {short.rstrip('!?')} 🔥",
+                             f"{short.rstrip('!?')} — "
+                             + ("watch the end ⚡" if lang == "en"
+                                else "guarda la fine ⚡")):
+                    got = _ok_option(cand, seen)
+                    if got:
+                        options.append(got)
+                        break
+            if len(options) < 3 and phrases:
+                got = _ok_option(
+                    f"{phrases[0].rstrip('!?')} — "
+                    + ("watch the end ⚡" if lang == "en"
+                       else "guarda la fine ⚡"), seen)
+                if got:
+                    options.append(got)
+        # Riempi fino a 3 con pool generico (dichiarato se senza
+        # trascrizione; con trascrizione capita solo se le frasi
+        # moderate sono troppo poche).
+        _guard = 0
+        while len(options) < 3 and _guard < 8:
+            _guard += 1
+            _tmp_used = set(used) | {
+                re.sub(r"[^\w]+", " ", o.casefold(),
+                       flags=re.UNICODE).strip() or o
+                for o in options}
+            cand, _h = suggest_title(
+                moment, words, advanced=False,
+                used_titles=_tmp_used, index=index + _guard * 3)
+            got = _ok_option(cand, seen)
+            if got:
+                options.append(got)
+        options = options[:3]
+        for opt in options:
+            used.add(re.sub(r"[^\w]+", " ", opt.casefold(),
+                            flags=re.UNICODE).strip() or opt)
+    generic = not (ai_titles and has_transcript and phrases)
+    ai_hashtags = ""
+    ai_keywords: list[str] = []
+    ai_description = ""
+    if ai_desc:
+        _kw_tags = " ".join("#" + k[:24] for k in keywords[:4])
+        ai_hashtags = _sanitize_hashtags(
+            hashtags + " " + _kw_tags, limit=8)
+        ai_keywords = list(dict.fromkeys(
+            keywords + [t.lstrip("#") for t in ai_hashtags.split()
+                        if t.casefold() != "#shorts"]))[:10]
+        if has_transcript and phrases:
+            line1 = phrases[0].rstrip("!?") + "."
+        elif lang == "en":
+            line1 = "The strongest moment of this clip."
+        else:
+            line1 = "Il momento più forte di questa clip."
+        if keywords:
+            _kw_join = ", ".join(
+                _display.get(k, k) for k in keywords[:3])
+            line2 = (f"Watch the full reaction: {_kw_join}."
+                     if lang == "en"
+                     else f"Guarda la reazione completa: {_kw_join}.")
+        else:
+            line2 = ("Vertical clip with automatic subtitles."
+                     if lang == "en"
+                     else "Clip verticale con sottotitoli automatici.")
+        ai_description = _clean_metadata_text(
+            line1 + "\n" + line2
+            + ("\n\n" + ai_hashtags if ai_hashtags else ""))
+    return {
+        "title": title, "hashtags": hashtags,
+        "title_options": options,
+        "ai_description": ai_description,
+        "ai_hashtags": ai_hashtags,
+        "ai_keywords": ai_keywords,
+        "title_source": "generic" if generic else "transcript",
+        "title_generic": bool(generic),
+    }
+
 
 # --- V21 trascrizione karaoke (faster-whisper) -----------------------
 def _whisper_model_dir() -> Path:
@@ -32222,6 +33222,9 @@ def _get_whisper():
 
 def whisper_status() -> dict:
     return {"enabled": WHISPER_ENABLED, "model": WHISPER_MODEL,
+            "model_env": _WHISPER_MODEL_ENV,
+            "forced_tiny_low_mem": WHISPER_FORCED_TINY,
+            "mem_limit_mb": MEM_LIMIT_MB,
             "loaded": WHISPER_OBJ is not None,
             "low_mem_batch": LOW_MEM,
             "mem_limit_mb": MEM_LIMIT_MB or None,
@@ -33049,12 +34052,22 @@ def transcribe_clip_words(wav_path: Path, start: float, end: float,
         # rendeva irraggiungibile), ma accettazione severa: senza
         # VAD su audio muto Whisper inventa, servono >=4 parole
         # con probabilita' media alta e niente blocklist/loop.
+        # V152 LOW_MEM: la passata senza VAD su audio quasi muto
+        # e' il picco che uccideva il container (base 385->556MB
+        # misurati, decoder che allucina sequenze lunghe) e le
+        # parole inventate venivano quasi sempre scartate dai
+        # filtri. In bassa memoria niente rescue se la passata
+        # VAD (soglia permissiva 0,25 dopo gain) trova ZERO
+        # parole; rescue conservato, beam 1, se qualche parola
+        # vera c'e' gia' ma sono troppo poche.
         if len(words) < (max(4, (end - start) * 0.25) if FAST_CPU else max(4, (end - start) * 0.45)) \
                 and (mean_prob >= 0.35 or not words) \
+                and not (LOW_MEM and not words) \
                 and not _past_deadline():
             try:
                 words2, info2, mean2, probs2 = _run(
-                    beam_size=3 if FAST_CPU else 5, vad_filter=False,
+                    beam_size=1 if LOW_MEM else (3 if FAST_CPU else 5),
+                    vad_filter=False,
                     no_speech_threshold=0.35, log_prob_threshold=-1.8)
             except Exception:
                 words2, info2, mean2, probs2 = [], info, 0.0, []
@@ -33155,8 +34168,15 @@ def _transcribe_batch_worker(req_path: str, resp_path: str) -> int:
         fallback = False
         # Lingua forzata con quasi nessuna parola: un tentativo
         # auto, vince chi ha piu' parole (come V56 nel genitore).
+        # V152 LOW_MEM: zero parole + "nessun parlato" = VAD non
+        # ha trovato voce: il retry auto rifaceva passate senza
+        # VAD su audio muto (picco misurato +70-120MB nel figlio)
+        # per parole quasi sempre scartate. Retry auto solo se
+        # qualche parola c'e' (lingua forse sbagliata).
         if lang != "auto" and (not words or (
-                len(words) < 3 and end - start > 10)):
+                len(words) < 3 and end - start > 10)) and not (
+                LOW_MEM and not words and error
+                and "nessun parlato" in str(error)):
             w2, l2, e2 = transcribe_clip_words(
                 _src_item, _call_start, _call_end, "auto",
                 audio_index=int(req.get("audio_index") or 0),
@@ -33177,7 +34197,18 @@ def _transcribe_batch_worker(req_path: str, resp_path: str) -> int:
                       for a, b, t in words],
             "lang": detected, "error": error, "fallback": fallback}
         _flush()
+        if LOW_MEM:
+            _malloc_trim()  # V152: arene rese tra una clip e l'altra
     return 0
+
+
+# V152: figlio Whisper riciclato ogni poche clip in LOW_MEM.
+# Misurato: batch unico base 24 clip picco PSS 620MB e figlio
+# tiny 416MB con accumulo tra item; riciclo ogni 4 clip +
+# tiny forzato + niente passata senza VAD su zero parole
+# tiene il picco totale sotto il target 380-400MB (NOTA-V152).
+WHISPER_BATCH_CHILD_ITEMS = _env_int(
+    "WHISPER_BATCH_CHILD_ITEMS", 4 if LOW_MEM else 1000, 1, 1000)
 
 
 def _transcribe_batch_subprocess(
@@ -33186,19 +34217,22 @@ def _transcribe_batch_subprocess(
         audio_start_offset: float, packet_pts_offset: float,
         deadline: float | None,
         progress_cb: Any = None) -> dict[str, tuple]:
-    """Trascrive items [{key,start,end,lang,seek_gap}] nel figlio.
-    Ritorna {key: (words, lang, error, fallback)}. Se il figlio
-    muore (OOM) riprova UNA volta col modello tiny per gli item
-    mancanti: sottotitoli un po' meno precisi ma job vivo, mai
-    container ucciso. Item ancora mancanti = errore server."""
+    """Trascrive items [{key,start,end,lang,seek_gap}] in figli
+    Whisper riciclati ogni WHISPER_BATCH_CHILD_ITEMS clip
+    (V152 LOW_MEM: 4). Ritorna {key: (words, lang, error,
+    fallback)}. Se un figlio muore (OOM) riprova UNA volta:
+    col modello tiny se il primario non lo era, altrimenti
+    stesso tiny in un figlio nuovo (marker CF_WHISPER_RETRY).
+    Item ancora mancanti = errore server, mai container ucciso.
+    """
     out: dict[str, tuple] = {}
-    pending = [dict(it) for it in items]
+    pending_all = [dict(it) for it in items]
     # V150 pre-estrazione segmenti audio (stereo 16k) nel
     # genitore, prima di spawnare il figlio col modello: niente
     # ffmpeg concorrente alla RAM di Whisper. Casi PTS strani
     # (seek_gap/traccia ritardata) restano al percorso sorgente.
     _seg_files: list[Path] = []
-    for _it in pending:
+    for _it in pending_all:
         if _it.get("seek_gap") or audio_start_offset > float(
                 _it.get("start") or 0):
             continue
@@ -33225,112 +34259,151 @@ def _transcribe_batch_subprocess(
                 _seg.unlink(missing_ok=True)
             except OSError:
                 pass
-    for attempt_model in (None, "tiny"):
-        if not pending:
-            break
-        if attempt_model and WHISPER_MODEL == "tiny":
-            break
-        if deadline is not None and time.time() >= deadline:
-            break
-        req_path = workdir / "transcribe-req.json"
-        resp_path = workdir / "transcribe-resp.json"
-        for _p in (req_path, resp_path):
-            try:
-                _p.unlink(missing_ok=True)
-            except OSError:
-                pass
-        req = {"source": str(source), "audio_index": audio_index,
-               "timeline_offset": timeline_offset,
-               "audio_start_offset": audio_start_offset,
-               "packet_pts_offset": packet_pts_offset,
-               "deadline": deadline, "items": pending}
-        try:
-            req_path.write_text(json.dumps(req), encoding="utf-8")
-        except OSError:
-            break
-        env = dict(os.environ)
-        env.update({"WHISPER_THREADS": "1", "OMP_NUM_THREADS": "1",
-                    "OPENBLAS_NUM_THREADS": "1",
-                    "MKL_NUM_THREADS": "1",
-                    "MALLOC_ARENA_MAX": "1",
-                    "PYTHONDONTWRITEBYTECODE": "1"})
-        if attempt_model:
-            env["WHISPER_MODEL"] = attempt_model
-            print("[whisper] figlio batch morto: riprovo col "
-                  "modello tiny per non perdere il job", flush=True)
-        _malloc_trim()
-        try:
-            proc = _track_child(subprocess.Popen(
-                [sys.executable, os.path.abspath(__file__),
-                 "--cf-transcribe-batch",
-                 str(req_path), str(resp_path)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True, env=env))
-        except OSError as exc:
-            print("[whisper] avvio figlio batch fallito:",
-                  type(exc).__name__, exc, flush=True)
-            break
-        started = time.time()
-        while proc.poll() is None:
-            if deadline is not None and time.time() >= deadline:
-                try:
-                    os.killpg(proc.pid, 9)
-                except OSError:
-                    proc.kill()
+    _total = len(pending_all)
+    _done_base = 0
+    _batch_started = time.time()
+
+    def _run_group(group: list[dict[str, Any]]) -> None:
+        nonlocal _done_base
+        pending = list(group)
+        # Tentativi: primario, poi tiny (o retry tiny riciclato).
+        _attempts = [None, "tiny"]
+        for _attempt_no, attempt_model in enumerate(_attempts):
+            if not pending:
                 break
-            if progress_cb is not None:
-                done_n = 0
+            if deadline is not None and time.time() >= deadline:
+                break
+            req_path = workdir / "transcribe-req.json"
+            resp_path = workdir / "transcribe-resp.json"
+            for _p in (req_path, resp_path):
                 try:
-                    done_n = len(json.loads(
-                        resp_path.read_text(encoding="utf-8")))
-                except Exception:
+                    _p.unlink(missing_ok=True)
+                except OSError:
                     pass
-                try:
-                    progress_cb(done_n, len(pending),
-                                time.time() - started)
-                except Exception:
-                    pass
-            time.sleep(2.0)
-        try:
-            proc.wait(timeout=10)
-        except Exception:
-            pass
-        if proc.returncode not in (0, None):
-            print(f"[whisper] figlio batch uscito rc="
-                  f"{proc.returncode}", flush=True)
-        try:
-            got = json.loads(resp_path.read_text(encoding="utf-8"))
-        except Exception:
-            got = {}
-        still = []
-        for item in pending:
-            key = str(item.get("key"))
-            entry = got.get(key) if isinstance(got, dict) else None
-            if isinstance(entry, dict):
-                words = [(float(a), float(b), str(t))
-                         for a, b, t in (entry.get("words") or [])
-                         if isinstance(a, (int, float))
-                         and isinstance(b, (int, float))]
-                out[key] = (words, entry.get("lang"),
-                            entry.get("error"),
-                            bool(entry.get("fallback")))
-            else:
-                still.append(item)
-        pending = still
-        for _p in (req_path, resp_path):
+            req = {"source": str(source),
+                   "audio_index": audio_index,
+                   "timeline_offset": timeline_offset,
+                   "audio_start_offset": audio_start_offset,
+                   "packet_pts_offset": packet_pts_offset,
+                   "deadline": deadline, "items": pending}
             try:
-                _p.unlink(missing_ok=True)
+                req_path.write_text(json.dumps(req),
+                                    encoding="utf-8")
             except OSError:
+                break
+            env = dict(os.environ)
+            env.update({"WHISPER_THREADS": "1",
+                        "OMP_NUM_THREADS": "1",
+                        "OPENBLAS_NUM_THREADS": "1",
+                        "MKL_NUM_THREADS": "1",
+                        "MALLOC_ARENA_MAX": "1",
+                        # V152: arene glibc rese prima, picco
+                        # figlio piu' basso tra una clip e l'altra.
+                        "MALLOC_TRIM_THRESHOLD_": "65536",
+                        "MALLOC_MMAP_THRESHOLD_": "65536",
+                        "PYTHONDONTWRITEBYTECODE": "1"})
+            if attempt_model:
+                env["WHISPER_MODEL"] = attempt_model
+                env["CF_WHISPER_RETRY"] = "1"
+                print("[whisper] figlio batch morto/incompleto: "
+                      "riprovo col modello tiny in un figlio "
+                      "nuovo per non perdere il job", flush=True)
+            _malloc_trim()
+            try:
+                proc = _track_child(subprocess.Popen(
+                    [sys.executable, os.path.abspath(__file__),
+                     "--cf-transcribe-batch",
+                     str(req_path), str(resp_path)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True, env=env))
+            except OSError as exc:
+                print("[whisper] avvio figlio batch fallito:",
+                      type(exc).__name__, exc, flush=True)
+                break
+            while proc.poll() is None:
+                if deadline is not None and \
+                        time.time() >= deadline:
+                    try:
+                        os.killpg(proc.pid, 9)
+                    except OSError:
+                        proc.kill()
+                    break
+                if progress_cb is not None:
+                    done_n = 0
+                    try:
+                        done_n = len(json.loads(
+                            resp_path.read_text(
+                                encoding="utf-8")))
+                    except Exception:
+                        pass
+                    try:
+                        progress_cb(
+                            min(_total, _done_base + done_n),
+                            _total,
+                            time.time() - _batch_started)
+                    except Exception:
+                        pass
+                time.sleep(2.0)
+            try:
+                proc.wait(timeout=10)
+            except Exception:
                 pass
-        _malloc_trim()
+            if proc.returncode not in (0, None):
+                print(f"[whisper] figlio batch uscito rc="
+                      f"{proc.returncode}", flush=True)
+            try:
+                got = json.loads(resp_path.read_text(
+                    encoding="utf-8"))
+            except Exception:
+                got = {}
+            still = []
+            for item in pending:
+                key = str(item.get("key"))
+                entry = got.get(key) if isinstance(
+                    got, dict) else None
+                if isinstance(entry, dict):
+                    words = [(float(a), float(b), str(t))
+                             for a, b, t in
+                             (entry.get("words") or [])
+                             if isinstance(a, (int, float))
+                             and isinstance(b, (int, float))]
+                    out[key] = (words, entry.get("lang"),
+                                entry.get("error"),
+                                bool(entry.get("fallback")))
+                else:
+                    still.append(item)
+            pending = still
+            for _p in (req_path, resp_path):
+                try:
+                    _p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            _malloc_trim()
+        for item in pending:
+            out[str(item.get("key"))] = (
+                [], None, "errore server sottotitoli", False)
+        _done_base += len(group)
+        if progress_cb is not None:
+            try:
+                progress_cb(min(_total, _done_base), _total,
+                            time.time() - _batch_started)
+            except Exception:
+                pass
+
+    _chunk = max(1, WHISPER_BATCH_CHILD_ITEMS)
+    for _gi in range(0, len(pending_all), _chunk):
+        if deadline is not None and time.time() >= deadline:
+            for item in pending_all[_gi:]:
+                out[str(item.get("key"))] = (
+                    [], None, "errore server sottotitoli", False)
+            break
+        _run_group(pending_all[_gi:_gi + _chunk])
     for _seg in _seg_files:
         try:
             _seg.unlink(missing_ok=True)
         except OSError:
             pass
-    for item in pending:
-        out[str(item.get("key"))] = (
-            [], None, "errore server sottotitoli", False)
     return out
 
 
@@ -33886,11 +34959,18 @@ def process_job(job: Job) -> None:
                                       job_id=job.id)
         if not ok:
             left = int(acct.get('credits_left', 0) or 0)
+            _vleft = acct.get('videos_left')
+            if _vleft is not None and int(_vleft) <= 0:
+                raise RuntimeError(
+                    "Hai utilizzato tutti i video disponibili "
+                    "questo mese. Passa a Creator per avere "
+                    "30 video al mese.")
             if cost > left:
                 raise RuntimeError(
-                    f"Ti mancano {cost - left} crediti. Questo video ne "
-                    f"costa {cost}, te ne restano {left}. "
-                    "Passa a Creator o Pro per continuare.")
+                    "Hai utilizzato tutti i minuti disponibili "
+                    f"questo mese: questo video ne costa {cost}, "
+                    f"te ne restano {left}. Passa a Creator per "
+                    "avere 300 minuti.")
             raise RuntimeError(
                 "Limite mensile gratuito di questa connessione "
                 "raggiunto (tetto anti-abuso per connessione). "
@@ -33928,12 +35008,19 @@ def process_job(job: Job) -> None:
 
         # V21: niente sottotitoli YouTube; i momenti si scelgono
         # sull'audio e il parlato si trascrive dopo, solo nelle clip.
-        all_moments = choose_moments(rms, zcr, duration, 100 if job.plan == "owner" else MAX_CLIPS, [])
+        # V151 anteprima di tutte le clip individuate entro il cap
+        # tecnico anteprima del piano corrente (Free 20, Creator
+        # 45, Pro 60, owner 100; quality_cap esistente max 40).
+        # Il limite export interviene a download/ZIP/publish.
+        _preview_plan = ("owner" if job.plan == "owner" else
+                         current_plan_for_identity(
+                             job.identity, job.plan))
+        _preview_cap = int(PLANS.get(
+            _preview_plan, PLANS["free"])["max_clips_job"])
+        all_moments = choose_moments(
+            rms, zcr, duration, _preview_cap, [])
         if not all_moments:
             raise RuntimeError("Nessun momento utilizzabile trovato: prova un video con reazioni, energia o parlato piu' forti.")
-        # V14: il cap clip e' il vero confine Free/Premium (un video
-        # denso da 30 min può dare 26 clip). Consegnamo le migliori
-        # entro il piano e dichiariamo quante restano bloccate.
         if job.clips_reserved:
             allowed = min(job.clips_reserved, len(all_moments))
         else:
@@ -33962,10 +35049,11 @@ def process_job(job: Job) -> None:
         job.moments_found = len(all_moments)
         job.locked_clips = max(0, len(all_moments) - allowed)
         if allowed <= 0:
+            # V151 export esauriti NON arrivano qui: allowed 0 =
+            # account non disponibile o salvataggio fallito.
             raise RuntimeError(
-                f"Ho trovato {len(all_moments)} momenti forti, ma hai "
-                "finito le clip del tuo piano in questo periodo. Con un piano "
-                "superiore, ricaricando il video, ne ottieni di piu.")
+                "Salvataggio del lavoro non riuscito: minuti e "
+                "video rimborsati, riprova tra poco.")
         moments = all_moments[:allowed]
         # V55 backfill: i momenti oltre cap sostituiscono clip
         # fallite, senza riservare clip extra sul piano.
@@ -34165,8 +35253,8 @@ def process_job(job: Job) -> None:
                                          and source_size[1] >= 2160)
                                         or (source_size[0] >= 2160
                                             and source_size[1] >= 3840))))
-          _per_clip = (150 if _is_4k_out else 55) * 1024 * 1024
           _floor_plan = job.plan
+          _cur_plan = job.plan
           if job.plan != "owner":
               _cur_plan = current_plan_for_identity(
                   job.identity, job.plan)
@@ -34174,6 +35262,13 @@ def process_job(job: Job) -> None:
                        "owner": 3}
               _floor_plan = min((job.plan, _cur_plan),
                                 key=lambda _p: _rank.get(_p, 0))
+          # V151 risoluzione dal piano CORRENTE al render:
+          # Free 720p, Creator/Pro/owner 1080p. Upgrade dopo la
+          # generazione non ri-renderizza le clip gia' fatte.
+          _out_h = int(PLANS.get(
+              _cur_plan, PLANS["free"]).get("output_h", 1920))
+          _per_clip = (150 if _is_4k_out else
+                       30 if _out_h <= 1280 else 55) * 1024 * 1024
           # V74 claim atomico nel ledger disco (chunk paralleli
           # inclusi): il solo controllo libero<needed era
           # check-then-write, i chunk in volo sfondavano il
@@ -34402,6 +35497,7 @@ def process_job(job: Job) -> None:
                 source, moment, clip_words, job.layout, out_path, workdir, clip_facecam,
                 has_audio=has_audio,
                 allow_4k=bool(PLANS.get(job.plan, PLANS['free']).get('uhd_4k')),
+                output_h=_out_h,
                 source_size=source_size, audio_index=audio_index,
                 audio_indexes=media.get("audio_render_indexes"),
                 source_fps=float(media.get("fps") or 0),
@@ -34462,6 +35558,7 @@ def process_job(job: Job) -> None:
                             has_audio=has_audio,
                             allow_4k=bool(PLANS.get(
                                 job.plan, PLANS['free']).get('uhd_4k')),
+                            output_h=_out_h,
                             source_size=source_size,
                             audio_index=audio_index,
                             audio_indexes=[audio_index],
@@ -34516,15 +35613,22 @@ def process_job(job: Job) -> None:
             has_poster = make_poster(
                 out_path, workdir / poster_name, poster_at,
                 deadline=_render_deadline)
-            title, hashtags = suggest_title(
-                moment, clip_words,
-                advanced=PLANS.get(job.plan, PLANS['free'])['advanced_titles'],
+            _title_pack = suggest_title_options(
+                moment, clip_words, plan=job.plan,
                 used_titles=used_titles, index=index - 1)
+            title = _title_pack["title"]
+            hashtags = _title_pack["hashtags"]
             clips.append(
                 {
                     **moment,
                     "title": title,
                     "hashtags": hashtags,
+                    "title_options": _title_pack["title_options"],
+                    "ai_description": _title_pack["ai_description"],
+                    "ai_hashtags": _title_pack["ai_hashtags"],
+                    "ai_keywords": _title_pack["ai_keywords"],
+                    "title_source": _title_pack["title_source"],
+                    "title_generic": _title_pack["title_generic"],
                     "filename": filename,
                     "download_url": f"/api/jobs/{job.id}/files/{filename}",
                     "poster_url": f"/api/jobs/{job.id}/files/{poster_name}" if has_poster else None,
@@ -34652,9 +35756,9 @@ def process_job(job: Job) -> None:
         if job.locked_clips:
             # V60: non sovrascrivere l'avviso rimborso clip fallite.
             _locked_msg = (f"altre {job.locked_clips} clip trovate "
-                           "oltre il limite del tuo piano: con un "
-                           "piano superiore, ricaricando il video, "
-                           "ne ottieni di piu")
+                           "oltre l'anteprima di questo video: "
+                           "con un piano superiore, ricaricando "
+                           "il video, ne vedi di piu")
             done_msg = (done_msg + " · " + _locked_msg
                         if failed_clips else
                         "Clip pronte · " + _locked_msg)
@@ -34706,6 +35810,8 @@ def process_job(job: Job) -> None:
                         job.clips_reserved = delivered + min(
                             max(0, job.clips_reserved - delivered),
                             _pending_partial_due(job, "clips"))
+                if delivered == 0 and _refund_ok:
+                    refund_video_once(job.identity, job.id)
                 # V58: refund fallito (disco pieno/eccezione) != rimborsato:
                 # refunded resta False, il restore riprova con stessa chiave.
                 job.refunded = bool(_refund_ok)
@@ -35323,6 +36429,8 @@ def _reserve_floor_bytes(plan: str,
     per_clip = (150 if plan_4k and OUTPUT_4K != "0"
                 and (height >= 2160 or height == 0
                      or OUTPUT_4K == "1")
+                else 30 if int(PLANS.get(plan, PLANS["free"]).get(
+                    "output_h", 1920)) <= 1280
                 else 55) * 1024 * 1024
     return _render_disk_needed(plan, per_clip)
 
@@ -35365,11 +36473,14 @@ def _output_reserve_bytes(duration_seconds: Any, plan: str,
         quality_cap = max(3, min(40, max(
             math.ceil(min(duration, 600.0) / 60.0),
             int(duration // 100))))
-        expected = max(1, min(cap, quality_cap, MAX_CLIPS))
+        expected = max(1, min(cap, quality_cap))
     plan_4k = bool(PLANS.get(plan, PLANS["free"]).get("uhd_4k"))
     if plan_4k and OUTPUT_4K != "0" and (height >= 2160
                     or height == 0 or OUTPUT_4K == "1"):
         per_clip = 160
+    elif int(PLANS.get(plan, PLANS["free"]).get(
+            "output_h", 1920)) <= 1280:
+        per_clip = 32  # V151 Free 720p
     else:
         per_clip = 58
     raw = (24 + expected * per_clip) * 1024 * 1024
@@ -36819,14 +37930,100 @@ def _yt_store_path() -> Path:
     return DATA_DIR / "youtube_tokens.json"
 
 
-def _yt_record(store: dict[str, Any], key: str) -> dict[str, Any]:
-    """Record canale sempre dict (V66): corrotto = ricollega."""
-    rec = store.get(key) if isinstance(store, dict) else None
-    if isinstance(rec, dict):
-        return rec
-    if rec is None:
+def _yt_channels(store: dict[str, Any],
+                 key: str) -> list[dict[str, Any]]:
+    """V152 lista record canale di un account (annidata).
+
+    Forma nuova: store[key] = {"channels": [record, ...]}.
+    Legacy (record top-level) viene migrata in memoria da
+    _yt_load; qui si tollera anche la forma legacy diretta
+    (snapshot/mini-store). Record corrotti = needs_reconnect.
+    La lista ritornata e' quella viva nello store quando la
+    forma e' annidata: mutarla + _yt_save persiste."""
+    val = store.get(key) if isinstance(store, dict) else None
+    if isinstance(val, dict) and isinstance(val.get("channels"), list):
+        out: list[dict[str, Any]] = []
+        for i, rec in enumerate(val["channels"]):
+            if isinstance(rec, dict) and "channels" not in rec:
+                out.append(rec)
+            else:
+                bad = {"needs_reconnect": True, "corrupt": True}
+                val["channels"][i] = bad
+                out.append(bad)
+        return out
+    if isinstance(val, dict) and val:
+        return [val]
+    if val is None or val == {}:
+        return []
+    return [{"needs_reconnect": True, "corrupt": True}]
+
+
+def _yt_set_channels(store: dict[str, Any], key: str,
+                     channels: list[dict[str, Any]]) -> None:
+    if channels:
+        store[key] = {"channels": channels}
+    else:
+        store.pop(key, None)
+
+
+def _yt_write_record(store: dict[str, Any], key: str,
+                     rec: dict[str, Any]) -> None:
+    """Scrive un sotto-record canale senza toccare gli altri."""
+    chans = list(_yt_channels(store, key))
+    cid = str(rec.get("channel_id") or "")
+    for i, old in enumerate(chans):
+        if cid and str(old.get("channel_id") or "") == cid:
+            chans[i] = rec
+            _yt_set_channels(store, key, chans)
+            return
+    if chans and not cid:
+        chans[0] = rec
+    else:
+        chans.append(rec)
+    _yt_set_channels(store, key, chans)
+
+
+def _yt_record(store: dict[str, Any], key: str,
+               channel_id: str = "") -> dict[str, Any]:
+    """Record canale: channel_id vuoto = default (primo).
+
+    Con channel_id: quel record o {} se non collegato a questo
+    account (mai il default di nascosto: publish su canale
+    sbagliato). Corrotto = needs_reconnect."""
+    channels = _yt_channels(store, key)
+    if not channels:
+        val = store.get(key) if isinstance(store, dict) else None
+        if val is not None and not isinstance(val, dict):
+            return {"needs_reconnect": True, "corrupt": True}
         return {}
-    return {"needs_reconnect": True, "corrupt": True}
+    if channel_id:
+        for rec in channels:
+            if str(rec.get("channel_id") or "") == channel_id:
+                return rec
+        return {}
+    return channels[0]
+
+
+def _yt_all_records(store: dict[str, Any]):
+    """(account_key, record) per ogni canale di ogni account."""
+    for key, val in list((store or {}).items()):
+        if key.startswith("_") or not isinstance(val, dict):
+            continue
+        for rec in _yt_channels(store, key):
+            yield key, rec
+
+
+def _yt_cache_key(key: str, channel_id: str = "") -> str:
+    return f"{key}:{channel_id}" if channel_id else key
+
+
+def _yt_cache_pop_account(key: str, channel_id: str = "") -> None:
+    if channel_id:
+        _YT_TOKEN_CACHE.pop(_yt_cache_key(key, channel_id), None)
+        return
+    for ck in [k for k in _YT_TOKEN_CACHE
+               if k == key or k.startswith(key + ":")]:
+        _YT_TOKEN_CACHE.pop(ck, None)
 
 
 def _yt_load() -> dict[str, Any]:
@@ -36844,7 +38041,35 @@ def _yt_load() -> dict[str, Any]:
                 store.pop(key, None)
             continue
         if not isinstance(value, dict):
-            store[key] = {"needs_reconnect": True, "corrupt": True}
+            store[key] = {"channels": [
+                {"needs_reconnect": True, "corrupt": True}]}
+        elif isinstance(value.get("channels"), list):
+            # Forma annidata V152: normalizza record corrotti,
+            # dedupe channel_id (primo vince), cap difensivo.
+            chans: list[dict[str, Any]] = []
+            seen_ch: set[str] = set()
+            for rec in value["channels"][:20]:
+                if not isinstance(rec, dict) or "channels" in rec:
+                    chans.append(
+                        {"needs_reconnect": True, "corrupt": True})
+                    continue
+                cid = str(rec.get("channel_id") or "")
+                if cid and cid in seen_ch:
+                    continue
+                if cid:
+                    seen_ch.add(cid)
+                chans.append(rec)
+            if chans:
+                store[key] = {"channels": chans}
+            else:
+                store.pop(key, None)
+        elif value:
+            # Migrazione legacy idempotente IN MEMORIA: il record
+            # singolo diventa channels=[record]. Mai scrivere in
+            # GET: la forma annidata va su disco al prossimo save.
+            store[key] = {"channels": [value]}
+        else:
+            store.pop(key, None)
     return store
 
 
@@ -37002,10 +38227,8 @@ def _yt_refresh_shared(store: dict[str, Any], refresh: str,
     canale ancora collegato (V74)."""
     fp = hashlib.sha256(refresh.encode()).hexdigest()
     channel_id = str(channel_id or "")
-    for key, rec in store.items():
-        if key.startswith("_") or key == exclude_key \
-                or not isinstance(rec, dict) \
-                or not rec.get("refresh_enc"):
+    for key, rec in _yt_all_records(store):
+        if key == exclude_key or not rec.get("refresh_enc"):
             continue
         if channel_id and str(rec.get("channel_id") or "") == channel_id:
             return True
@@ -37222,20 +38445,34 @@ def _yt_grant_revoked_since(refresh: str, channel_id: str,
     return False
 
 
-def _yt_generation(store: dict[str, Any], key: str) -> int:
+def _yt_generation(store: dict[str, Any], key: str,
+                   channel_id: str = "") -> int:
+    """Generation account o per-canale (V152).
+
+    Per-canale: chiave "account:channel", fallback al valore
+    legacy account finche' non viene bumpata da sola. Cosi' un
+    disconnect singolo invalida solo quel canale, mentre il
+    disconnect totale (bump account + ogni canale) invalida
+    tutto, exchange in volo incluso."""
     gens = store.get("_generations")
-    if isinstance(gens, dict):
-        return max(0, _safe_int(gens.get(key, 0)))
-    return 0
+    if not isinstance(gens, dict):
+        return 0
+    if channel_id:
+        ck = f"{key}:{channel_id}"
+        if ck in gens:
+            return max(0, _safe_int(gens.get(ck, 0)))
+    return max(0, _safe_int(gens.get(key, 0)))
 
 
-def _yt_bump_generation(store: dict[str, Any], key: str) -> int:
+def _yt_bump_generation(store: dict[str, Any], key: str,
+                        channel_id: str = "") -> int:
     gens = store.setdefault("_generations", {})
     if not isinstance(gens, dict):
         gens = {}
         store["_generations"] = gens
-    gens[key] = _yt_generation(store, key) + 1
-    return int(gens[key])
+    ck = f"{key}:{channel_id}" if channel_id else key
+    gens[ck] = _yt_generation(store, key, channel_id) + 1
+    return int(gens[ck])
 
 
 def _yt_state_make(identity: str, link_identity: str = "",
@@ -37395,10 +38632,11 @@ def _yt_resolve_key(store: dict[str, Any], identity: str) -> str:
     link = store.get("_owner_link")
     link_key = str(link.get("google_key", "")) if isinstance(link, dict) else ""
     if identity == "owner:clipforge":
-        if isinstance(store.get(own), dict) and store[own].get("refresh_enc"):
+        if any(rec.get("refresh_enc")
+               for rec in _yt_channels(store, own)):
             return own
-        if link_key and isinstance(store.get(link_key), dict) \
-                and store[link_key].get("refresh_enc"):
+        if link_key and any(rec.get("refresh_enc")
+                            for rec in _yt_channels(store, link_key)):
             return link_key
         return own
     # V65: niente risoluzione Google -> record owner. Il link
@@ -37576,7 +38814,8 @@ def _yt_exchange_code_inner(code: str, identity: str, host: str,
         # scaduto, e il refresh risponde davvero per quel canale.
         with YT_LOCK:
             store = _yt_load()
-            old = _yt_record(store, target_key)
+            old = _yt_record(store, target_key,
+                             str(channel.get("id") or ""))
             old_enc = str(old.get("refresh_enc") or "")
             reusable = bool(
                 old_enc and old.get("channel_id") == channel.get("id")
@@ -37662,25 +38901,63 @@ def _yt_exchange_code_inner(code: str, identity: str, host: str,
             # salvare ora lascerebbe un canale morto collegato.
             raise RuntimeError(
                 "Collegamento annullato da uno scollegamento: riprova.")
-        # Vecchio grant del record sovrascritto: catturato PRIMA
-        # dell'overwrite, revocato dopo il save riuscito se
-        # diverso e non condiviso (switch canale/ricollegamento:
-        # prima il vecchio refresh restava valido lato Google a
-        # tempo indeterminato, dimenticato dal server).
-        _old_rec = _yt_record(store, target_key)
-        _old_channel = str(_old_rec.get("channel_id") or "")
-        _old_refresh = ""
-        if _old_rec.get("refresh_enc"):
-            try:
-                _old_refresh = _yt_decrypt(
-                    str(_old_rec["refresh_enc"]))
-            except Exception:
-                _old_refresh = ""  # indecifrabile: non revocabile
-        generation = _yt_bump_generation(store, target_key)
-        store[target_key] = {
+        # V152 multi-canale: Pro/owner aggiunge (cap 5 anti-abuso)
+        # o aggiorna lo stesso channel_id senza duplicati;
+        # Creator (e Free legacy riservato) sostituisce l'unico
+        # canale revocando il vecchio diverso non condiviso.
+        # Downgrade Pro->Creator con >1 canali: collegare un
+        # canale nuovo e' bloccato con errore chiaro (scollega
+        # prima quelli extra), i canali restano ma pubblicabile
+        # solo il default (gate al publish).
+        _plan_ex = ("owner" if identity == "owner:clipforge"
+                    else current_plan_for_identity(identity, "free"))
+        _cap_ch = max(1, int(PLANS.get(
+            _plan_ex, PLANS["free"]).get("youtube_channels") or 0))
+        _channels = list(_yt_channels(store, target_key))
+        _new_cid = str(channel.get("id") or "")
+        _same_idx = next(
+            (i for i, r in enumerate(_channels)
+             if str(r.get("channel_id") or "") == _new_cid), None)
+        _replaced: list[dict[str, Any]] = []
+        if _same_idx is not None:
+            _replaced = [_channels[_same_idx]]
+        elif len(_channels) < _cap_ch:
+            pass  # aggiungi in coda: default resta il primo
+        elif _cap_ch == 1 and len(_channels) == 1:
+            _replaced = list(_channels)
+            _same_idx = 0
+        else:
+            _yt_revoke_if_unshared(
+                refresh, _new_cid, identity_key=target_key)
+            if _cap_ch == 1:
+                raise RuntimeError(
+                    "Hai piu' canali collegati di quelli inclusi "
+                    "nel piano Creator (1): scollega prima i "
+                    "canali extra, poi collega il nuovo canale.")
+            raise RuntimeError(
+                f"Massimo {_cap_ch} canali YouTube collegati "
+                "per account: scollega un canale prima di "
+                "aggiungerne un altro.")
+        # Vecchi grant sostituiti: catturati PRIMA dell'overwrite,
+        # revocati dopo il save riuscito se diversi e non
+        # condivisi (switch/ricollegamento).
+        _old_tokens: list[tuple[str, str]] = []
+        for _old_rec in _replaced:
+            if _old_rec.get("refresh_enc"):
+                try:
+                    _old_tokens.append((
+                        _yt_decrypt(str(_old_rec["refresh_enc"])),
+                        str(_old_rec.get("channel_id") or "")))
+                except Exception:
+                    pass  # indecifrabile: non revocabile
+        _old_refresh = _old_tokens[0][0] if _old_tokens else ""
+        _old_channel = _old_tokens[0][1] if _old_tokens else ""
+        generation = _yt_bump_generation(
+            store, target_key, _new_cid)
+        _new_rec = {
             "refresh_enc": _yt_encrypt(refresh),
             "refresh_fp": hashlib.sha256(refresh.encode()).hexdigest(),
-            "channel_id": channel.get("id", ""),
+            "channel_id": _new_cid,
             "channel_title": channel.get("title", ""),
             "channel_avatar": channel.get("avatar", ""),
             "connected_at": int(time.time()),
@@ -37688,6 +38965,11 @@ def _yt_exchange_code_inner(code: str, identity: str, host: str,
             "generation": generation,
             "scope": " ".join(sorted(YT_SCOPE_SET)),
         }
+        if _same_idx is not None:
+            _channels[_same_idx] = _new_rec
+        else:
+            _channels.append(_new_rec)
+        _yt_set_channels(store, target_key, _channels)
         if identity == "owner:clipforge" \
                 and str(link_identity).startswith("google:"):
             store["_owner_link"] = {
@@ -37706,7 +38988,8 @@ def _yt_exchange_code_inner(code: str, identity: str, host: str,
         except OSError as _exc:
             _save_error = _exc
         else:
-            _YT_TOKEN_CACHE[target_key] = (
+            _YT_TOKEN_CACHE[_yt_cache_key(
+                target_key, str(channel.get("id") or ""))] = (
                 data["access_token"],
                 time.time() + max(
                     60, int(data.get("expires_in", 3600)) - 120))
@@ -37726,7 +39009,9 @@ def _yt_exchange_code_inner(code: str, identity: str, host: str,
                 refresh, str(channel.get("id") or ""),
                 identity_key=target_key)
         raise _save_error
-    if _old_refresh and _old_refresh != refresh:
+    for _old_refresh, _old_channel in _old_tokens:
+        if not _old_refresh or _old_refresh == refresh:
+            continue
         # V122: niente exclude_key. Nel ricollegamento dello
         # STESSO canale il record appena salvato condivide il
         # grant con il vecchio refresh: revocare il vecchio
@@ -37838,63 +39123,176 @@ def _yt_status_snapshot(identity: str) -> dict[str, Any] | None:
         return mini
 
 
+def _yt_channel_public(rec: dict[str, Any],
+                       is_default: bool = False) -> dict[str, Any]:
+    cid = rec.get("channel_id", "")
+    cid_valid = isinstance(cid, str) and bool(
+        _YT_CHANNEL_RE.fullmatch(cid))
+    usable = _yt_refresh_usable(rec)
+    needs = bool(rec.get("needs_reconnect")) or bool(
+        rec.get("refresh_enc")) and not (usable and cid_valid)
+    title = rec.get("channel_title", "")
+    avatar = rec.get("channel_avatar", "")
+    return {
+        "channel_id": cid if cid_valid else "",
+        "title": title[:120] if isinstance(title, str) else "",
+        "channel_title": title[:120] if isinstance(title, str) else "",
+        "avatar": avatar if isinstance(avatar, str)
+        and avatar.startswith("https://") else "",
+        "channel_avatar": avatar if isinstance(avatar, str)
+        and avatar.startswith("https://") else "",
+        "connected": bool(usable and cid_valid and not needs),
+        "needs_reconnect": bool(needs),
+        "connected_at": _safe_int(rec.get("connected_at")),
+        "is_default": bool(is_default),
+    }
+
+
 def yt_status(identity: str) -> dict[str, Any]:
     if not yt_configured():
-        return {"configured": False, "connected": False}
+        return {"configured": False, "connected": False,
+                "channels": []}
     with YT_LOCK:
         store = _yt_status_snapshot(identity)
         if store is None:
             store = _yt_load()
         key = _yt_resolve_key(store, identity)
-        rec = _yt_record(store, key)
-        _cid = rec.get("channel_id", "")
-        _cid_valid = isinstance(_cid, str) and bool(
-            _YT_CHANNEL_RE.fullmatch(_cid))
-        _usable = _yt_refresh_usable(rec)
-        # refresh_enc presente ma indecifrabile (o channel_id
-        # invalido) = da ricollegare, mai "Collegato" in UI
-        # finche' non si prova a pubblicare.
-        needs = bool(rec.get("needs_reconnect")) or bool(
-            rec.get("refresh_enc")) and not (_usable and _cid_valid)
-        _ctitle = rec.get("channel_title", "")
-        _cavatar = rec.get("channel_avatar", "")
+        channels = [_yt_channel_public(rec, i == 0)
+                    for i, rec in enumerate(_yt_channels(store, key))]
+        default = channels[0] if channels else {
+            "channel_id": "", "channel_title": "",
+            "channel_avatar": "", "connected": False,
+            "needs_reconnect": False}
         _revoke_pending = any(
             e["identity_key"] in {key, _yt_account_key(identity)}
             for e in _yt_revoke_outbox_entries(store))
+        # Campi top-level = canale default (retrocompatibile);
+        # channels[] = tutti i canali collegati (V152).
         return {"configured": True,
-                "connected": _usable and _cid_valid and not needs,
-                "needs_reconnect": needs,
+                "connected": default["connected"],
+                "needs_reconnect": default["needs_reconnect"],
                 "revoke_pending": _revoke_pending,
-                "channel_id": _cid if isinstance(_cid, str)
-                and _YT_CHANNEL_RE.fullmatch(_cid) else "",
-                "channel_title": _ctitle[:120]
-                if isinstance(_ctitle, str) else "",
-                "channel_avatar": _cavatar
-                if isinstance(_cavatar, str)
-                and _cavatar.startswith("https://") else "",
+                "channel_id": default["channel_id"],
+                "channel_title": default["channel_title"],
+                "channel_avatar": default["channel_avatar"],
+                "channels": channels,
                 "linked": key != _yt_account_key(identity),
                 "quota": _yt_quota_state(store)}
 
 
 def _yt_channel_publish_active(store: dict[str, Any],
                                channel_id: str,
-                               extra_keys: Any = ()) -> bool:
+                               extra_keys: Any = (),
+                               filter_channel: bool = False) -> bool:
     """Publish attivo su QUALSIASI record dello stesso canale
-    (V74): il disconnect di un record non deve scollegare/revocare
-    sotto un upload partito dall'altro record dello stesso
-    canale (es. Google vs proprietario)."""
+    (V74/V152 annidato). filter_channel=True (disconnect
+    singolo): busy solo se il publish riguarda quel canale
+    (o canale ignoto nel registro); publish su altro canale
+    dello stesso account non blocca."""
     keys = {str(k) for k in (extra_keys or ()) if k}
     if channel_id:
-        for key, rec in (store or {}).items():
-            if not key.startswith("_") and isinstance(rec, dict) \
-                    and str(rec.get("channel_id") or "") == channel_id \
+        for key, rec in _yt_all_records(store):
+            if str(rec.get("channel_id") or "") == channel_id \
                     and rec.get("refresh_enc"):
                 keys.add(key)
+    if filter_channel and channel_id:
+        return any(_publish_active(identity_key=key,
+                                   channel_id=channel_id)
+                   for key in keys)
     return any(_publish_active(identity_key=key) for key in keys)
 
 
+def _yt_disconnect_one(identity: str, also_identity: str,
+                       channel_id: str) -> str:
+    """V152 scollega UN canale: gli altri restano collegati.
+
+    Busy solo se un publish attivo riguarda quel canale.
+    Revoca Google solo se il grant non e' condiviso con un
+    record rimasto. Generation bump solo di quel canale."""
+    own_key = _yt_account_key(identity)
+    _also_key = (_yt_account_key(also_identity)
+                 if also_identity and also_identity != identity
+                 else "")
+    tokens: list[tuple[str, str]] = []
+    with YT_LOCK:
+        store = _yt_load()
+        resolved_key = _yt_resolve_key(store, identity)
+        if resolved_key != own_key and not _also_key:
+            # Vista via link proprietario: come il disconnect
+            # totale, si toglie solo il link, record Google
+            # intatto (mai cancellare canali altrui da qui).
+            if _yt_channel_publish_active(
+                    store, channel_id, (resolved_key,),
+                    filter_channel=True):
+                raise YtUploadError(
+                    "busy",
+                    "Programmazione in corso su questo canale: "
+                    "aspetta che finisca prima di scollegarlo.")
+            store.pop("_owner_link", None)
+            _yt_cache_pop_account(resolved_key)
+            _yt_bump_generation(store, own_key)
+            _yt_save(store)
+            return ""
+        _keys = {own_key} | ({_also_key} if _also_key else set())
+        if _also_key:
+            _keys.add(resolved_key)
+        if _yt_channel_publish_active(
+                store, channel_id, tuple(_keys),
+                filter_channel=True):
+            raise YtUploadError(
+                "busy",
+                "Programmazione in corso su questo canale: "
+                "aspetta che finisca prima di scollegarlo.")
+        _found = False
+        for _k in _keys:
+            _chans = list(_yt_channels(store, _k))
+            _keep = [r for r in _chans
+                     if str(r.get("channel_id") or "") != channel_id]
+            if len(_keep) == len(_chans):
+                continue
+            _found = True
+            for rec in _chans:
+                if str(rec.get("channel_id") or "") == channel_id \
+                        and rec.get("refresh_enc"):
+                    try:
+                        _tok = (_yt_decrypt(
+                            str(rec["refresh_enc"])), channel_id)
+                        if _tok not in tokens:
+                            tokens.append(_tok)
+                    except Exception:
+                        pass
+            _yt_set_channels(store, _k, _keep)
+            _yt_bump_generation(store, _k, channel_id)
+            _yt_cache_pop_account(_k, channel_id)
+        if not _found:
+            return ""  # gia' scollegato: idempotente
+        # Link owner pulito se non resta nessun canale proprio.
+        if not _yt_channels(store, own_key):
+            _link = store.get("_owner_link")
+            if identity == "owner:clipforge" or _also_key or (
+                    isinstance(_link, dict)
+                    and _link.get("google_key") == own_key):
+                store.pop("_owner_link", None)
+        _yt_save(store)
+    _revoke_pending = False
+    for token, ch in tokens:
+        _res = _yt_revoke_if_unshared(
+            token, ch, identity_key=own_key)
+        if _res == "failed":
+            raise YtUploadError(
+                "revoke_failed",
+                "Canale scollegato sul sito, ma la revoca Google "
+                "non e' riuscita e non e' stato possibile "
+                "salvarla per riprovare: revoca l'accesso da "
+                "myaccount.google.com/permissions.")
+        if _res == "pending":
+            _revoke_pending = True
+    return "revoke_pending" if _revoke_pending else ""
+
+
 def yt_disconnect(identity: str, also_identity: str = "",
-                  delete_account: bool = False) -> str:
+                  delete_account: bool = False,
+                  channel_id: str = "") -> str:
     """Scollega SOLO il proprio record/link (V56).
 
     Mai cancellare record altrui con lo stesso channel_id. Revoca
@@ -37906,6 +39304,9 @@ def yt_disconnect(identity: str, also_identity: str = "",
     comunque fatto); se la revoca fallisce e non e' nemmeno
     persistibile solleva revoke_failed: mai successo silenzioso.
     """
+    if channel_id and not delete_account:
+        return _yt_disconnect_one(identity, also_identity,
+                                  channel_id)
     own_key = _yt_account_key(identity)
     # V85 proprietario+Google presenti insieme: scollega ENTRAMBI
     # i record in una operazione. Prima solo owner: UI diceva
@@ -38018,7 +39419,7 @@ def yt_disconnect(identity: str, also_identity: str = "",
         if resolved_key != own_key and not _also_key:
             # Vista via link: tolgo solo il link, record altrui intatto.
             store.pop("_owner_link", None)
-            _YT_TOKEN_CACHE.pop(resolved_key, None)
+            _yt_cache_pop_account(resolved_key)
             _yt_save(store)
             return ""
         _popped = []
@@ -38026,8 +39427,14 @@ def yt_disconnect(identity: str, also_identity: str = "",
         # il suo refresh entra in tokens e viene revocato sotto
         # (se non condiviso con un record rimasto collegato).
         for _k in _remove_keys:
+            # V152 bump anche per-canale: claim queued di ogni
+            # canale scollegato restano invalidati.
+            for _rec_ch in _yt_channels(store, _k):
+                _cid_ch = str(_rec_ch.get("channel_id") or "")
+                if _cid_ch:
+                    _yt_bump_generation(store, _k, _cid_ch)
             _r = store.pop(_k, None)
-            _YT_TOKEN_CACHE.pop(_k, None)
+            _yt_cache_pop_account(_k)
             if isinstance(_r, dict):
                 _popped.append(_r)
         if identity == "owner:clipforge" or _also_key:
@@ -38036,8 +39443,11 @@ def yt_disconnect(identity: str, also_identity: str = "",
             link = store.get("_owner_link")
             if isinstance(link, dict) and link.get("google_key") == own_key:
                 store.pop("_owner_link", None)
-        for rec in _popped:
-            if rec.get("refresh_enc"):
+        for _acct_rec in _popped:
+            for rec in (_acct_rec.get("channels")
+                        if isinstance(_acct_rec.get("channels"), list)
+                        else [_acct_rec]):
+             if isinstance(rec, dict) and rec.get("refresh_enc"):
                 try:
                     _tok = (_yt_decrypt(str(rec["refresh_enc"])),
                             str(rec.get("channel_id") or ""))
@@ -38068,7 +39478,8 @@ def yt_disconnect(identity: str, also_identity: str = "",
     return "revoke_pending" if _revoke_pending else ""
 
 
-def _yt_access_token(identity: str, force_refresh: bool = False) -> str:
+def _yt_access_token(identity: str, force_refresh: bool = False,
+                     channel_id: str = "") -> str:
     """Access token: lock per identita', validazione, rotazione.
 
     Il refresh di un utente non blocca gli altri. Se durante il
@@ -38079,16 +39490,24 @@ def _yt_access_token(identity: str, force_refresh: bool = False) -> str:
     with YT_LOCK:
         store = _yt_load()
         key = _yt_resolve_key(store, identity)
-    with _yt_identity_lock(key):
+        _eff_ch = channel_id or str(
+            _yt_record(store, key).get("channel_id") or "")
+    with _yt_identity_lock(_yt_cache_key(key, _eff_ch)):
         with YT_LOCK:
-            cached = _YT_TOKEN_CACHE.get(key)
+            cached = _YT_TOKEN_CACHE.get(
+                _yt_cache_key(key, _eff_ch))
             if cached and not force_refresh and cached[1] > time.time():
                 return cached[0]
             store = _yt_load()
             # La risoluzione puo' essere cambiata (switch/disconnect).
             key_now = _yt_resolve_key(store, identity)
-            rec = _yt_record(store, key_now)
-            generation = _yt_generation(store, key_now)
+            rec = _yt_record(store, key_now, channel_id)
+            if channel_id and not rec:
+                raise RuntimeError(
+                    "Canale YouTube scelto non collegato a questo "
+                    "account: collegalo o scegli un altro canale.")
+            _eff_ch = channel_id or str(rec.get("channel_id") or "")
+            generation = _yt_generation(store, key_now, _eff_ch)
             refresh_enc = str(rec.get("refresh_enc") or "")
             if not refresh_enc:
                 raise RuntimeError("Canale YouTube non collegato.")
@@ -38106,14 +39525,14 @@ def _yt_access_token(identity: str, force_refresh: bool = False) -> str:
             with YT_LOCK:
                 try:
                     store = _yt_load()
-                    rec = _yt_record(store, key_now)
-                    if _yt_generation(store, key_now) == generation \
+                    rec = _yt_record(store, key_now, _eff_ch)
+                    if _yt_generation(store, key_now, _eff_ch) == generation \
                             and str(rec.get("refresh_enc") or "") \
                             == refresh_enc:
                         rec["needs_reconnect"] = True
-                        store[key_now] = rec
+                        _yt_write_record(store, key_now, rec)
                         _yt_save(store)
-                        _YT_TOKEN_CACHE.pop(key_now, None)
+                        _yt_cache_pop_account(key_now, _eff_ch)
                 except Exception:
                     pass
             raise RuntimeError(
@@ -38130,13 +39549,13 @@ def _yt_access_token(identity: str, force_refresh: bool = False) -> str:
             if "invalid_grant" in str(exc):
                 with YT_LOCK:
                     store = _yt_load()
-                    rec = _yt_record(store, key_now)
-                    if _yt_generation(store, key_now) == generation \
+                    rec = _yt_record(store, key_now, _eff_ch)
+                    if _yt_generation(store, key_now, _eff_ch) == generation \
                             and str(rec.get("refresh_enc") or "") == refresh_enc:
                         rec["needs_reconnect"] = True
-                        store[key_now] = rec
+                        _yt_write_record(store, key_now, rec)
                         _yt_save(store)
-                        _YT_TOKEN_CACHE.pop(key_now, None)
+                        _yt_cache_pop_account(key_now, _eff_ch)
                 raise RuntimeError(
                     "Collegamento YouTube scaduto: ricollega il canale."
                 ) from exc
@@ -38144,9 +39563,9 @@ def _yt_access_token(identity: str, force_refresh: bool = False) -> str:
         token = str(data["access_token"])
         with YT_LOCK:
             store = _yt_load()
-            rec = _yt_record(store, key_now)
+            rec = _yt_record(store, key_now, _eff_ch)
             still_same = (
-                _yt_generation(store, key_now) == generation
+                _yt_generation(store, key_now, _eff_ch) == generation
                 and str(rec.get("refresh_enc") or "") == refresh_enc)
             if not still_same:
                 raise RuntimeError(
@@ -38162,9 +39581,9 @@ def _yt_access_token(identity: str, force_refresh: bool = False) -> str:
                 rec["needs_reconnect"] = False
                 changed = True
             if changed:
-                store[key_now] = rec
+                _yt_write_record(store, key_now, rec)
                 _yt_save(store)
-            _YT_TOKEN_CACHE[key_now] = (
+            _YT_TOKEN_CACHE[_yt_cache_key(key_now, _eff_ch)] = (
                 token, time.time() + max(
                     60, int(data.get("expires_in", 3600)) - 120))
         return token
@@ -38204,10 +39623,39 @@ def _yt_sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def _sanitize_yt_tags(tags: Any) -> list[str]:
+    """V152 keyword -> snippet.tags: dedupe, niente spam/link,
+    totale (con virgole e virgolette YouTube) sotto 500 char."""
+    out: list[str] = []
+    seen: set[str] = set()
+    total = 0
+    raw = tags if isinstance(tags, (list, tuple)) else []
+    for item in raw[:30]:
+        tag = _clean_metadata_text(item, collapse_ws=True)
+        tag = tag.lstrip("#").strip(" ,<>\"").strip()
+        if not tag or len(tag) > 100 or "@" in tag \
+                or _MOD_URL_RE.search(tag) \
+                or _metadata_moderation_error(tag) \
+                or _MOD_PROFANITY_RE.search(_moderation_norm(tag)):
+            continue
+        key = tag.casefold()
+        if key in seen:
+            continue
+        cost = len(tag) + (2 if " " in tag else 0) + (1 if out else 0)
+        if total + cost >= 500:
+            break
+        seen.add(key)
+        out.append(tag)
+        total += cost
+    return out
+
+
 def yt_upload(access_token: str, path: Path, title: str, description: str,
               publish_at: datetime | None, made_for_kids: bool = False,
               category_id: str = "20",
-              token_provider: Any = None) -> str:
+              token_provider: Any = None,
+              publish_now: bool = False,
+              tags: Any = None) -> str:
     """Upload resumable ufficiale con query/resume veri (V56).
 
     - initiation: retry su rete/5xx (ogni initiation conta quota),
@@ -38243,9 +39691,10 @@ def yt_upload(access_token: str, path: Path, title: str, description: str,
             "terminal",
             "Titolo non valido per YouTube: scrivi un titolo "
             "(massimo 100 caratteri) e riprova.")
-    if publish_at is None or publish_at.tzinfo is None \
-            or publish_at <= datetime.now(timezone.utc) \
-            + timedelta(minutes=2):
+    if not publish_now and (publish_at is None
+            or publish_at.tzinfo is None
+            or publish_at <= datetime.now(timezone.utc)
+            + timedelta(minutes=2)):
         raise YtUploadError(
             "terminal",
             "Scegli una data e un'ora nel futuro (almeno tra qualche minuto).")
@@ -38263,12 +39712,19 @@ def yt_upload(access_token: str, path: Path, title: str, description: str,
                 title, collapse_ws=True)) or "Clip ClipForge",
             "description": _truncate_utf8_bytes(
                 _clean_metadata_text(description), 5000),
-            "categoryId": str(category_id)},
-        "status": {
+            "categoryId": str(category_id),
+            **({"tags": _sanitize_yt_tags(tags)}
+               if _sanitize_yt_tags(tags) else {})},
+        # V151 Creator: pubblica subito (public, niente
+        # publishAt). Pro: private + publishAt programmata.
+        "status": ({
+            "privacyStatus": "public",
+            "selfDeclaredMadeForKids": made_for_kids}
+            if publish_now else {
             "privacyStatus": "private",
             "selfDeclaredMadeForKids": made_for_kids,
             "publishAt": publish_at.astimezone(timezone.utc).strftime(
-                "%Y-%m-%dT%H:%M:%SZ")},
+                "%Y-%m-%dT%H:%M:%SZ")}),
     }
     token = access_token
     restarts = 0
@@ -38717,9 +40173,10 @@ def _yt_channel_still_expected(identity: str, identity_key: str,
             store = _yt_load()
             if _yt_resolve_key(store, identity) != identity_key:
                 return False
-            if _yt_generation(store, identity_key) != generation:
+            if _yt_generation(store, identity_key,
+                              channel_id) != generation:
                 return False
-            rec = _yt_record(store, identity_key)
+            rec = _yt_record(store, identity_key, channel_id)
             if channel_id and str(rec.get("channel_id") or "") \
                     != channel_id:
                 return False
@@ -38728,6 +40185,347 @@ def _yt_channel_still_expected(identity: str, identity_key: str,
         return True
     except Exception:
         return False
+
+
+# --- V152 storico pubblicazioni -------------------------------------
+_HISTORY_LOCK = threading.RLock()
+_HISTORY_CAP = 500
+
+
+def _history_path() -> Path:
+    return DATA_DIR / "publish_history.json"
+
+
+def _history_key(identity: str) -> str:
+    return hashlib.sha256(("hist:" + str(identity)).encode()).hexdigest()
+
+
+def _history_identity(identity: str, job: Any = None) -> str:
+    """Chiave storico coerente owner+Google: il job Google resta
+    dell'account Google anche se pubblica il proprietario."""
+    job_ident = str(getattr(job, "identity", "") or "")
+    if job_ident.startswith("google:"):
+        return job_ident
+    return str(identity or job_ident or "")
+
+
+def _history_load() -> dict[str, Any]:
+    data = _read_json_dict(_history_path()) or {}
+    return data if isinstance(data, dict) else {}
+
+
+def _history_save(data: dict[str, Any]) -> None:
+    _write_json_atomic(_history_path(), data, strict_backup=True)
+    for _f in (_history_path(),
+               _history_path().with_name("publish_history.json.bak")):
+        try:
+            os.chmod(_f, 0o600)
+        except OSError:
+            pass
+
+
+def _history_purge(identity: str) -> None:
+    """Cancellazione account: rimuove storico (e backup) di quell'account."""
+    try:
+        key = _history_key(identity)
+        with _HISTORY_LOCK:
+            data = _history_load()
+            if key in data:
+                data.pop(key, None)
+                _history_save(data)
+            bak = _history_path().with_suffix(".json.bak")
+            try:
+                bdata = json.loads(bak.read_text(encoding="utf-8"))
+                if isinstance(bdata, dict) and key in bdata:
+                    bdata.pop(key, None)
+                    bak.write_text(json.dumps(bdata, ensure_ascii=False),
+                                   encoding="utf-8")
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _history_upsert(identity: str, job: Any, entry: dict[str, Any],
+                    status: str, mode: str = "", error: str = "",
+                    youtube_id: str = "", channel_id: str = "",
+                    channel_title: str = "",
+                    channel_avatar: str = "") -> None:
+    """Upsert best-effort: mai blocca una pubblicazione."""
+    try:
+        ident = _history_identity(identity, job)
+        if not ident or not isinstance(entry, dict):
+            return
+        filename = str(entry.get("filename") or "")
+        job_id = str(getattr(job, "id", "") or "")
+        if not filename or not job_id:
+            return
+        now = time.time()
+        poster = ""
+        for clip in getattr(job, "clips", []) or []:
+            if isinstance(clip, dict) \
+                    and clip.get("filename") == filename:
+                poster = str(clip.get("poster_url") or "") \
+                    .rsplit("/", 1)[-1].split("?")[0]
+                break
+        with _HISTORY_LOCK:
+            data = _history_load()
+            key = _history_key(ident)
+            records = data.get(key)
+            if not isinstance(records, list):
+                records = []
+            rid = f"{job_id}:{filename}"
+            rec = next((r for r in records
+                        if isinstance(r, dict)
+                        and r.get("id") == rid), None)
+            if rec is None:
+                rec = {"id": rid, "created_at": now}
+                records.append(rec)
+            _ch_id = channel_id or str(entry.get("channel_id") or "")
+            _ch_title = channel_title or str(
+                entry.get("channel_title") or "")
+            if not _ch_id and rec.get("channel_id"):
+                _ch_id = str(rec["channel_id"])
+                _ch_title = _ch_title or str(
+                    rec.get("channel_title") or "")
+            _mode = mode if mode in {"now", "schedule"} else str(
+                rec.get("mode") or "")
+            if _mode not in {"now", "schedule"}:
+                _plan_h = ("owner" if ident == "owner:clipforge"
+                           else current_plan_for_identity(
+                               ident, "free"))
+                _mode = "now" if _plan_h == "creator" else "schedule"
+            _sched_for = ""
+            if _mode == "schedule" and entry.get("date"):
+                _sched_for = f"{entry.get('date')} {entry.get('time') or ''}".strip()
+            rec.update({
+                "job_id": job_id, "filename": filename,
+                "title": str(entry.get("title") or "")[:200],
+                "channel_id": _ch_id,
+                "channel_title": _ch_title[:120],
+                "channel_avatar": channel_avatar or str(
+                    rec.get("channel_avatar") or ""),
+                "mode": _mode,
+                "scheduled_for": _sched_for or str(
+                    rec.get("scheduled_for") or ""),
+                "updated_at": now,
+                "youtube_id": youtube_id or str(
+                    entry.get("youtube_id") or "")
+                or str(rec.get("youtube_id") or ""),
+                "status": status,
+                "error": str(error or "")[:300],
+                "poster": poster or str(rec.get("poster") or ""),
+            })
+            if status in {"published", "scheduled"}:
+                rec["published_at"] = rec.get("published_at") or now
+            # Cap 500: via prima i terminali piu' vecchi.
+            if len(records) > _HISTORY_CAP:
+                records.sort(key=lambda r: _safe_float(
+                    r.get("updated_at")) if isinstance(r, dict) else 0)
+                _terminal = {"published", "scheduled", "error",
+                             "cancelled"}
+                while len(records) > _HISTORY_CAP:
+                    idx = next((i for i, r in enumerate(records)
+                                if isinstance(r, dict)
+                                and r.get("status") in _terminal),
+                               0)
+                    records.pop(idx)
+            data[key] = records
+            _history_save(data)
+    except Exception:
+        pass  # storico best-effort, mai blocca il publish
+
+
+def _history_sync_job(job: Any, identity: str,
+                      names: Any = None, mode_hint: str = "") -> None:
+    """Allinea lo storico allo schedule persistito (transizioni)."""
+    try:
+        with _schedule_lock(job.id):
+            plan = sanitize_schedule(job.schedule, job) or []
+        wanted = {str(n) for n in names} if names else None
+        for entry in plan:
+            if wanted is not None \
+                    and entry.get("filename") not in wanted:
+                continue
+            status_text = str(entry.get("youtube_status") or "")
+            claim = _sanitize_claim(entry.get("youtube_claim"))
+            mode = mode_hint or str((claim or {}).get("mode") or "")
+            if entry.get("youtube_id"):
+                st = "published" if status_text == "pubblicata" \
+                    else "scheduled"
+                if not mode:
+                    mode = "now" if st == "published" else "schedule"
+                _history_upsert(identity, job, entry, st, mode=mode)
+            elif claim and claim["state"] == "ambiguous" \
+                    or status_text.startswith("verifica:"):
+                _history_upsert(identity, job, entry, "ambiguous",
+                                mode=mode, error=status_text)
+            elif claim and claim["state"] in {"queued", "uploading"}:
+                _history_upsert(
+                    identity, job, entry,
+                    "uploading" if claim["state"] == "uploading"
+                    else "queued", mode=mode)
+            elif status_text.startswith(("errore:", "quota:")):
+                _history_upsert(identity, job, entry, "error",
+                                mode=mode, error=status_text)
+            elif "in coda" in status_text:
+                _history_upsert(identity, job, entry, "queued",
+                                mode=mode)
+            elif "in corso" in status_text:
+                _history_upsert(identity, job, entry, "uploading",
+                                mode=mode)
+            elif status_text == "programmazione annullata":
+                _history_upsert(identity, job, entry, "cancelled",
+                                mode=mode,
+                                error="Programmazione annullata.")
+    except Exception:
+        pass
+
+
+def _history_backfill(identity: str) -> None:
+    """Prima lettura: importa schedule esistenti con esito."""
+    try:
+        key = _history_key(identity)
+        with _HISTORY_LOCK:
+            data = _history_load()
+            done = data.get("_backfilled")
+            if isinstance(done, list) and key in done:
+                return
+        # Canale unico collegato per voci legacy senza canale.
+        _uniq: dict[str, Any] = {}
+        try:
+            _chans = [c for c in yt_status(identity).get(
+                "channels", []) if c.get("connected")]
+            if len(_chans) == 1:
+                _uniq = _chans[0]
+        except Exception:
+            _uniq = {}
+        try:
+            job_dirs = list((DATA_DIR / "jobs").iterdir())
+        except OSError:
+            job_dirs = []
+        for job_dir in job_dirs:
+            if not job_dir.is_dir() or not re.fullmatch(
+                    r"[a-f0-9-]{36}", job_dir.name):
+                continue
+            raw = _read_json_dict(job_dir / "job.json")
+            if not isinstance(raw, dict) \
+                    or raw.get("id") != job_dir.name:
+                continue
+            job_ident = str(raw.get("identity") or "")
+            if job_ident != identity and not (
+                    identity == "owner:clipforge"
+                    and raw.get("plan") == "owner"):
+                continue
+            schedule = raw.get("schedule")
+            if not isinstance(schedule, list):
+                continue
+            job = load_job_from_disk(job_dir.name)
+            if job is None:
+                continue
+            for entry in schedule:
+                if not isinstance(entry, dict):
+                    continue
+                status_text = str(entry.get("youtube_status") or "")
+                if not entry.get("youtube_id") and not status_text \
+                        .startswith(("errore:", "verifica:", "quota:")):
+                    continue
+                claim = _sanitize_claim(entry.get("youtube_claim"))
+                ch_id = str(entry.get("channel_id") or
+                            (claim or {}).get("channel_id") or
+                            _uniq.get("channel_id") or "")
+                ch_title = str(entry.get("channel_title") or
+                               _uniq.get("channel_title") or
+                               ("Canale non registrato"
+                                if not ch_id else ""))
+                _history_sync_job(
+                    job, identity, [entry.get("filename")])
+                # Snapshot canale legacy se mancante.
+                if ch_id or ch_title:
+                    with _HISTORY_LOCK:
+                        data = _history_load()
+                        for rec in data.get(key, []) \
+                                if isinstance(data.get(key), list) \
+                                else []:
+                            _rid = f"{job.id}:{entry.get('filename')}"
+                            if isinstance(rec, dict) and rec.get(
+                                    "id") == _rid:
+                                if not rec.get("channel_id"):
+                                    rec["channel_id"] = ch_id
+                                if not rec.get("channel_title"):
+                                    rec["channel_title"] = ch_title
+                        _history_save(data)
+        with _HISTORY_LOCK:
+            data = _history_load()
+            done = data.get("_backfilled")
+            if not isinstance(done, list):
+                done = []
+            if key not in done:
+                done.append(key)
+            data["_backfilled"] = done[-2000:]
+            _history_save(data)
+    except Exception:
+        pass
+
+
+_HISTORY_DISPLAY = {
+    "scheduled": "Programmata",
+    "queued": "In pubblicazione",
+    "uploading": "In pubblicazione",
+    "published": "Pubblicata",
+    "error": "Errore",
+    "ambiguous": "Errore",
+    "cancelled": "Errore",
+}
+
+
+def publish_history(identity: str, plan: str,
+                    limit: int = 50, offset: int = 0
+                    ) -> dict[str, Any]:
+    """Storico per piano: Pro/owner tutto, Creator solo manuali
+    (mode=now), Free niente (gate in route)."""
+    _history_backfill(identity)
+    key = _history_key(identity)
+    with _HISTORY_LOCK:
+        records = _history_load().get(key)
+    if not isinstance(records, list):
+        records = []
+    records = [r for r in records if isinstance(r, dict)]
+    if plan == "creator":
+        records = [r for r in records if r.get("mode") == "now"]
+    records.sort(key=lambda r: -_safe_float(r.get("updated_at")))
+    total = len(records)
+    limit = max(1, min(200, _safe_int(limit, 50)))
+    offset = max(0, _safe_int(offset))
+    out: list[dict[str, Any]] = []
+    for rec in records[offset:offset + limit]:
+        item = {k: rec.get(k) for k in (
+            "id", "job_id", "filename", "title", "channel_id",
+            "channel_title", "channel_avatar", "mode",
+            "scheduled_for", "created_at", "updated_at",
+            "published_at", "youtube_id", "status", "error")}
+        item["display_status"] = _HISTORY_DISPLAY.get(
+            str(rec.get("status") or ""), "Errore")
+        if rec.get("status") == "ambiguous" and not item["error"]:
+            item["error"] = ("verifica: caricamento forse arrivato "
+                             "su YouTube, controlla il canale")
+        poster = str(rec.get("poster") or "")
+        job_id = str(rec.get("job_id") or "")
+        if poster and job_id and (
+                DATA_DIR / "jobs" / job_id / poster).is_file():
+            item["poster_url"] = signed_file_url(job_id, poster)
+        elif rec.get("youtube_id"):
+            item["poster_url"] = (
+                "https://i.ytimg.com/vi/"
+                f"{rec['youtube_id']}/hqdefault.jpg")
+        else:
+            item["poster_url"] = ""
+        item["youtube_url"] = (
+            f"https://youtube.com/shorts/{rec['youtube_id']}"
+            if rec.get("youtube_id") else "")
+        out.append(item)
+    return {"history": out, "total": total,
+            "limit": limit, "offset": offset}
 
 
 def _yt_public_error(exc: BaseException, fallback: str) -> str:
@@ -38806,6 +40604,8 @@ def _fail_publish_names(job: "Job", names: Any, message: str,
             "youtube_status": ("errore: " + message)[:160]}
     if updates:
         _merge_schedule_fields(job, updates)
+        _history_sync_job(job, str(getattr(job, "identity", "") or ""),
+                          list(updates))
 
 
 def _yt_upload_with_slot(*args: Any, **kwargs: Any) -> str:
@@ -38864,6 +40664,40 @@ def _free_publish_reconcile_job(job: "Job", identity: str,
             free_publish_release(identity, res_id)
 
 
+def _yt_resolve_publish_channel(identity: str, plan: str,
+                                wanted: str = ""
+                                ) -> tuple[dict[str, Any] | None, str]:
+    """V152 canale effettivo per una clip + gate piano.
+
+    Vuoto = default. Canale scelto inesistente/scollegato/di
+    un altro account = errore chiaro, mai upload su un altro
+    canale. Creator/Free legacy: solo default. Pro/owner:
+    qualsiasi canale collegato (cap 5 al collegamento)."""
+    status = yt_status(identity)
+    channels = status.get("channels") or []
+    if not channels:
+        return None, ("collega prima il tuo canale YouTube")
+    default = channels[0]
+    if wanted:
+        chosen_ch = next((c for c in channels
+                          if c.get("channel_id") == wanted), None)
+        if chosen_ch is None:
+            return None, ("canale YouTube scelto non collegato a "
+                          "questo account: collegalo o scegli un "
+                          "altro canale")
+        if plan not in {"pro", "owner"} and \
+                wanted != default.get("channel_id"):
+            return None, ("con Creator puoi pubblicare solo sul "
+                          "canale principale: il multi-canale e' "
+                          "incluso in Pro")
+    else:
+        chosen_ch = default
+    if not chosen_ch.get("connected"):
+        return None, ("collegamento YouTube scaduto: ricollega "
+                      "il canale scelto")
+    return chosen_ch, ""
+
+
 def yt_publish_job(job: "Job", identity: str, made_for_kids: bool = False,
                    category_id: str = "20",
                    only_filenames: set[str] | None = None,
@@ -38887,10 +40721,12 @@ def yt_publish_job(job: "Job", identity: str, made_for_kids: bool = False,
     if publish_record:
         registered = publish_record if _publish_promote(
             job.id, publish_record, identity_key,
-            only_filenames) else False
+            only_filenames,
+            channel_id=expected_channel_id) else False
     else:
         registered = _publish_register(
-            job.id, identity_key, only_filenames)
+            job.id, identity_key, only_filenames,
+            channel_id=expected_channel_id)
     if not registered:  # token della propria registrazione
         # Coda piena o job eliminato: mai upload senza registro
         # (delete/disconnect non lo vedrebbero).
@@ -38909,6 +40745,7 @@ def yt_publish_job(job: "Job", identity: str, made_for_kids: bool = False,
                 category_id, only_filenames, expected_channel_id,
                 expected_generation, owner_session,
                 queued_claim_ids)
+            _history_sync_job(job, identity, only_filenames)
             _free_publish_reconcile_job(
                 job, identity, only_filenames or [])
             if isinstance(_result, dict):
@@ -38934,6 +40771,7 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
     # modificabili, batch poi saltato in silenzio). Ora fino
     # all'esecuzione vera il claim congela la voce.
     _present_queued: set[str] | None = None
+    _claim_modes: dict[str, str] = {}
     if isinstance(queued_claim_ids, dict) and queued_claim_ids:
         _strip: dict[str, dict[str, Any]] = {}
         with _schedule_lock(job.id):
@@ -38942,6 +40780,8 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
             _cl0 = _sanitize_claim(_e0.get("youtube_claim"))
             if _cl0 and _cl0["state"] == "queued" and \
                     queued_claim_ids.get(_e0["filename"]) == _cl0["id"]:
+                if _cl0.get("mode") in {"now", "schedule"}:
+                    _claim_modes[_e0["filename"]] = _cl0["mode"]
                 _strip[_e0["filename"]] = {
                     "youtube_claim": None,
                     "youtube_status": "programmazione in coda"}
@@ -39021,15 +40861,23 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
                 "error": "plan_required",
                 "schedule": sanitize_schedule(job.schedule, job) or [],
                 "quota": yt_quota_status()}
-    status = yt_status(identity)
-    channel_id = str(status.get("channel_id") or "")
-    with YT_LOCK:
-        generation = _yt_generation(_yt_load(), identity_key)
-    if (expected_channel_id and channel_id != expected_channel_id) \
-            or (expected_generation is not None
-                and generation != expected_generation):
-        # V65 switch durante la coda: errore esplicito, mai upload
-        # sul canale nuovo.
+    # V152 risoluzione canale per clip (voce o default) con
+    # gate piano; expected = gruppo singolo dalla route/requeue.
+    _plan_batch = ("owner" if identity == "owner:clipforge"
+                   else current_plan_for_identity(identity, "free"))
+    _plan_by_name = {e["filename"]: e for e in plan}
+    _resolved_ch: dict[str, dict[str, Any]] = {}
+    for _name_ch in chosen:
+        _e_ch = _plan_by_name.get(_name_ch) or {}
+        _ch_pub, _ch_err = _yt_resolve_publish_channel(
+            identity, _plan_batch,
+            str(_e_ch.get("channel_id") or ""))
+        if _ch_pub is not None:
+            _resolved_ch[_name_ch] = _ch_pub
+    if expected_channel_id and any(
+            _resolved_ch.get(_n, {}).get("channel_id")
+            != expected_channel_id for _n in chosen
+            if _n in _resolved_ch):
         _msg = ("errore: canale YouTube cambiato durante la coda: "
                 "controlla il canale collegato e riprogramma")
         _fail_publish_names(job, chosen, _msg.removeprefix("errore: "),
@@ -39037,16 +40885,23 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
         return {"published": 0, "failed": chosen, "skipped": [],
                 "schedule": sanitize_schedule(job.schedule, job) or [],
                 "quota": yt_quota_status()}
-    try:
-        access = _yt_access_token(identity)
-    except Exception as exc:
-        _fail_publish_names(job, chosen, _yt_public_error(
-            exc, "collegamento YouTube non riuscito, "
-                 "ricollega il canale o riprova"),
-            claim_ids=dict(queued_claim_ids or {}))
-        return {"published": 0, "failed": chosen, "skipped": [],
-                "schedule": sanitize_schedule(job.schedule, job) or [],
-                "quota": yt_quota_status()}
+    if expected_generation is not None and expected_channel_id:
+        with YT_LOCK:
+            _gen_now = _yt_generation(
+                _yt_load(), identity_key, expected_channel_id)
+        if _gen_now != expected_generation:
+            _msg = ("errore: canale YouTube cambiato durante la "
+                    "coda: controlla il canale collegato e "
+                    "riprogramma")
+            _fail_publish_names(
+                job, chosen, _msg.removeprefix("errore: "),
+                claim_ids=dict(queued_claim_ids or {}))
+            return {"published": 0, "failed": chosen, "skipped": [],
+                    "schedule": sanitize_schedule(
+                        job.schedule, job) or [],
+                    "quota": yt_quota_status()}
+    _access_cache: dict[str, str] = {}
+    _channel_stop: dict[str, str] = {}
     stop_status = ""
     for index, filename in enumerate(chosen):
         if stop_status:
@@ -39113,20 +40968,87 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
                 "youtube_status": "errore: clip non trovata o vuota"}})
             failed.append(filename)
             continue
-        try:
-            when = _rome_to_utc(entry["date"], entry["time"])
-        except ValueError as exc:
+        # V151 modo dal claim (now Creator / schedule Pro);
+        # downgrade in coda: schedule con piano Creator/Free
+        # senza legacy si ferma, now con piano Free si ferma.
+        _plan_exec = ("owner" if identity == "owner:clipforge"
+                      else current_plan_for_identity(
+                          identity, "free"))
+        _mode = _claim_modes.get(filename) or (
+            "now" if _plan_exec == "creator" else "schedule")
+        _legacy_res = bool(entry.get("free_reservation_id"))
+        if (_mode == "schedule" and _plan_exec == "creator") or \
+                (_plan_exec == "free" and not _legacy_res):
             _merge_schedule_fields(job, {filename: {
-                "youtube_status": f"errore: {exc}"[:160]}})
+                "youtube_status": (
+                    "errore: programmazione automatica inclusa "
+                    "in Pro: con Creator pubblica subito"
+                    if _plan_exec == "creator" else
+                    "errore: pubblicazione YouTube inclusa in "
+                    "Creator e Pro")}})
             failed.append(filename)
             continue
-        if when <= datetime.now(timezone.utc) + timedelta(minutes=2):
+        # V152 canale di QUESTA clip: risoluzione fresca (la
+        # voce puo' essere cambiata in coda), gate piano,
+        # token/generation per canale.
+        _ch_pub, _ch_err = _yt_resolve_publish_channel(
+            identity, _plan_exec,
+            str(entry.get("channel_id") or ""))
+        if _ch_pub is None:
             _merge_schedule_fields(job, {filename: {
-                "youtube_status":
-                    "errore: scegli una data e un'ora nel futuro"}})
+                "youtube_status": ("errore: " + _ch_err)[:160]}})
             failed.append(filename)
             continue
-        if when.timestamp() > _job_schedule_deadline(job):
+        channel_id = str(_ch_pub.get("channel_id") or "")
+        channel_title = str(_ch_pub.get("channel_title") or "")
+        if expected_channel_id and channel_id != expected_channel_id:
+            _merge_schedule_fields(job, {filename: {
+                "youtube_status": (
+                    "errore: canale YouTube cambiato durante la "
+                    "coda: controlla il canale collegato e "
+                    "riprogramma")}})
+            failed.append(filename)
+            continue
+        if channel_id in _channel_stop:
+            _merge_schedule_fields(job, {filename: {
+                "youtube_status": _channel_stop[channel_id]}})
+            skipped.append(filename)
+            continue
+        with YT_LOCK:
+            generation = _yt_generation(
+                _yt_load(), identity_key, channel_id)
+        if channel_id in _access_cache:
+            access = _access_cache[channel_id]
+        else:
+            try:
+                access = _yt_access_token(
+                    identity, channel_id=channel_id)
+                _access_cache[channel_id] = access
+            except Exception as exc:
+                _msg_ch = ("errore: " + _yt_public_error(
+                    exc, "collegamento YouTube non riuscito, "
+                         "ricollega il canale o riprova"))[:160]
+                _channel_stop[channel_id] = _msg_ch
+                _merge_schedule_fields(job, {filename: {
+                    "youtube_status": _msg_ch}})
+                failed.append(filename)
+                continue
+        when = None
+        if _mode == "schedule":
+            try:
+                when = _rome_to_utc(entry["date"], entry["time"])
+            except ValueError as exc:
+                _merge_schedule_fields(job, {filename: {
+                    "youtube_status": f"errore: {exc}"[:160]}})
+                failed.append(filename)
+                continue
+            if when <= datetime.now(timezone.utc) + timedelta(minutes=2):
+                _merge_schedule_fields(job, {filename: {
+                    "youtube_status":
+                        "errore: scegli una data e un'ora nel futuro"}})
+                failed.append(filename)
+                continue
+        if when is not None and when.timestamp() > _job_schedule_deadline(job):
             # V72: data oltre la scadenza retention del progetto
             # (voci legacy gia' salvate): errore per-clip chiaro,
             # niente upload con tracking destinato a sparire.
@@ -39185,23 +41107,37 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
         # valida (legacy/downgrade) riserva ora o non pubblica.
         _res_id = str(entry.get("free_reservation_id") or "")
         if str(identity).startswith("google:") and \
-                current_plan_for_identity(identity, "free") != "pro":
+                current_plan_for_identity(identity, "free") == "free":
             _ok_res, _res_map, _res_status = free_publish_reserve(
                 identity, job.id, [filename])
             if not _ok_res:
                 _merge_schedule_fields(job, {filename: {
                     "youtube_status": (
-                        "errore: pubblicazione automatica YouTube "
-                        "inclusa solo in Pro: passa a Pro per continuare")}})
+                        "errore: pubblicazione YouTube inclusa "
+                        "in Creator e Pro")}})
                 failed.append(filename)
                 continue
             _res_id = _res_map.get(filename, _res_id)
+        # V151 publish = 1 clip esportata, conteggio atomico
+        # prima dell'upload; gia' esportata non riconta.
+        _exp = consume_exports(
+            identity, job.id, [filename],
+            owner=(identity == "owner:clipforge"))
+        if not _exp.get("ok"):
+            _merge_schedule_fields(job, {filename: {
+                "youtube_status": (
+                    "errore: hai raggiunto il limite di "
+                    "esportazione: passa a un piano superiore")}})
+            failed.append(filename)
+            continue
+        _exp_new = list(_exp.get("new") or [])
         claim = {"id": uuid.uuid4().hex, "at": time.time(),
                  "state": "queued", "identity_key": identity_key,
                  "generation": generation, "identity": identity,
                  "filename": filename,
                  "made_for_kids": bool(made_for_kids),
                  "category_id": str(category_id),
+                 "mode": _mode,
                  "boot": _BOOT_ID}
         if _YT_CHANNEL_RE.fullmatch(channel_id):
             claim["channel_id"] = channel_id
@@ -39210,8 +41146,12 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
             free_publish_bind_claim(identity, _res_id, claim["id"])
         _merge_schedule_fields(job, {filename: {
             "youtube_claim": claim,
+            "channel_id": channel_id,
+            "channel_title": channel_title,
             "free_reservation_id": _res_id or None,
-            "youtube_status": "programmazione in coda"}})
+            "youtube_status": ("pubblicazione in coda"
+                               if _mode == "now"
+                               else "programmazione in coda")}})
         # Verifica persistenza claim: se non e' su disco, niente upload.
         with _schedule_lock(job.id):
             persisted = sanitize_schedule(job.schedule, job) or []
@@ -39224,6 +41164,8 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
             _merge_schedule_fields_result(job, {filename: {
                 "youtube_status": ("errore: salvataggio non "
                                    "riuscito, riprova tra poco")}})
+            if _exp_new:
+                release_exports(identity, job.id, _exp_new)
             failed.append(filename)
             stop_status = ("errore: salvataggio non riuscito, "
                            "riprova tra poco")
@@ -39271,7 +41213,13 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
             claim["at"] = time.time()
             _merge_schedule_fields(job, {filename: {
                 "youtube_claim": claim,
-                "youtube_status": "programmazione in corso"}})
+                "channel_id": channel_id,
+                "channel_title": channel_title,
+                "youtube_status": ("pubblicazione in corso"
+                                   if _mode == "now"
+                                   else "programmazione in corso")}})
+            _history_sync_job(job, identity, [filename],
+                              mode_hint=_mode)
             with _schedule_lock(job.id):
                 _pers = sanitize_schedule(job.schedule, job) or []
             _pe = next((e for e in _pers
@@ -39283,14 +41231,27 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
                     "terminal",
                     "salvataggio non riuscito, riprova tra poco",
                     stop_batch=True)
+        # V152 keyword AI solo Pro/owner al publish, dal clip
+        # server-side (mai dal client).
+        _clip_tags = None
+        if _plan_exec in {"pro", "owner"}:
+            for _clip_kw in job.clips:
+                if isinstance(_clip_kw, dict) and \
+                        _clip_kw.get("filename") == filename:
+                    _clip_tags = _clip_kw.get("ai_keywords")
+                    break
         try:
             try:
                 vid = _yt_upload_with_slot(
                     access, clip_path, entry["title"], desc, when,
                     made_for_kids, category_id,
-                    token_provider=lambda: _yt_access_token(
-                        identity, force_refresh=True),
-                    on_acquired=_promote_claim)
+                    token_provider=lambda _ch=channel_id:
+                        _yt_access_token(
+                            identity, force_refresh=True,
+                            channel_id=_ch),
+                    on_acquired=_promote_claim,
+                    publish_now=(_mode == "now"),
+                    tags=_clip_tags)
             except YtUploadError as exc:
                 if exc.kind != "auth_init":
                     raise
@@ -39307,7 +41268,8 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
                         "terminal", _auth_msg, stop_batch=True)
                 try:
                     access = _yt_access_token(
-                        identity, force_refresh=True)
+                        identity, force_refresh=True,
+                        channel_id=channel_id)
                 except Exception as _refresh_exc:
                     # V74: initiation rifiutata 401 in modo
                     # definitivo e refresh fallito: nessun video
@@ -39320,14 +41282,21 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
                 vid = _yt_upload_with_slot(
                     access, clip_path, entry["title"], desc, when,
                     made_for_kids, category_id,
-                    token_provider=lambda: _yt_access_token(
-                        identity, force_refresh=True),
-                    on_acquired=_promote_claim)
+                    token_provider=lambda _ch=channel_id:
+                        _yt_access_token(
+                            identity, force_refresh=True,
+                            channel_id=_ch),
+                    on_acquired=_promote_claim,
+                    publish_now=(_mode == "now"),
+                    tags=_clip_tags)
             _sched, _saved = _merge_schedule_fields_result(job, {
                 filename: {
                     "youtube_id": vid,
-                    "youtube_status": "programmata",
-                    "published": True, "youtube_claim": None}})
+                    "youtube_status": ("pubblicata" if _mode == "now"
+                                       else "programmata"),
+                    "published": True, "youtube_claim": None,
+                    "channel_id": channel_id,
+                    "channel_title": channel_title}})
             if not _saved:
                 # V66 A2: id non persistito != pubblicata. Retry
                 # gia' nel merge; ora claim ambiguo con id nel
@@ -39345,6 +41314,10 @@ def _yt_publish_job_locked(job: "Job", identity: str, identity_key: str,
                 continue
             done += 1
         except YtUploadError as exc:
+            if exc.kind != "ambiguous" and _exp_new:
+                # Errore certo, nessun video creato: export
+                # restituita. Ambiguo resta contata.
+                release_exports(identity, job.id, _exp_new)
             if exc.kind == "ambiguous":
                 _merge_schedule_fields(job, {filename: {
                     "youtube_claim": {**claim, "state": "ambiguous"},
@@ -39511,7 +41484,8 @@ def _requeue_queued_publishes() -> int:
         if not _names:
             continue
         _token = _publish_register(
-            job.id, identity_key, set(_names), queued=True)
+            job.id, identity_key, set(_names), queued=True,
+            channel_id=channel_id)
         if not _token:
             # V99 coda piena: boot/at gia' aggiornati rendevano il
             # claim "vivo" senza thread per 30min (409, delete
@@ -39646,6 +41620,15 @@ def _yt_resolve_ambiguous_locked(job: "Job", filename: str,
                                  str(entry.get("youtube_id") or ""))
         elif action in {"not_found", "retry"}:
             free_publish_release(_ident, _res_id)
+    if action == "published":
+        _history_sync_job(job, _ident, [filename],
+                          mode_hint=str(claim.get("mode") or ""))
+    elif action in {"not_found", "retry"}:
+        _history_upsert(
+            _ident, job, entry, "error",
+            mode=str(claim.get("mode") or ""),
+            error="Video non trovato sul canale: "
+                  "clip riprogrammabile.")
     return entry
 
 # --- V38 accesso Google obbligatorio -----------------------------------
@@ -40832,7 +42815,8 @@ def _rate_bucket_retry_after(key: str, limit: int) -> int:
 
 # --- V56 validazione strict payload calendario/publish ------------------
 _SCHEDULE_ITEM_KEYS = {"filename", "date", "time", "title", "hashtags",
-                       "description", "selected"}
+                       "description", "selected", "channel_id",
+                       "channel_title"}
 
 
 def _validate_schedule_payload(raw: Any, job: "Job",
@@ -40895,6 +42879,15 @@ def _validate_schedule_payload(raw: Any, job: "Job",
                 return _label + "campi di testo non validi."
         if "selected" in item and not isinstance(item["selected"], bool):
             return _label + "selected deve essere vero/falso."
+        _ch_v = item.get("channel_id")
+        if _ch_v is not None and (not isinstance(_ch_v, str)
+                                  or (_ch_v and not _YT_CHANNEL_RE
+                                      .fullmatch(_ch_v))):
+            return _label + "canale YouTube non valido."
+        _cht_v = item.get("channel_title")
+        if _cht_v is not None and (not isinstance(_cht_v, str)
+                                   or len(_cht_v) > 200):
+            return _label + "canale YouTube non valido."
         if filename in protected:
             continue  # metadata congelati lato server (V57 D)
         if item.get("selected") is False:
@@ -42003,42 +43996,26 @@ class Handler(BaseHTTPRequestHandler):
         acct = account_public(identity or self.identity(),
                               ip or self.client_ip())
         left = _safe_int(acct.get("credits_left"))
-        clips_left = acct.get("clips_left")
-        # V84: tetti Free per connessione ANCHE nel gate. Prima li
-        # applicavano solo charge_credits/reserve_clips in
-        # process_job: con tetto IP esaurito (es. rete condivisa)
-        # l'utente caricava tutto il file e il server analizzava,
-        # poi il lavoro falliva. Ora 402 visibile prima dei byte,
-        # a init e a finish (ip salvato nell'upload).
+        # V151 quote separate: il gate pre-upload blocca minuti
+        # e video esauriti. Le clip ESPORTABILI esaurite NON
+        # bloccano analisi/anteprima (limite solo su export).
         ip_left = acct.get("ip_credits_left")
-        ip_clips_left = acct.get("ip_clips_left")
         ip_credit_bound = ip_left is not None and int(ip_left) < left
         if ip_left is not None:
             left = min(left, int(ip_left))
-        ip_clip_bound = (ip_clips_left is not None
-                         and (clips_left is None
-                              or int(ip_clips_left) < int(clips_left)))
-        if ip_clips_left is not None:
-            clips_left = (int(ip_clips_left) if clips_left is None
-                          else min(int(clips_left), int(ip_clips_left)))
-        if clips_left is not None and int(clips_left) <= 0:
+        videos_left = acct.get("videos_left")
+        if videos_left is not None and int(videos_left) <= 0:
             plan_now = acct.get("plan")
-            if ip_clip_bound:
-                err = ("Limite mensile gratuito di questa connessione "
-                       "raggiunto (tetto anti-abuso per connessione). "
-                       "Riprova il mese prossimo oppure passa a "
-                       "Creator o Pro.")
-            else:
-                nxt = ("Passa a Creator per continuare."
-                       if plan_now == "free"
-                       else "Passa a Pro per continuare."
-                       if plan_now == "creator"
-                       else "Le clip si rinnovano al prossimo periodo.")
-                err = "Hai finito le clip di questo periodo. " + nxt
+            nxt = ("Passa a Creator per avere 30 video al mese."
+                   if plan_now == "free"
+                   else "Passa a Pro per avere 60 video al mese."
+                   if plan_now == "creator"
+                   else "I video si rinnovano al prossimo periodo.")
             self.json_response(402, {
-                "ok": False, "code": "clips_exhausted", "account": acct,
-                "ip_limit": bool(ip_clip_bound),
-                "error": err})
+                "ok": False, "code": "videos_exhausted",
+                "account": acct,
+                "error": ("Hai utilizzato tutti i video "
+                          "disponibili questo mese. " + nxt)})
             return False
         try:
             declared = float(duration_seconds) if duration_seconds else 0.0
@@ -42067,9 +44044,10 @@ class Handler(BaseHTTPRequestHandler):
                     "missing": cost - left,
                     "ip_limit": bool(ip_credit_bound),
                     "error": (_ip_err if ip_credit_bound else
-                              f"Ti mancano {cost - left} crediti. Questo "
-                              f"video ne costa {cost}, te ne restano "
-                              f"{left}. " + ("Passa a Creator per continuare." if acct.get("plan") == "free" else "Passa a Pro per continuare." if acct.get("plan") == "creator" else "I crediti si rinnovano al prossimo periodo."))})
+                              "Hai utilizzato tutti i minuti "
+                              f"disponibili questo mese: questo video "
+                              f"ne costa {cost}, te ne restano "
+                              f"{left}. " + ("Passa a Creator per avere 300 minuti." if acct.get("plan") == "free" else "Passa a Pro per avere 900 minuti." if acct.get("plan") == "creator" else "I minuti si rinnovano al prossimo periodo."))})
                 return False
         elif left < 3:
             self.json_response(402, {
@@ -42077,8 +44055,8 @@ class Handler(BaseHTTPRequestHandler):
                 "account": acct, "credits_left": left,
                 "ip_limit": bool(ip_credit_bound),
                 "error": (_ip_err if ip_credit_bound else
-                          f"Crediti insufficienti: te ne restano {left}, "
-                          "il minimo per un video e' 3.")})
+                          f"Minuti insufficienti: te ne restano {left}, "
+                          "il minimo per un video e' 3 minuti.")})
             return False
         return True
 
@@ -42799,6 +44777,27 @@ class Handler(BaseHTTPRequestHandler):
                     "configured": yt_configured(), "connected": False,
                     "login_required": True}}); return
             self.json_response(200, {"ok": True, "youtube": yt_status(self.youtube_identity())}); return
+        if parsed.path == "/api/youtube/history":
+            if not self.login_gate():
+                return
+            _hist_plan = self.plan_for()
+            if _hist_plan == "free":
+                self.json_response(402, {"ok": False,
+                    "code": "premium_required",
+                    "error": "Lo storico pubblicazioni e' incluso "
+                             "in Pro. Con Creator vedi gli esiti "
+                             "delle pubblicazioni manuali."}); return
+            _qs = parse_qs(parsed.query)
+            try:
+                _limit = int((_qs.get("limit") or ["50"])[0])
+                _offset = int((_qs.get("offset") or ["0"])[0])
+            except (TypeError, ValueError):
+                self.json_response(400, {"ok": False,
+                    "error": "Parametri storico non validi."}); return
+            _hist_ident = (self.google_identity()
+                           or self.youtube_identity())
+            self.json_response(200, {"ok": True, **publish_history(
+                _hist_ident, _hist_plan, _limit, _offset)}); return
         if parsed.path == "/api/billing/paddle-config":
             # Solo token client pubblico + ambiente: serve a Paddle.js
             # per aprire i payment link email (?_ptxn=...).
@@ -42939,6 +44938,29 @@ class Handler(BaseHTTPRequestHandler):
             if not clips:
                 self.json_response(404, {"ok": False, "error": "Nessuna clip pronta da scaricare."})
                 return
+            # V151 ZIP conta solo le clip nuove (mai esportate);
+            # gia' esportate gratis. Se le nuove superano le clip
+            # esportabili rimaste, ZIP intero bloccato con errore
+            # chiaro, mai ZIP parziale in silenzio.
+            _exp = consume_exports(
+                _job.identity, _job.id,
+                [c.name for c in clips],
+                owner=bool(self.is_owner() or _zip_owner_sig))
+            if not _exp.get("ok"):
+                if _exp.get("code") == "disk_full":
+                    self.json_response(503, {"ok": False,
+                        "code": "disk_full",
+                        "error": "Salvataggio non riuscito: "
+                                 "riprova tra poco."})
+                else:
+                    self.json_response(402, {"ok": False,
+                        "code": "exports_exhausted",
+                        "needed": _exp.get("needed", 0),
+                        "exports_left": _exp.get("exports_left", 0),
+                        "error": "Hai raggiunto il limite di "
+                                 "esportazione. Scopri i vantaggi "
+                                 "di Creator."})
+                return
             _dl_ip = _normalize_ip_for_trial(self.client_ip())
             if not _slot_pair_acquire("download", _job.identity,
                                       _dl_ip):
@@ -43006,7 +45028,10 @@ class Handler(BaseHTTPRequestHandler):
                 # Fail-closed: senza job.json niente file, anche loggati.
                 self.json_response(404, {"ok": False, "error": "Clip non trovata o scaduta."})
                 return
-            if not self.job_gate(_job, filename, parsed.query):
+            _preview_sig = valid_file_url(
+                _job.id, filename + ":preview", parsed.query)
+            if not _preview_sig and not self.job_gate(
+                    _job, filename, parsed.query):
                 return
             if not CLIP_FILE_RE.fullmatch(filename) or filename not in \
                     _delivered_file_names(_job.clips):
@@ -43019,6 +45044,33 @@ class Handler(BaseHTTPRequestHandler):
             if path.is_symlink() or not path.is_file():
                 self.json_response(404, {"ok": False, "error": "Clip non trovata o scaduta."})
                 return
+            # V151 anteprima (firma preview o proprietario) e
+            # poster gratis; download MP4 (attachment o inline
+            # senza firma preview) conta 1 clip esportata, una
+            # volta sola: ri-download gratis.
+            _qs = parse_qs(parsed.query)
+            _inline = (_qs.get("inline") or [""])[0] == "1"
+            _is_preview = bool(
+                filename.endswith(".jpg") or self.is_owner()
+                or (_preview_sig and _inline))
+            if not _is_preview:
+                _exp = consume_exports(
+                    _job.identity, _job.id, [filename])
+                if not _exp.get("ok"):
+                    if _exp.get("code") == "disk_full":
+                        self.json_response(503, {"ok": False,
+                            "code": "disk_full",
+                            "error": "Salvataggio non riuscito: "
+                                     "riprova tra poco."})
+                    else:
+                        self.json_response(402, {"ok": False,
+                            "code": "exports_exhausted",
+                            "exports_left": _exp.get(
+                                "exports_left", 0),
+                            "error": "Hai raggiunto il limite "
+                                     "di esportazione. Scopri i "
+                                     "vantaggi di Creator."})
+                    return
             _dl_ip = _normalize_ip_for_trial(self.client_ip())
             # V118 poster .jpg fuori dallo slot download identita'
             # (max 2): la griglia clip carica 8+ poster in parallelo
@@ -45333,6 +47385,16 @@ class Handler(BaseHTTPRequestHandler):
                         self.json_response(400, {"ok": False,
                             "error": "Piano non valido."})
                         return
+                    interval_wanted = str(
+                        payload.get("interval", "month")).lower()
+                    if interval_wanted in {"annual", "yearly"}:
+                        interval_wanted = "year"
+                    if interval_wanted in {"monthly"}:
+                        interval_wanted = "month"
+                    if interval_wanted not in {"month", "year"}:
+                        self.json_response(400, {"ok": False,
+                            "error": "Modalita' non valida."})
+                        return
                     if payload.get("consent") is not True:
                         self.json_response(400, {"ok": False,
                             "code": "consent_required",
@@ -45342,7 +47404,8 @@ class Handler(BaseHTTPRequestHandler):
                                       "immediata (recesso).")})
                         return
                     _status, _payload = create_paddle_checkout(
-                        self.identity(), plan_wanted, origin)
+                        self.identity(), plan_wanted, origin,
+                        interval_wanted)
                     self.json_response(_status, _payload)
                     return
                 except RuntimeError:
@@ -45444,8 +47507,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(402, {"ok": False,
                     "code": "youtube_pro_required",
                     "free_youtube": free_publish_status(self.identity()),
-                    "error": ("Collegamento e pubblicazione automatica "
-                              "YouTube sono inclusi solo in Pro.")})
+                    "error": ("Collegamento YouTube incluso in "
+                              "Creator e Pro. Passa a Creator per "
+                              "pubblicare subito.")})
                 return
             if not yt_configured():
                 self.json_response(503, {"ok": False, "code": "youtube_not_configured",
@@ -45486,12 +47550,24 @@ class Handler(BaseHTTPRequestHandler):
                     "error": "Troppi tentativi: riprova tra poco."},
                     extra_headers=[("Retry-After", "60")])
                 return
+            _disc_payload = self.read_json(max_bytes=8192)
+            if _disc_payload is None or set(_disc_payload) - {
+                    "channel_id"}:
+                self.json_response(400, {"ok": False,
+                    "error": "Dati non validi."}); return
+            _disc_channel = _disc_payload.get("channel_id") or ""
+            if not isinstance(_disc_channel, str) or (
+                    _disc_channel and not _YT_CHANNEL_RE.fullmatch(
+                        _disc_channel)):
+                self.json_response(400, {"ok": False,
+                    "error": "Canale YouTube non valido."}); return
             try:
                 _disc = yt_disconnect(
                     self.youtube_identity(),
                     also_identity=(self.google_identity()
                                    if self.is_owner()
-                                   and self.google_sub() else ""))
+                                   and self.google_sub() else ""),
+                    channel_id=_disc_channel)
             except YtUploadError as _exc:
                 self.json_response(409, {"ok": False,
                     "code": ("publish_active" if _exc.kind == "busy"
@@ -45602,11 +47678,61 @@ class Handler(BaseHTTPRequestHandler):
             if res_id and not self.is_owner():
                 free_publish_release(self.identity(), res_id,
                                      claim_id=claim["id"])
+            _history_upsert(
+                self.google_identity() or self.youtube_identity(),
+                job, entry, "cancelled",
+                mode=str(claim.get("mode") or ""),
+                error="Programmazione annullata.")
             self.json_response(200, {"ok": True,
                 "message": "Programmazione annullata.",
                 "free_youtube": free_publish_status(
                     self.identity(), owner=self.is_owner()),
                 "schedule": sanitize_schedule(job.schedule, job) or []})
+            return
+        match = re.fullmatch(r"/api/jobs/([a-f0-9-]{36})/export-check", parsed.path)
+        if match:
+            if not self.login_gate():
+                return
+            with JOBS_LOCK:
+                job = JOBS.get(match.group(1))
+            job = job or load_job_from_disk(match.group(1))
+            if not job or not self.job_gate(job):
+                return
+            payload = self.read_json(max_bytes=64 * 1024) or {}
+            _names = payload.get("filenames")
+            if payload.get("scope") == "zip":
+                if not self.is_owner() and not PLANS.get(
+                        current_plan_for_identity(
+                            job.identity, "free"),
+                        PLANS["free"])["zip"]:
+                    self.json_response(402, {"ok": False,
+                        "code": "premium_required",
+                        "error": "Lo ZIP con tutte le clip e' "
+                                 "incluso in Creator e Pro."})
+                    return
+                _names = sorted(
+                    n for n in _delivered_file_names(job.clips)
+                    if n.endswith(".mp4"))
+            if not isinstance(_names, list) or not _names:
+                self.json_response(400, {"ok": False,
+                    "error": "Nessuna clip da esportare."})
+                return
+            _pre = exports_precheck(
+                job.identity, job.id,
+                [str(n) for n in _names[:200]],
+                owner=self.is_owner())
+            if not _pre.get("ok"):
+                self.json_response(402, {"ok": False,
+                    "code": "exports_exhausted",
+                    "needed": _pre.get("needed", 0),
+                    "exports_left": _pre.get("exports_left", 0),
+                    "error": "Hai raggiunto il limite di "
+                             "esportazione. Scopri i vantaggi "
+                             "di Creator."})
+                return
+            self.json_response(200, {"ok": True,
+                "needed": _pre.get("needed", 0),
+                "exports_left": _pre.get("exports_left", 0)})
             return
         match = re.fullmatch(r"/api/jobs/([a-f0-9-]{36})/publish-youtube", parsed.path)
         if match:
@@ -45658,6 +47784,10 @@ class Handler(BaseHTTPRequestHandler):
                     "error": "Dati non validi: programmazione non partita."})
                 return
             identity = self.youtube_identity()
+            # V151 Creator pubblica subito, Pro/owner programma,
+            # Free solo programmazioni legacy gia' riservate.
+            _pub_mode = ("now" if self.plan_for() == "creator"
+                         and not self.is_owner() else "schedule")
             # V72: token proprietario catturato per il ricontrollo
             # non-revoca all'esecuzione in coda (solo memoria thread).
             _owner_session_pub = (
@@ -45697,7 +47827,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(400, {"ok": False,
                     "code": "invalid_payload", "error": _strict_err})
                 return
-            if not yt_status(identity)["connected"]:
+            if not any(_c.get("connected") for _c in
+                       yt_status(identity).get("channels", [])):
                 self.json_response(401, {"ok": False, "code": "youtube_not_connected",
                     "error": "Collega prima il tuo canale YouTube."}); return
             _cap = int(PLANS.get(self.plan_for(), PLANS["free"]).get(
@@ -45802,29 +47933,46 @@ class Handler(BaseHTTPRequestHandler):
                     _invalid_updates[_e["filename"]] = {
                         "youtube_status": "errore: clip non trovata o vuota"}
                     continue
-                try:
-                    _when = _rome_to_utc(_e["date"], _e["time"])
-                except ValueError as _exc:
-                    _invalid_updates[_e["filename"]] = {
-                        "youtube_status": f"errore: {_exc}"[:160]}
-                    continue
-                if _when <= datetime.now(timezone.utc) + timedelta(minutes=2):
-                    _invalid_updates[_e["filename"]] = {
-                        "youtube_status":
-                            "errore: scegli una data e un'ora nel futuro"}
-                    continue
-                if _when.timestamp() > _job_schedule_deadline(job):
+                if _pub_mode == "schedule":
+                    try:
+                        _when = _rome_to_utc(_e["date"], _e["time"])
+                    except ValueError as _exc:
+                        _invalid_updates[_e["filename"]] = {
+                            "youtube_status": f"errore: {_exc}"[:160]}
+                        continue
+                    if _when <= datetime.now(timezone.utc) + timedelta(minutes=2):
+                        _invalid_updates[_e["filename"]] = {
+                            "youtube_status":
+                                "errore: scegli una data e un'ora nel futuro"}
+                        continue
+                    if _when.timestamp() > _job_schedule_deadline(job):
+                        _invalid_updates[_e["filename"]] = {
+                            "youtube_status": (
+                                "errore: data oltre la scadenza del "
+                                "progetto ("
+                                + _schedule_deadline_label(job)
+                                + "): scegli una data entro la "
+                                "scadenza")[:160]}
+                        continue
+                # V152 canale scelto valido per piano/account.
+                _ch_pub_r, _ch_err_r = _yt_resolve_publish_channel(
+                    identity, self.plan_for(),
+                    str(_e.get("channel_id") or ""))
+                if _ch_pub_r is None:
                     _invalid_updates[_e["filename"]] = {
                         "youtube_status": (
-                            "errore: data oltre la scadenza del "
-                            "progetto ("
-                            + _schedule_deadline_label(job)
-                            + "): scegli una data entro la "
-                            "scadenza")[:160]}
+                            "errore: " + _ch_err_r)[:160]}
                     continue
+                _e["_resolved_channel_id"] = str(
+                    _ch_pub_r.get("channel_id") or "")
+                _e["_resolved_channel_title"] = str(
+                    _ch_pub_r.get("channel_title") or "")
                 _valid_now.append(_e)
             if _invalid_updates:
                 _merge_schedule_fields(job, _invalid_updates)
+                _history_sync_job(job, identity,
+                                  list(_invalid_updates),
+                                  mode_hint=_pub_mode)
             _claim_now = [e for e in _chosen_now
                           if _sanitize_claim(e.get("youtube_claim"))]
             if not _valid_now and not _claim_now:
@@ -45848,6 +47996,22 @@ class Handler(BaseHTTPRequestHandler):
                               "qui sotto."),
                     "schedule": sanitize_schedule(job.schedule, job) or []})
                 return
+            # V151 publish conta 1 clip esportata: precheck
+            # chiaro prima della coda (conteggio vero atomico
+            # all'esecuzione, ri-publish gia' esportata gratis).
+            if _valid_now:
+                _pre = exports_precheck(
+                    identity, job.id,
+                    [e["filename"] for e in _valid_now],
+                    owner=self.is_owner())
+                if not _pre.get("ok"):
+                    self.json_response(402, {"ok": False,
+                        "code": "exports_exhausted",
+                        "exports_left": _pre.get("exports_left", 0),
+                        "error": "Hai raggiunto il limite di "
+                                 "esportazione. Scopri i vantaggi "
+                                 "di Creator."})
+                    return
             _quota = yt_quota_status()
             if _valid_now and _quota["uploads_remaining"] < 1:
                 _merge_schedule_fields(job, {
@@ -45904,6 +48068,19 @@ class Handler(BaseHTTPRequestHandler):
                 _pub_channel = str(
                     _yt_record(_store_pub, _identity_key).get(
                         "channel_id") or "")
+                _pub_ch_by_name = {
+                    e["filename"]: str(
+                        e.get("_resolved_channel_id")
+                        or e.get("channel_id") or _pub_channel)
+                    for e in _valid_now}
+                _pub_title_by_name = {
+                    e["filename"]: str(
+                        e.get("_resolved_channel_title")
+                        or e.get("channel_title") or "")
+                    for e in _valid_now}
+                _pub_gen_by_name = {
+                    _n: _yt_generation(_store_pub, _identity_key, _c)
+                    for _n, _c in _pub_ch_by_name.items()}
             # V66 M2: in coda/thread solo le valide; invalide e
             # claim aperti hanno gia' il loro stato, conteggi veri.
             _chosen_names = [e["filename"] for e in _valid_now]
@@ -45923,14 +48100,15 @@ class Handler(BaseHTTPRequestHandler):
                         "code": "youtube_pro_required",
                         "free_youtube": free_publish_status(identity),
                         "error": (
-                            "Pubblicazione automatica YouTube inclusa "
-                            "solo in Pro. Le programmazioni gia' "
-                            "create restano valide.")})
+                            "Pubblicazione YouTube inclusa in "
+                            "Creator e Pro. Passa a Creator per "
+                            "pubblicare subito.")})
                     return
                 _free_res_new = list(
                     _res_status.get("new_filenames") or [])
             _pub_token = _publish_register(
-                job.id, _identity_key, _chosen_names, queued=True)
+                job.id, _identity_key, _chosen_names, queued=True,
+                channel_ids=set(_pub_ch_by_name.values()))
             if not _pub_token:
                 # V86 niente accodamento: hit bucket rimborsati.
                 _rate_bucket_refund(_pub_key, _pub_rate_token)
@@ -45944,24 +48122,49 @@ class Handler(BaseHTTPRequestHandler):
             # (niente registro fantasma che blocca delete/disconnect).
             _thread_started = False
             try:
-                try:
-                    _yt_access_token(identity)
-                except OSError:
-                    self.json_response(507, {"ok": False,
-                        "code": "disk_full",
-                        "error": "Salvataggio non riuscito: riprova tra poco."})
-                    return
-                except Exception as _exc:
-                    self.json_response(401, {"ok": False,
-                        "code": "youtube_reconnect",
-                        "error": _yt_public_error(
+                # V152 token per canale scelto: un canale scaduto
+                # ferma solo le sue clip, le altre partono.
+                _bad_ch_names: list[str] = []
+                _bad_ch_msg = ""
+                for _ch_try in sorted(set(
+                        _pub_ch_by_name.get(_n, "")
+                        for _n in _chosen_names)):
+                    try:
+                        _yt_access_token(identity,
+                                         channel_id=_ch_try)
+                    except OSError:
+                        self.json_response(507, {"ok": False,
+                            "code": "disk_full",
+                            "error": "Salvataggio non riuscito: riprova tra poco."})
+                        return
+                    except Exception as _exc:
+                        _bad_ch_msg = _yt_public_error(
                             _exc, "Collegamento YouTube non "
-                                  "riuscito: ricollega il canale.")})
-                    return
+                                  "riuscito: ricollega il canale.")
+                        _bad_ch_names.extend(
+                            _n for _n in _chosen_names
+                            if _pub_ch_by_name.get(_n) == _ch_try)
+                if _bad_ch_names:
+                    _fail_publish_names(
+                        job, _bad_ch_names, _bad_ch_msg,
+                        claim_ids={})
+                    _free_publish_reconcile_job(
+                        job, identity, _bad_ch_names)
+                    _chosen_names = [
+                        _n for _n in _chosen_names
+                        if _n not in _bad_ch_names]
+                    if not _chosen_names:
+                        self.json_response(401, {"ok": False,
+                            "code": "youtube_reconnect",
+                            "error": _bad_ch_msg})
+                        return
                 mfk = payload.get("made_for_kids", False)
                 cat = payload.get("category_id", "20")
                 _merge_schedule_fields(job, {
-                    name: {"youtube_status": "programmazione in coda"}
+                    name: {"youtube_status": (
+                        "pubblicazione in coda"
+                        if _pub_mode == "now"
+                        else "programmazione in coda")}
                     for name in _chosen_names
                     if not _sanitize_claim(next(
                         (e.get("youtube_claim") for e in _plan_now
@@ -45990,14 +48193,22 @@ class Handler(BaseHTTPRequestHandler):
                                 "id": uuid.uuid4().hex,
                                 "at": time.time(), "state": "queued",
                                 "identity_key": _identity_key,
-                                "generation": _pub_generation,
+                                "generation": _pub_gen_by_name.get(
+                                    _e["filename"], _pub_generation),
                                 "identity": identity,
                                 "filename": _e["filename"],
                                 "made_for_kids": bool(mfk),
                                 "category_id": str(cat),
+                                "mode": _pub_mode,
                                 "boot": _BOOT_ID}
-                            if _YT_CHANNEL_RE.fullmatch(_pub_channel):
-                                _qc["channel_id"] = _pub_channel
+                            _qc_ch = _pub_ch_by_name.get(
+                                _e["filename"], _pub_channel)
+                            if _YT_CHANNEL_RE.fullmatch(_qc_ch):
+                                _qc["channel_id"] = _qc_ch
+                            _e["channel_id"] = _qc_ch
+                            _e["channel_title"] = \
+                                _pub_title_by_name.get(
+                                    _e["filename"], "")
                             _res_id = _free_res_map.get(
                                 _e["filename"], "")
                             if _res_id:
@@ -46019,6 +48230,9 @@ class Handler(BaseHTTPRequestHandler):
                     if _free_res_map.get(_name):
                         free_publish_bind_claim(
                             identity, _free_res_map[_name], _claim_id)
+                _history_sync_job(job, identity,
+                                  list(_queued_claim_ids),
+                                  mode_hint=_pub_mode)
                 # V74 conteggi veri: in coda solo le clip con claim
                 # queued davvero creato. Deselezionate nel race =
                 # errore visibile, mai 202 con queued gonfiato.
@@ -46051,92 +48265,102 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 _chosen_names = _claimed_names
                 def _run_publish():
-                    # V99 semaforo dentro yt_publish_job (dopo lock)
-                    try:
-                        _exp_channel = _pub_channel
-                        _exp_gen: int | None = _pub_generation
-                        with _schedule_lock(job.id):
-                            _cur = sanitize_schedule(
-                                job.schedule, job) or []
-                            for _e in _cur:
+                    # V152 gruppi per canale in sequenza: un
+                    # yt_publish_job per gruppo con expected
+                    # canale/generation propri. Primo gruppo usa
+                    # la registrazione della route, i successivi
+                    # si registrano da soli (cap registry: se
+                    # busy, errore visibile sulle clip del gruppo,
+                    # mai 202 perso in silenzio).
+                    _groups: dict[str, dict[str, Any]] = {}
+                    with _schedule_lock(job.id):
+                        _cur = sanitize_schedule(
+                            job.schedule, job) or []
+                    for _e in _cur:
+                        _cl = _sanitize_claim(
+                            _e.get("youtube_claim"))
+                        if _cl and _cl["state"] == "queued" \
+                                and _queued_claim_ids.get(
+                                    _e["filename"]) == _cl["id"]:
+                            _gch = str(_cl.get("channel_id")
+                                       or _pub_channel)
+                            _grp = _groups.setdefault(_gch, {
+                                "names": [], "claims": {},
+                                "gen": _cl.get("generation")})
+                            _grp["names"].append(_e["filename"])
+                            _grp["claims"][_e["filename"]] = _cl["id"]
+                    if not _groups:
+                        _groups = {_pub_channel: {
+                            "names": list(_chosen_names),
+                            "claims": dict(_queued_claim_ids),
+                            "gen": _pub_generation}}
+                    _first_group = True
+                    for _gch, _grp in _groups.items():
+                        _grp_names = list(_grp["names"])
+                        try:
+                            _pub_result = yt_publish_job(
+                                job, identity, mfk, cat,
+                                set(_grp_names),
+                                expected_channel_id=_gch,
+                                expected_generation=(
+                                    int(_grp["gen"])
+                                    if isinstance(_grp.get("gen"), int)
+                                    else None),
+                                publish_record=(
+                                    _pub_token if _first_group
+                                    else None),
+                                owner_session=_owner_session_pub,
+                                queued_claim_ids=dict(_grp["claims"]))
+                            if isinstance(_pub_result, dict) and \
+                                    _pub_result.get("error") in {
+                                        "busy", "nothing_to_schedule",
+                                        "save_failed"}:
+                                _fail_publish_names(
+                                    job, _grp_names,
+                                    "coda programmazioni piena o "
+                                    "progetto non piu' disponibile: "
+                                    "riprova tra poco",
+                                    claim_ids=dict(_grp["claims"]))
+                        except Exception:
+                            _updates: dict[str, dict[str, Any]] = {}
+                            for _e in (sanitize_schedule(
+                                    job.schedule, job) or []):
+                                if _e["filename"] not in _grp_names \
+                                        or _e.get("youtube_id"):
+                                    continue
                                 _cl = _sanitize_claim(
                                     _e.get("youtube_claim"))
+                                if _cl and _cl["state"] in {
+                                        "uploading", "ambiguous"}:
+                                    continue
                                 if _cl and _cl["state"] == "queued" \
                                         and _queued_claim_ids.get(
-                                            _e["filename"]) \
-                                        == _cl["id"]:
-                                    if _cl.get("channel_id"):
-                                        _exp_channel = str(
-                                            _cl["channel_id"])
-                                    if isinstance(
-                                            _cl.get("generation"), int):
-                                        _exp_gen = int(
-                                            _cl["generation"])
-                            # Niente strip claim qui: lo fa
-                            # yt_publish_job dentro il publish
-                            # lock, cosi' in attesa le voci
-                            # restano protette dal claim queued.
-                        _pub_result = yt_publish_job(
-                            job, identity, mfk, cat,
-                            set(_chosen_names),
-                            expected_channel_id=_exp_channel,
-                            expected_generation=_exp_gen,
-                            publish_record=_pub_token,
-                            owner_session=_owner_session_pub,
-                            queued_claim_ids=dict(
-                                _queued_claim_ids))
-                        if isinstance(_pub_result, dict) and \
-                                _pub_result.get("error") in {
-                                    "busy", "nothing_to_schedule",
-                                    "save_failed"}:
-                            # V72: mai 202 accettato e clip persa
-                            # in silenzio: claim tolto, errore
-                            # immediato e visibile su ogni clip.
-                            _fail_publish_names(
-                                job, _chosen_names,
-                                "coda programmazioni piena o "
-                                "progetto non piu' disponibile: "
-                                "riprova tra poco",
-                                claim_ids=dict(_queued_claim_ids))
-                    except Exception:
-                        # V65/V66: MAI cancellare claim uploading/
-                        # ambiguous; solo queued propri/senza claim.
-                        # Messaggio italiano, mai errno grezzo, e
-                        # stati terminali gia' scritti restano.
-                        _updates: dict[str, dict[str, Any]] = {}
-                        for _e in (sanitize_schedule(
-                                job.schedule, job) or []):
-                            if _e["filename"] not in _chosen_names \
-                                    or _e.get("youtube_id"):
-                                continue
-                            _cl = _sanitize_claim(
-                                _e.get("youtube_claim"))
-                            if _cl and _cl["state"] in {
-                                    "uploading", "ambiguous"}:
-                                continue
-                            if _cl and _cl["state"] == "queued" \
-                                    and _queued_claim_ids.get(
-                                        _e["filename"]) != _cl.get("id"):
-                                # V126 claim queued altrui: intatto.
-                                continue
-                            _st = str(_e.get("youtube_status") or "")
-                            if _st.startswith(("errore:", "verifica:",
-                                               "quota:")):
-                                continue
-                            _upd: dict[str, Any] = {
-                                "youtube_status": (
-                                    "errore: programmazione "
-                                    "interrotta, riprova tra poco")}
-                            if _cl:
-                                _upd["youtube_claim"] = None
-                            _updates[_e["filename"]] = _upd
-                        if _updates:
-                            _merge_schedule_fields(job, _updates)
-                    finally:
-                        pass  # V99 release dentro yt_publish_job
-                        _publish_unregister(
-                            job.id, queued=True,
-                            token=str(_pub_token))
+                                            _e["filename"]) != _cl.get("id"):
+                                    continue
+                                _st = str(
+                                    _e.get("youtube_status") or "")
+                                if _st.startswith((
+                                        "errore:", "verifica:",
+                                        "quota:")):
+                                    continue
+                                _upd: dict[str, dict[str, Any]] = {
+                                    "youtube_status": (
+                                        "errore: programmazione "
+                                        "interrotta, riprova tra poco")}
+                                if _cl:
+                                    _upd["youtube_claim"] = None
+                                _updates[_e["filename"]] = _upd
+                            if _updates:
+                                _merge_schedule_fields(job, _updates)
+                                _history_sync_job(
+                                    job, identity, list(_updates),
+                                    mode_hint=_pub_mode)
+                        finally:
+                            if _first_group:
+                                _publish_unregister(
+                                    job.id, queued=True,
+                                    token=_pub_token)
+                            _first_group = False
                 try:
                     threading.Thread(
                         target=_run_publish, daemon=True).start()
@@ -46319,9 +48543,10 @@ class Handler(BaseHTTPRequestHandler):
                         if _it.get("selected") is True and not _honored:
                             return (402, {"ok": False,
                                 "code": "calendar_paid_required",
-                                "error": ("Calendario incluso in Creator "
-                                          "e Pro. Pubblicazione "
-                                          "automatica YouTube solo Pro.")})
+                                "error": ("Pubblicazione YouTube "
+                                          "inclusa in Creator e Pro. "
+                                          "Passa a Creator per "
+                                          "pubblicare subito.")})
                 _cap = int(PLANS.get(self.plan_for(), PLANS["free"]).get(
                     "calendar_entries", 10))
                 plan, _dropped = merge_schedule_detailed(
