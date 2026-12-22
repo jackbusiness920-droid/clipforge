@@ -367,7 +367,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v153-gameplay-centrato-qualita"
+VERSION = "v154-clip-30-45-secondi"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -20170,7 +20170,7 @@ def _schedule_deadline_label(job: "Job") -> str:
 # con prior debole, intervallo che si stringe coi campioni, tetto
 # alla variazione tra aggiornamenti. Senza campioni puliti niente
 # numero inventato: eta None = "stima tempo in aggiornamento".
-_ETA_PRIOR_PER_CLIP = 75.0  # s/clip tipici su host gratuito
+_ETA_PRIOR_PER_CLIP = 120.0  # V154 clip 30-45s su host gratuito
 
 
 def _eta_median(values: list[float]) -> float:
@@ -26967,27 +26967,151 @@ def choose_moments(
             }
         )
 
+
+    # V154 finestra clip 30-45s (richiesta Jack 22/12: clip da
+    # ~15s troppo corte, target 30-45, ideale 35-40). Non un
+    # allungamento cieco: la durata segue l'attivita' reale
+    # attorno al picco (span attivo con buchi <=3s), il
+    # pre-roll cresce solo se prima c'e' contesto vivo (hook:
+    # picco entro ~4-12s dall'inizio), la coda prende la
+    # reazione completa e si chiude su valle o fine frase,
+    # mai a meta' parola se la trascrizione c'e'. Sotto 30s
+    # solo se il video stesso non ha materiale (durata <30s
+    # o picco incastrato tra i bordi): dichiarato in nota.
+    def _clip_window(_peak: float, _peak_rms: float,
+                     _jump_scare: bool) -> tuple[float, float]:
+        _act_thr = max(median * 1.35, _peak_rms * 0.35, 1e-6)
+        def _active(_a: float, _b: float) -> float:
+            _lo = max(0, int(_a / bucket))
+            _hi = min(len(rms), int(_b / bucket))
+            return sum(bucket for _j in range(_lo, _hi)
+                       if rms[_j] >= _act_thr)
+        # Span attivo contiguo attorno al picco (buchi <=3s
+        # tollerati: pause tra frasi della stessa reazione).
+        _span_lo, _span_hi = _peak, _peak
+        _gap = 0.0
+        _j = int(_peak / bucket)
+        while _j > 0 and _peak - _j * bucket < 22.0:
+            _j -= 1
+            if rms[_j] >= _act_thr:
+                _span_lo = _j * bucket
+                _gap = 0.0
+            else:
+                _gap += bucket
+                if _gap > 3.0:
+                    break
+        _gap = 0.0
+        _j = int(_peak / bucket)
+        while _j < len(rms) - 1 and _j * bucket - _peak < 42.0:
+            _j += 1
+            if rms[_j] >= _act_thr:
+                _span_hi = _j * bucket
+                _gap = 0.0
+            else:
+                _gap += bucket
+                if _gap > 3.0:
+                    break
+        _span = _span_hi - _span_lo
+        # Target: evento corto chiuso ~35s, reazione lunga
+        # fino a 43s; mai oltre 45 con gli snap di confine.
+        _target = max(35.0, min(43.0, 35.0 + max(0.0, _span - 8.0) * 0.45))
+        # Pre-roll: contesto vivo prima = build-up da mostrare
+        # (fino a 13s); prima morto/silenzio (jump scare) =
+        # hook quasi subito (4-6s di tensione, non attesa).
+        _pre_active = _active(_peak - 16.0, _peak - 1.0)
+        if _jump_scare:
+            _pre = 5.0
+        else:
+            _pre = max(6.0, min(13.0, 6.0 + _pre_active * 0.55))
+        _start = _valley_time(
+            rms, max(0.0, _peak - _pre - 2.0),
+            max(0.0, _peak - _pre + 2.0), max(0.0, _peak - _pre))
+        _start = max(0.0, min(_start, _peak - 3.0))
+        _end = _start + _target
+        # Fine su frase chiusa vicina al target (trascrizione
+        # disponibile): preferisci la prima fine frase oltre
+        # il minimo 30s, entro target+4; niente taglio a
+        # meta' frase se la chiusura e' a portata.
+        if sorted_words:
+            _sent = [_we + 0.4 for _ws, _we, _wt in sorted_words
+                     if _start + 30.0 <= _we + 0.4 <= _start + 45.0
+                     and _wt.rstrip().endswith((".", "!", "?"))]
+            if _sent:
+                _end = min(_sent, key=lambda _e: abs(_e - _end))
+            else:
+                _end = _valley_time(
+                    rms, max(_peak + 10.0, _end - 4.0),
+                    min(duration, _end + 4.0), _end)
+        else:
+            _end = _valley_time(
+                rms, max(_peak + 10.0, _end - 4.0),
+                min(duration, _end + 4.0), _end)
+        # Coda morta lunga: se gli ultimi 7s sono sotto il
+        # fondo e senza parole, sposta la finestra indietro
+        # (piu' contesto prima) invece di chiudere nel vuoto.
+        def _dead(_a: float, _b: float) -> bool:
+            if _b - _a < 4.0:
+                return False
+            _lo = max(0, int(_a / bucket))
+            _hi = min(len(rms), int(_b / bucket))
+            if _hi <= _lo:
+                return True
+            _seg = rms[_lo:_hi]
+            _words_here = any(_a <= _ws < _b
+                              for _ws, _we, _wt in sorted_words)
+            return (not _words_here
+                    and mean(_seg) < median * 0.85)
+        if _dead(_end - 7.0, _end) and not _dead(_start - 8.0, _start):
+            _shift = min(8.0, _start)
+            _start -= _shift
+            _end -= _shift
+        # Confini video: sposta la finestra intera, durata
+        # preservata; sotto 30 solo se il video e' piu' corto.
+        if _end > duration:
+            _start = max(0.0, _start - (_end - duration))
+            _end = duration
+        if _start < 0.0:
+            _end = min(duration, _end - _start)
+            _start = 0.0
+        if _end - _start < 30.0 and duration >= 30.0:
+            _need = 30.0 - (_end - _start)
+            _grow_end = min(duration - _end, _need)
+            _end += _grow_end
+            _start = max(0.0, _start - (_need - _grow_end))
+        if _end - _start > 45.0:
+            _end = _start + 45.0
+        # Mai a meta' parola ai confini (trascrizione nota):
+        # start arretra a inizio parola, end avanza a fine
+        # parola, entro i tetti 30-45/bordi video.
+        if sorted_words:
+            for _ws, _we, _wt in sorted_words:
+                if _ws < _start < _we:
+                    _start = max(0.0, _ws - 0.1)
+                if _ws < _end < _we:
+                    _end = min(duration, _we + 0.3)
+            if _end - _start > 45.0:
+                _end = _start + 45.0
+        return _start, _end
+
     # Prendi i picchi migliori, evitando clip sovrapposte o troppo vicine.
     chosen: list[dict[str, Any]] = []
     ranked = sorted(scored, key=lambda x: (x["score_raw"], x["score"]), reverse=True)
-    # V57 quality_cap: almeno 1 clip ogni 60s nei video corti
-    # (5 min -> 5, prima 3), senza gonfiare i lunghi: la densita'
-    # 1/60 vale per i primi 10 min, poi ~1 ogni 100s (48 min -> 28,
-    # qualita' sopra quantita'), max 40, minimo 3. Monotono: a
-    # 601s il cap non crolla da 10 a 6.
-    quality_cap = max(3, min(40, max(
-        math.ceil(min(duration, 600.0) / 60.0), int(duration // 100))))
+    # V154 clip 30-45s (Jack 22/12: 15s troppo corte, vuole
+    # 30-45): qualita' sopra quantita', cap ridotto in
+    # proporzione (5 min -> 4, 26 min -> 13, 48 min -> 25,
+    # max 32). Render/sottotitoli per clip ~2,3x: meno clip
+    # ma complete, tempo totale job sotto controllo.
+    quality_cap = max(3, min(32, max(
+        math.ceil(min(duration, 600.0) / 75.0),
+        int(duration // 115))))
     effective_cap = min(int(max_clips), quality_cap)
     if _cap_override is not None:
         effective_cap = min(effective_cap, max(0, int(_cap_override)))
-    # V57 spacing 30s (era 50): clip da 15-20s, picchi a 30-50s
-    # sono momenti distinti e prima il secondo si perdeva. Picchi
-    # ancora piu' vicini (<=24s) si fondono nella clip gia' scelta
-    # allungandola (sotto), invece di sparire.
-    # V86 spacing 24: con 30 c'era una zona morta 25-29s (troppo
-    # lontano per fondere, troppo vicino per una clip propria:
-    # momento vero perso). Ora >24s = clip separata.
-    spacing = 24.0
+    # V154 spacing 36s: con finestre 30-45s picchi piu' vicini
+    # si fondono nella clip gia' scelta (allungata fino a
+    # 45s) o si consumano; >36s clip separata con overlap
+    # contenuto dal controllo 30% sotto.
+    spacing = 36.0
     # V56 esclusione DURA intro/outro (prima solo penalita'): picco
     # nella zona di bordo mai scelto. Video corti: nessuna zona.
     # Nel fallback zero-clip la zona si rilassa (resta il divieto
@@ -27532,31 +27656,41 @@ def choose_moments(
         _near = [c for c in chosen
                  if abs(peak - c["peak_time"]) < spacing]
         if _near:
-            # Fusione picchi vicini: secondo picco vero a <=24s da
-            # uno gia' scelto entra nella stessa clip (allungata
-            # fino a coprirlo, max 30s) invece di essere scartato
-            # dallo spacing o di fare una clip quasi doppia.
+            # V154 fusione picchi vicini: secondo picco vero a
+            # <=36s da uno gia' scelto entra nella stessa clip
+            # 30-45s (allungata fino a coprirlo con reazione)
+            # invece di essere scartato o fare una quasi doppia.
             _host = min(_near, key=lambda c: abs(peak - c["peak_time"]))
             _fused = False
-            if abs(peak - _host["peak_time"]) <= 24:
-                _new_start = min(_host["start"], max(0.0, peak - 4))
+            if abs(peak - _host["peak_time"]) <= 36:
+                _new_start = min(_host["start"], max(0.0, peak - 8))
                 _new_end = max(_host["end"],
-                               min(duration, peak + 6))
-                if _new_end - _new_start > 24:
+                               min(duration, peak + 14))
+                if _new_end - _new_start > 45:
                     if peak >= _host["peak_time"]:
                         _new_start = _host["start"]
-                        _new_end = min(_new_end, _new_start + 24)
+                        _new_end = min(_new_end, _new_start + 45)
                     else:
                         _new_end = _host["end"]
-                        _new_start = max(_new_start, _new_end - 24)
-                # V86 niente fusione a catena fuori dai confini
-                # dell'host: picchi vicini in sequenza allungavano
-                # il pre-roll a 15s (rampa: start peak-15, hook
-                # perso) e la coda oltre peak+14. La clip fusa
-                # resta dentro [host_peak-6, host_peak+14].
+                        _new_start = max(_new_start, _new_end - 45)
+                # Niente fusione a catena fuori dai confini
+                # dell'host: la clip fusa resta dentro
+                # [host_peak-13, host_peak+38] e sotto 45s.
                 _new_start = max(_new_start,
-                                 _host["peak_time"] - 6)
-                _new_end = min(_new_end, _host["peak_time"] + 14)
+                                 _host["peak_time"] - 13)
+                _new_end = min(_new_end, _host["peak_time"] + 38)
+                if _new_end - _new_start > 45:
+                    _new_end = _new_start + 45
+                # V154 anche la fusione chiude su confini puliti:
+                # mai start/end a meta' parola (trascrizione nota).
+                if sorted_words:
+                    for _ws, _we, _wt in sorted_words:
+                        if _ws < _new_start < _we:
+                            _new_start = max(0.0, _ws - 0.1)
+                        if _ws < _new_end < _we:
+                            _new_end = min(duration, _we + 0.3)
+                    if _new_end - _new_start > 45:
+                        _new_end = _new_start + 45
                 _fused_overlap = any(
                     c is not _host and max(
                         0.0, min(_new_end, c["end"])
@@ -27565,7 +27699,7 @@ def choose_moments(
                                  c["end"] - c["start"])
                     for c in chosen)
                 # V63: fusione solo se il picco resta DENTRO la
-                # finestra cappata a 24s con contesto/coda. Prima
+                # finestra cappata a 45s con contesto/coda. Prima
                 # un picco a +24s veniva "consumato" da una clip
                 # che finiva prima di lui: momento perso e clip
                 # ospite allungata a vuoto. Fuori finestra si cade
@@ -27584,7 +27718,7 @@ def choose_moments(
                     _fused = True
                 elif _fused_overlap:
                     _fused = True  # separata impossibile: spacing
-            if _fused or abs(peak - _host["peak_time"]) > 24:
+            if _fused or abs(peak - _host["peak_time"]) > 36:
                 continue
             # V86 spalla dello stesso evento (rampa/build-up):
             # niente valle tra i picchi = stessa reazione, il
@@ -27612,7 +27746,7 @@ def choose_moments(
         _same_plateau = False
         for _c in chosen:
             _dist = abs(peak - _c["peak_time"])
-            if not 24.0 <= _dist <= 80.0:
+            if not 36.0 <= _dist <= 90.0:
                 continue
             _v_lo = int(min(peak, _c["peak_time"]) / bucket)
             _v_hi = int(max(peak, _c["peak_time"]) / bucket)
@@ -27642,35 +27776,12 @@ def choose_moments(
                 break
         if _same_plateau:
             continue
-        # V11 confini puliti: la clip parte in un punto calmo prima del
-        # picco (hook: si capisce il contesto, poi arriva la reazione) e
-        # finisce quando l'energia scende o la frase si chiude, invece
-        # di tagliare a meta' parola con finestre fisse.
-        # V29 confini stretti (clip reale Jack: 24s con 7s di camminata
-        # prima e coda lunga dopo): hook subito, pre-roll breve, fine
-        # dopo che la reazione cala, senza perdere contesto (priorita'
-        # Jack: confini secondari). Target ~15-20s, max 24s.
-        # V55 pre-roll: valle tra peak-6 e peak-2.5, fallback peak-4.
-        # Hook subito: contesto breve, poi la reazione.
-        start = _valley_time(rms, max(0.0, peak - 6),
-                             max(0.0, peak - 2.5), max(0.0, peak - 4))
-        end = _valley_time(rms, peak + 6, min(duration, peak + 14), peak + 9)
-        if words:
-            for w_start, w_end, w_text in sorted_words:
-                if peak + 5 <= w_end <= peak + 15 and w_text.rstrip().endswith((".", "!", "?")):
-                    end = min(duration, w_end + 0.4)
-                    break
-        start = max(0.0, min(start, peak - 2.5))
-        start = max(start, peak - 6)
-        end = min(duration, max(end, peak + 6))
-        end = min(end, peak + 14)
-        if end - start < 12:
-            end = min(duration, start + 14)
-            # Mai allungare il pre-roll oltre peak-6 per fare durata:
-            # si allunga la coda, non l'attesa prima dell'hook.
-            start = max(0.0, peak - 6, min(start, end - 14))
-        if end - start > 24:
-            end = start + 24
+        # V154 finestra 30-45s da _clip_window: contesto vivo
+        # prima, hook col picco entro ~4-12s, reazione
+        # completa dopo, chiusura su valle/fine frase.
+        start, end = _clip_window(
+            peak, candidate.get("_peak_rms", 0.0),
+            bool(candidate.get("_jump_scare")))
         if end - start < 8:
             continue
         # Niente clip quasi duplicate: scarta sovrapposizioni forti.
@@ -35503,10 +35614,11 @@ def process_job(job: Job) -> None:
           # generazione non ri-renderizza le clip gia' fatte.
           _out_h = int(PLANS.get(
               _cur_plan, PLANS["free"]).get("output_h", 1920))
-          # V153 riserva 1080p 55->70MB: maxrate tornato
-          # 20M, clip 24s puo' pesare ~60MB+audio.
-          _per_clip = (150 if _is_4k_out else
-                       30 if _out_h <= 1280 else 70) * 1024 * 1024
+          # V154 riserva per clip 30-45s: 1080p maxrate 20M,
+          # clip 45s puo' pesare ~112MB+audio (tipico CRF
+          # molto meno); 720p e 4K in proporzione.
+          _per_clip = (260 if _is_4k_out else
+                       50 if _out_h <= 1280 else 115) * 1024 * 1024
           # V74 claim atomico nel ledger disco (chunk paralleli
           # inclusi): il solo controllo libero<needed era
           # check-then-write, i chunk in volo sfondavano il
@@ -36676,12 +36788,13 @@ def _reserve_floor_bytes(plan: str,
     cancellata. Creator breve: 144MB contro 165MB richiesti."""
     height = _safe_int(source_height)
     plan_4k = bool(PLANS.get(plan, PLANS["free"]).get("uhd_4k"))
-    per_clip = (150 if plan_4k and OUTPUT_4K != "0"
+    # V154 allineato al claim per-clip 30-45s in process_job.
+    per_clip = (260 if plan_4k and OUTPUT_4K != "0"
                 and (height >= 2160 or height == 0
                      or OUTPUT_4K == "1")
-                else 30 if int(PLANS.get(plan, PLANS["free"]).get(
+                else 50 if int(PLANS.get(plan, PLANS["free"]).get(
                     "output_h", 1920)) <= 1280
-                else 55) * 1024 * 1024
+                else 115) * 1024 * 1024
     return _render_disk_needed(plan, per_clip)
 
 
@@ -36705,11 +36818,10 @@ def _output_reserve_bytes(duration_seconds: Any, plan: str,
                           source_height: Any = 0) -> int:
     """Riserva disco clip in uscita vicina al tetto vero (V66).
 
-    Clip max 24s, maxrate render 12M (1080p) / 35M (4K) + audio
-    192k: tetto ~37MB/clip 1080p e ~106MB/clip 4K. Prima 13/45MB
-    sottostimavano di ~3x e il disco finiva a meta' render con
-    altri job gia' ammessi. Numero clip stimato col quality_cap
-    di choose_moments, non 1 ogni 105s. Altezza ignota su piano
+    V154 clip 30-45s, maxrate 20M (1080p): tetto ~115MB/clip,
+    tipico CRF molto meno; riserva per clip tipica alta.
+    Numero clip stimato col quality_cap V154 di choose_moments.
+    Altezza ignota su piano
     4K = tetto 4K (puo' esserlo davvero). La riserva di UN lavoro
     resta cappata al 55% del disco totale (minimo 160MB) per non
     rendere impossibile ogni job su disco piccolo: li' protegge
@@ -36720,19 +36832,19 @@ def _output_reserve_bytes(duration_seconds: Any, plan: str,
     if duration <= 0:
         expected = min(cap, 8)
     else:
-        quality_cap = max(3, min(40, max(
-            math.ceil(min(duration, 600.0) / 60.0),
-            int(duration // 100))))
+        quality_cap = max(3, min(32, max(
+            math.ceil(min(duration, 600.0) / 75.0),
+            int(duration // 115))))
         expected = max(1, min(cap, quality_cap))
     plan_4k = bool(PLANS.get(plan, PLANS["free"]).get("uhd_4k"))
     if plan_4k and OUTPUT_4K != "0" and (height >= 2160
                     or height == 0 or OUTPUT_4K == "1"):
-        per_clip = 160
+        per_clip = 200
     elif int(PLANS.get(plan, PLANS["free"]).get(
             "output_h", 1920)) <= 1280:
-        per_clip = 32  # V151 Free 720p
+        per_clip = 40  # V154 Free 720p clip 30-45s
     else:
-        per_clip = 58
+        per_clip = 75  # V154 1080p clip 30-45s tipica
     raw = (24 + expected * per_clip) * 1024 * 1024
     try:
         total_disk = shutil.disk_usage(DATA_DIR).total
