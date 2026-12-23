@@ -367,7 +367,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v156-centratura-streamer"
+VERSION = "v157-momenti-taglio"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -18971,7 +18971,7 @@ INDEX_HTML = (
     "st(\"✅ Fatto: \"+j.clips.length+\" clip pronte\"+(j.message&&j.message!==\"Clip pronte\"?\" · \"+j.message:\"\")+(j.locked_clips&&String(j.message||\"\").indexOf(\"oltre il limite\")<0?\" · 🔒 altre \"+j.locked_clips+\" clip trovate oltre il limite del piano: con un piano superiore le ottieni ricaricando il video\":\"\")+\". Le trovi anche in Progetti precedenti.\",\"ok\");\n"
     "if(window.loadMyJobs)loadMyJobs();window.__cfScroll($(\"results-head\"));return}\n"
     "if(j.status===\"error\"){stopPolling();finishBtn();st(\"❌ \"+(j.error||j.message),\"err\");return}\n"
-    "st(\"\"+j.message+\" · \"+j.progress+\"% · tempo trascorso \"+fmt(el)+(j.eta_seconds?((j.eta_low_seconds&&j.eta_high_seconds&&j.eta_high_seconds-j.eta_low_seconds>=180)?(\" · circa \"+Math.max(1,Math.round(j.eta_low_seconds/60))+\"–\"+Math.max(2,Math.round(j.eta_high_seconds/60))+\" min rimasti\"):(\" · circa \"+fmt(j.eta_seconds)+\" rimasti\")):\" · stima tempo in aggiornamento\")+\"\\nPuoi lasciare la pagina aperta: le clip pronte compaiono qui sotto e puoi scaricarle subito.\")}\n"
+    "st(\"\"+j.message+(j.quality_warning?\"\\n⚠️ \"+j.quality_warning:\"\")+\" · \"+j.progress+\"% · tempo trascorso \"+fmt(el)+(j.eta_seconds?((j.eta_low_seconds&&j.eta_high_seconds&&j.eta_high_seconds-j.eta_low_seconds>=180)?(\" · circa \"+Math.max(1,Math.round(j.eta_low_seconds/60))+\"–\"+Math.max(2,Math.round(j.eta_high_seconds/60))+\" min rimasti\"):(\" · circa \"+fmt(j.eta_seconds)+\" rimasti\")):\" · stima tempo in aggiornamento\")+\"\\nPuoi lasciare la pagina aperta: le clip pronte compaiono qui sotto e puoi scaricarle subito.\")}\n"
     "catch(e){if(!alive())return;pollFails++;if(pollFails>=40){stopPolling();finishBtn();st(\"Connessione persa da troppo tempo. Ricarica la pagina e controlla Progetti precedenti: se il server si è riavviato, il lavoro potrebbe essere andato perso e va ricaricato il video.\",\"err\");return}st(\"Connessione momentaneamente persa. Riprovo automaticamente… (\"+pollFails+\"/40)\")}finally{if(window.__cfPollBusyGen===gen)window.__cfPollBusyGen=0}}\n"
     "function startPolling(id,createdAt){stopPolling();const gen=pollGen;currentJob=id;started=createdAt||Date.now();pollFails=0;\n"
     "timer=setInterval(()=>poll(id,gen),3000);poll(id,gen)}\n"
@@ -20336,6 +20336,7 @@ class Job:
     expires_at: float = 0.0  # scadenza retention fissata alla creazione
     retention_plan: str = ""  # V97 piano nascita/processo (ratchet)
     moments_found: int = 0   # V14 momenti forti trovati in totale
+    quality_warning: str = ""  # V157 sorgente bassa: avviso, mai blocco
     locked_clips: int = 0    # V14 trovate ma oltre il cap del piano
     duration_seconds: float = 0.0
     source_height: int = 0  # V66 per riserva disco 4K nel ledger
@@ -20422,6 +20423,7 @@ class Job:
             "project_title": self.project_title,
             "credits_charged": self.credits_charged,
             "moments_found": self.moments_found,
+            "quality_warning": self.quality_warning,
             "locked_clips": self.locked_clips,
             "duration_seconds": self.duration_seconds,
             "facecam_diagnostics": dict(self.facecam_diagnostics),
@@ -21640,6 +21642,7 @@ def _load_job_from_disk_locked(job_id: str) -> Job | None:
                 data.get("retention_plan"), data.get("plan"),
                 data.get("created_at"), data.get("expires_at")),
             moments_found=max(0, _safe_int(data.get("moments_found"))),
+            quality_warning=str(data.get("quality_warning") or "")[:400],
             locked_clips=max(0, _safe_int(data.get("locked_clips"))),
             duration_seconds=max(0.0, _safe_float(data.get("duration_seconds"))),
             source_height=max(0, _safe_int(data.get("source_height"))),
@@ -30862,6 +30865,294 @@ def _safe_ass_path() -> Path:
     return Path(name)
 
 
+
+# --- V157 taglio momenti: niente code morte -----------------------
+# Clip reale V156: reazione forte, poi ~7s di nero (Wasted) e
+# respawn sulle rocce dentro la stessa clip. La scelta momenti era
+# solo audio: il nero con musica/voce sotto passava. Ora un'analisi
+# visiva leggera (centro frame, esclusi gli angoli dove sta la
+# facecam) marca i bucket morti e la finestra si chiude sulla
+# reazione, si sposta indietro per restare 30-45s, e i momenti con
+# troppo tempo morto scendono in classifica.
+def _dead_bucket(black_frac: float, motion: float,
+                 rms_v: float = 0.0, rms_median: float = 0.0) -> bool:
+    """Bucket 0,5s morto: nero vero, oppure fermo immagine senza
+    voce forte sopra (dialogo con camera ferma ma streamer che
+    parla NON e' morto; menu/respawn statico con audio di fondo si').
+    Soglie tarate sulla clip reale V156: nero Wasted black_frac
+    0,79-1,00 e motion 0-1,6; gameplay vivo black_frac <=0,20,
+    motion >=8. Statico vero (menu) motion <0,45."""
+    try:
+        bf = float(black_frac); mo = float(motion)
+        rv = float(rms_v); rm = float(rms_median)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not (math.isfinite(bf) and math.isfinite(mo)):
+        return False
+    if bf >= 0.72:
+        return True
+    if mo < 0.45 and not (rm > 0 and rv >= rm * 1.6):
+        return True
+    if bf >= 0.55 and mo < 2.0 and not (rm > 0 and rv >= rm * 1.6):
+        return True
+    return False
+
+
+def _dead_runs(flags: dict, lo: float, hi: float,
+               bucket: float = 0.5) -> list[tuple[float, float]]:
+    """Intervalli morti contigui dentro [lo,hi] dai flag per bucket
+    (chiave = indice bucket). Bucket ignoto = vivo (mai tagliare
+    su dati mancanti)."""
+    runs = []
+    i0 = max(0, int(lo / bucket)); i1 = int(hi / bucket)
+    run_start = None
+    for i in range(i0, i1 + 1):
+        dead = bool(flags.get(i)) if i < i1 else False
+        if dead and run_start is None:
+            run_start = i
+        elif not dead and run_start is not None:
+            runs.append((run_start * bucket, i * bucket))
+            run_start = None
+    return runs
+
+
+def _dead_fraction(flags: dict, lo: float, hi: float,
+                   bucket: float = 0.5) -> float:
+    if hi <= lo:
+        return 0.0
+    dead = sum(b - a for a, b in _dead_runs(flags, lo, hi, bucket))
+    return min(1.0, dead / (hi - lo))
+
+
+def _trim_dead_window(start: float, end: float, peak: float,
+                      flags: dict, duration: float,
+                      bucket: float = 0.5) -> tuple[float, float]:
+    """Chiude la finestra sulla reazione, mai nella coda morta.
+
+    - Run morto >=3s dopo il picco (nero Wasted/respawn): fine a
+      inizio run +1,0s (il respiro della reazione), anche se dopo
+      il video riparte: quel dopo e' un altro momento.
+    - Coda morta finale >1,5s: fine all'ultimo bucket vivo +0,7s.
+    - Testa morta >1,5s: inizio al primo bucket vivo -0,5s.
+    - Run morto lungo prima del picco: inizio dopo il run se il
+      picco resta >=4s dentro la clip (hook vicino all'azione).
+    - Se il taglio scende sotto 30s, la finestra arretra sul
+      materiale vivo prima (mai riaprire la coda morta); se non
+      c'e' materiale, clip piu' corta ma viva > 30s con nero.
+    Mai oltre 45s, mai fuori dai bordi video."""
+    start = max(0.0, float(start)); end = min(float(duration), float(end))
+    peak = min(max(float(peak), start), end)
+    if end - start < 8.0 or not flags:
+        return round(start, 2), round(end, 2)
+    runs = _dead_runs(flags, start, end, bucket)
+    # Run lungo dopo il picco: chiudi sulla reazione.
+    for a, b in runs:
+        if b - a >= 3.0 and a >= peak + 2.0:
+            end = min(end, a + 0.7)
+            break
+    # Coda morta finale.
+    runs = _dead_runs(flags, start, end, bucket)
+    if runs and runs[-1][1] >= end - bucket and \
+            end - runs[-1][0] > 1.5 and runs[-1][0] > peak + 2.0:
+        end = runs[-1][0] + 0.7
+    # Testa morta / run lungo prima del picco.
+    runs = _dead_runs(flags, start, end, bucket)
+    for a, b in runs:
+        if b <= peak - 4.0 and b - a > 1.5 and a <= start + bucket:
+            start = max(start, b - 0.5)
+        elif b - a >= 4.0 and b <= peak - 4.0:
+            start = max(start, b - 0.5)
+    # Recupera i 30s arretrando su materiale vivo, senza
+    # rientrare in un run morto lungo.
+    if end - start < 30.0 and duration >= 30.0:
+        need = 30.0 - (end - start)
+        # Prima allunga in avanti se dopo c'e' materiale vivo
+        # (testa morta tagliata: la coda viva recupera i 30s).
+        _ext = min(duration, start + 45.0, end + need)
+        if _ext > end and not _dead_runs(flags, end, _ext, bucket):
+            end = _ext
+            need = max(0.0, 30.0 - (end - start))
+        new_start = max(0.0, start - need)
+        # Non arretrare dentro/oltre un run morto >=3s: ci si
+        # ferma al suo bordo finale.
+        for a, b in _dead_runs(flags, new_start, start, bucket):
+            if b - a >= 1.5:
+                new_start = max(new_start, b - 0.5)
+        start = min(start, new_start)
+    if end - start > 45.0:
+        end = start + 45.0
+    if end - start < 8.0:  # sicurezza: mai clip assurda
+        end = min(duration, start + 8.0)
+    return round(start, 2), round(end, 2)
+
+
+def _refine_moments_visual(moments: list, flags: dict,
+                           duration: float) -> list:
+    """Applica _trim_dead_window a ogni momento, penalizza lo
+    score col tempo morto residuo e riordina: prima i momenti
+    con <=20% di tempo morto (per score penalizzato), poi gli
+    altri come backfill. Senza flag visivi: invariato."""
+    if not moments or not flags:
+        return moments
+    out = []
+    for m in moments:
+        if not isinstance(m, dict):
+            continue
+        m = dict(m)
+        try:
+            s0 = float(m.get("start") or 0); e0 = float(m.get("end") or 0)
+            pk = float(m.get("peak_time") or (s0 + e0) / 2)
+        except (TypeError, ValueError, OverflowError):
+            out.append(m); continue
+        s1, e1 = _trim_dead_window(s0, e0, pk, flags, duration)
+        m["start"], m["end"] = s1, e1
+        m["duration"] = round(e1 - s1, 2)
+        frac = _dead_fraction(flags, s1, e1)
+        m["dead_frac"] = round(frac, 3)
+        try:
+            m["score"] = round(float(m.get("score") or 0)
+                               * (1.0 - 0.55 * frac), 2)
+            m["score_raw"] = round(float(m.get("score_raw") or 0)
+                                   * (1.0 - 0.55 * frac), 6)
+        except (TypeError, ValueError, OverflowError):
+            pass
+        out.append(m)
+    alive = [m for m in out if float(m.get("dead_frac") or 0) <= 0.20]
+    dead = [m for m in out if float(m.get("dead_frac") or 0) > 0.20]
+    key = lambda m: (float(m.get("score_raw") or 0),
+                     float(m.get("score") or 0))
+    alive.sort(key=key, reverse=True)
+    dead.sort(key=key, reverse=True)
+    # Se TUTTI sono morti oltre soglia, meglio i migliori di loro
+    # che zero clip: l'ordine penalizzato resta.
+    return alive + dead
+
+
+def _visual_dead_flags(source, moments: list, rms: list,
+                       video_index: int = 0,
+                       timeline_offset: float = 0.0,
+                       budget_s: float = 150.0) -> dict:
+    """Flag morti per bucket 0,5s solo attorno ai momenti candidati
+    (finestre fuse, decode 128x72 grigio a 2fps in streaming,
+    centro frame). Budget tempo duro: oltre, i bucket restanti
+    sono ignoti=vivi. Qualsiasi errore: {} (pipeline V156)."""
+    try:
+        import numpy as np
+    except Exception:
+        return {}
+    windows = []
+    for m in moments or []:
+        try:
+            a = max(0.0, float(m.get("start") or 0) - 12.0)
+            b = float(m.get("end") or 0) + 2.0
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            continue
+        if b > a:
+            windows.append((a, b))
+    if not windows:
+        return {}
+    windows.sort()
+    merged = [list(windows[0])]
+    for a, b in windows[1:]:
+        if a <= merged[-1][1] + 5.0:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    rms_med = percentile([v for v in (rms or []) if v > 0], 50) \
+        if rms else 0.0
+    w, h, fps = 128, 72, 2
+    frame_bytes = w * h
+    flags: dict = {}
+    deadline = time.time() + max(10.0, float(budget_s))
+    for a, b in merged:
+        if time.time() >= deadline:
+            break
+        dur = b - a
+        cmd = ["ffmpeg", "-v", "error", "-nostats",
+               "-protocol_whitelist", "file,crypto,data",
+               "-format_whitelist", _FF_FORMATS,
+               "-ss", str(max(0.0, a + float(timeline_offset or 0))),
+               "-i", str(source), "-t", str(dur),
+               "-map", f"0:v:{int(video_index)}",
+               "-vf", f"fps={fps},scale={w}:{h}:flags=bilinear,format=gray",
+               "-f", "rawvideo", "-"]
+        proc = None
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+            prev = None
+            idx = 0
+            while True:
+                if time.time() >= deadline:
+                    proc.kill()
+                    break
+                raw = proc.stdout.read(frame_bytes)
+                if not raw or len(raw) < frame_bytes:
+                    break
+                fr = np.frombuffer(raw, dtype=np.uint8).reshape(h, w)
+                # Centro frame: fuori facecam/chat agli angoli.
+                c = fr[10:62, 19:109].astype(np.float32)
+                black_frac = float((c < 16).mean())
+                if prev is None:
+                    motion = 9.0
+                else:
+                    motion = float(np.abs(c - prev).mean())
+                prev = c
+                t = a + idx / fps
+                bi = int(t * 2)
+                rv = rms[bi] if rms and 0 <= bi < len(rms) else 0.0
+                flags[bi] = _dead_bucket(black_frac, motion, rv, rms_med)
+                idx += 1
+                if idx > dur * fps + 4:
+                    proc.kill()
+                    break
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        except Exception:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            continue
+    return flags
+
+
+def _source_quality_warning(width: int, height: int,
+                            file_bytes: int = 0,
+                            duration: float = 0.0) -> str:
+    """V157 avviso onesto qualita' sorgente (mai blocco): il crop
+    verticale ingrandisce ~1,8x da 1080p e ~2,7x da 720p, una
+    sorgente bassa/compressa resta morbida qualunque render.
+    Bitrate stimato da dimensione/durata se disponibile."""
+    try:
+        w = int(width); h = int(height)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    if w <= 0 or h <= 0:
+        return ""
+    short = min(w, h)
+    mbps = 0.0
+    try:
+        if file_bytes and duration and float(duration) > 0:
+            mbps = float(file_bytes) * 8 / float(duration) / 1e6
+    except (TypeError, ValueError, OverflowError):
+        mbps = 0.0
+    low_res = short < 1080
+    low_rate = bool(mbps and ((short >= 1080 and mbps < 6.0)
+                              or (short >= 720 and mbps < 3.0)
+                              or mbps < 1.5))
+    if not (low_res or low_rate):
+        return ""
+    res = f"{w}x{h}" + (f", circa {mbps:.1f} Mbps" if mbps else "")
+    return (f"Video sorgente {res}: le clip saranno un po' morbide, "
+            "perche' il taglio verticale ingrandisce l'immagine. "
+            "Per clip piu' nitide carica 1080p con bitrate alto "
+            "o 1440p. Continuo comunque.")
+
+
 def _render_attempt_cap(target_clips: int) -> int:
     """V72 tetto tentativi render: target + min(8, target).
     Prima backfill fino a 40 tentativi teneva il worker occupato
@@ -31391,13 +31682,13 @@ def layout_filter(
         if has_overlay:
             # Overlay intero come base, senza superare di molto la
             # sua altezza: sotto ci sarebbe gameplay, non ambiente.
-            crop_h = max(crop_h, float(overlay["h"]) * 0.80)
-            crop_h = min(crop_h, float(overlay["h"]) * 0.88)  # V156: sotto c'e' la chat
+            crop_h = max(crop_h, float(overlay["h"]) * 0.72)
+            crop_h = min(crop_h, float(overlay["h"]) * 0.80)  # V157: sotto chat/Tip gioco
         crop_h = min(0.36, crop_h)
         crop_w = crop_h * top_aspect / src_aspect
         # Audit duo: face e' l'unione dei due volti, il moltiplicatore
         # da volto singolo (3,4x) allargava il crop nel gameplay.
-        _face_mult = 1.7 if facecam.get("duo") else 3.0
+        _face_mult = 1.7 if facecam.get("duo") else 2.6  # V157 meno chat laterale
         if crop_w < face_w * _face_mult:
             crop_w = min(1.0, face_w * _face_mult)
             crop_h = min(1.0, crop_w * src_aspect / top_aspect)
@@ -31449,9 +31740,9 @@ def layout_filter(
             # card e la reazione si legge, senza uscire
             # dall'overlay (niente gameplay nel pannello).
             _ow = float(overlay["w"]); _oh = float(overlay["h"])
-            crop_h = min(_oh * 0.88, max(face_h * 2.05, _oh * 0.78))  # V156 niente chat
-            crop_w = min(_ow, crop_h * top_aspect / src_aspect)
-            crop_w = max(crop_w, min(_ow, face_w * 2.45))
+            crop_h = min(_oh * 0.80, max(face_h * 1.95, _oh * 0.70))  # V157 niente chat/Tip
+            crop_w = min(_ow * 0.94, crop_h * top_aspect / src_aspect)
+            crop_w = max(crop_w, min(_ow * 0.94, face_w * 2.05))
             crop_h = min(_oh, max(
                 crop_h, crop_w * src_aspect / top_aspect))
             tx = min(max(fcx - crop_w / 2, float(overlay["x"])),
@@ -31479,8 +31770,8 @@ def layout_filter(
                 float(overlay["y"]) + float(overlay["h"]):
             # V149 crop card contenuto nell'overlay (+18% max):
             # volto largo non sfonda nel gameplay duplicato.
-            crop_w = min(crop_w, float(overlay["w"]) * 1.18)
-            crop_h = min(crop_h, float(overlay["h"]) * 1.18)
+            crop_w = min(crop_w, float(overlay["w"]) * 1.05)
+            crop_h = min(crop_h, float(overlay["h"]) * 1.05)
             tx = min(max(tx, float(overlay["x"])
                          - crop_w * 0.18),
                      float(overlay["x"]) + float(overlay["w"])
@@ -34230,25 +34521,30 @@ def _whisper_word_threshold(no_speech_prob: Any = None,
         except (TypeError, ValueError, OverflowError):
             return None
         return num if math.isfinite(num) else None
-    threshold = 0.25
+    # V157 soglie piu' severe: su silenzio/musica Whisper inventa
+    # frasi brevi assurde (clip reale: "A BAD GOOD?"). Parole forti
+    # in segmento sporco restano, le deboli cadono prima.
+    threshold = 0.32
     nsp = _num(no_speech_prob)
     if nsp is not None:
-        if nsp > 0.85:
-            threshold = max(threshold, 0.80)
-        elif nsp > 0.65:
-            threshold = max(threshold, 0.55)
+        if nsp > 0.75:
+            threshold = max(threshold, 0.85)
+        elif nsp > 0.55:
+            threshold = max(threshold, 0.62)
+        elif nsp > 0.40:
+            threshold = max(threshold, 0.45)
     comp = _num(compression_ratio)
     if comp is not None:
-        if comp > 2.4:
-            threshold = max(threshold, 0.75)
-        elif comp > 2.0:
-            threshold = max(threshold, 0.50)
+        if comp > 2.2:
+            threshold = max(threshold, 0.80)
+        elif comp > 1.9:
+            threshold = max(threshold, 0.55)
     alp = _num(avg_logprob)
     if alp is not None:
-        if alp < -1.1:
-            threshold = max(threshold, 0.70)
-        elif alp < -0.8:
-            threshold = max(threshold, 0.45)
+        if alp < -1.0:
+            threshold = max(threshold, 0.75)
+        elif alp < -0.7:
+            threshold = max(threshold, 0.50)
     return threshold
 
 
@@ -34592,11 +34888,12 @@ def transcribe_clip_words(wav_path: Path, start: float, end: float,
             words, info, mean_prob, word_probs = _run(
                 beam_size=1 if FAST_CPU else (2 if LOW_MEM else 5), vad_filter=True,
                 temperature=[0.0, 0.2, 0.4] if not LOW_MEM else 0.0,
-                vad_parameters={"threshold": 0.25,
-                                "min_speech_duration_ms": 100,
-                                "min_silence_duration_ms": 300,
-                                "speech_pad_ms": 400},
-                no_speech_threshold=0.45, log_prob_threshold=-1.6)
+                vad_parameters={"threshold": 0.35,
+                                "min_speech_duration_ms": 150,
+                                "min_silence_duration_ms": 350,
+                                "speech_pad_ms": 300},
+                no_speech_threshold=0.45, log_prob_threshold=-1.4,
+                compression_ratio_threshold=2.2)
         except Exception:
             if _past_deadline():
                 raise
@@ -34634,7 +34931,8 @@ def transcribe_clip_words(wav_path: Path, start: float, end: float,
                 words2, info2, mean2, probs2 = _run(
                     beam_size=1 if LOW_MEM else (3 if FAST_CPU else 5),
                     vad_filter=False,
-                    no_speech_threshold=0.35, log_prob_threshold=-1.8)
+                    no_speech_threshold=0.35, log_prob_threshold=-1.6,
+                    compression_ratio_threshold=2.2)
             except Exception:
                 words2, info2, mean2, probs2 = [], info, 0.0, []
             _keep2 = _hallucinated_keep_mask(words2, probs2)
@@ -34642,10 +34940,10 @@ def transcribe_clip_words(wav_path: Path, start: float, end: float,
             probs2 = [p for p, k in zip(probs2, _keep2) if k]
             mean2 = sum(probs2) / len(probs2) if probs2 else 0.0
             if not words:
-                if len(words2) >= 4 and mean2 >= 0.55:
+                if len(words2) >= 5 and mean2 >= 0.62:
                     words, info, mean_prob, word_probs = \
                         words2, info2, mean2, probs2
-            elif len(words2) > len(words) and mean2 >= 0.40:
+            elif len(words2) > len(words) and mean2 >= 0.48:
                 words, info, mean_prob, word_probs = \
                     words2, info2, mean2, probs2
         _keep = _hallucinated_keep_mask(words, word_probs)
@@ -35308,6 +35606,15 @@ def process_job(job: Job) -> None:
                 "Video con troppi fotogrammi al secondo: massimo 120 fps. "
                 "Esportalo a 60 fps e ricaricalo.")
         job.source_height = int(media.get("height") or 0)
+        # V157 avviso qualita' sorgente subito dopo la probe:
+        # visibile durante il lavoro e a clip pronte, mai blocco.
+        try:
+            job.quality_warning = _source_quality_warning(
+                source_size[0], source_size[1],
+                source.stat().st_size if source else 0,
+                float(media.get("duration") or 0))
+        except Exception:
+            job.quality_warning = ""
         duration = float(media["duration"] or 0)
         if duration <= 0 or not math.isfinite(duration):
             raise RuntimeError("Durata video non leggibile: il file potrebbe essere danneggiato. Prova un altro video.")
@@ -35620,6 +35927,26 @@ def process_job(job: Job) -> None:
             raise RuntimeError(
                 "Salvataggio del lavoro non riuscito: minuti e "
                 "video rimborsati, riprova tra poco.")
+        # V157 taglio visivo anti coda-morta sui candidati veri
+        # (momenti + backfill raggiungibili): finestre chiuse
+        # sulla reazione, score penalizzato dal tempo morto,
+        # momenti con >20% morto dietro le alternative vive.
+        # Budget decode limitato; errore/timeout = pipeline V156.
+        try:
+            _cand_n = _render_attempt_cap(allowed)
+            _flags = _visual_dead_flags(
+                source, all_moments[:_cand_n], rms,
+                video_index=video_index,
+                timeline_offset=float(
+                    media.get("timeline_offset") or 0.0),
+                budget_s=90.0 if LOW_MEM else 150.0)
+            if _flags:
+                all_moments = (_refine_moments_visual(
+                    all_moments[:_cand_n], _flags, duration)
+                    + all_moments[_cand_n:])
+                job.moments_found = len(all_moments)
+        except Exception:
+            pass
         moments = all_moments[:allowed]
         # V55 backfill: i momenti oltre cap sostituiscono clip
         # fallite, senza riservare clip extra sul piano.
@@ -36397,6 +36724,8 @@ def process_job(job: Job) -> None:
             done_msg += f" · {_credit_refund} crediti rimborsati"
         if _voice_note:
             done_msg += " · Nota: " + _voice_note
+        if job.quality_warning:
+            done_msg += " · " + job.quality_warning
         set_job(job, "done", 100, done_msg)
     except Exception as exc:  # il job deve riportare l'errore, non far cadere il server
         delivered = len(job.clips or [])
