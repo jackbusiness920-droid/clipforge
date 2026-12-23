@@ -367,7 +367,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v154-clip-30-45-secondi"
+VERSION = "v155-qualita-gameplay"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -20170,7 +20170,7 @@ def _schedule_deadline_label(job: "Job") -> str:
 # con prior debole, intervallo che si stringe coi campioni, tetto
 # alla variazione tra aggiornamenti. Senza campioni puliti niente
 # numero inventato: eta None = "stima tempo in aggiornamento".
-_ETA_PRIOR_PER_CLIP = 120.0  # V154 clip 30-45s su host gratuito
+_ETA_PRIOR_PER_CLIP = 135.0  # V155 clip 30-45s, encode qualita gameplay
 
 
 def _eta_median(values: list[float]) -> float:
@@ -31127,9 +31127,14 @@ def layout_filter(
 ) -> str:
     top_h = round(height * 0.315)
     bot_h = height - top_h
-    # V153 gameplay sempre lanczos: bicubic FAST_CPU (V149)
-    # ammorbidiva l'upscale 1,78-2,67x, costo misurato +3%.
-    sc = ":flags=lanczos"
+    # V155 gameplay lanczos+accurate_rnd+full_chroma_inp:
+    # benchmark sintetico 1080p->crop verticale 1,78x SSIM
+    # 0,95329 contro 0,95165 V154 veryfast (con encoder V155),
+    # spline 0,95314 e bicubic 0,95284 scartati. Niente CAS/
+    # deblock/hqdn3d sul gameplay: misurati peggiori (SSIM
+    # 0,943-0,948, file +30%, tempo +74%: CAS amplifica la
+    # grana di compressione, denoise impasta texture/HUD).
+    sc = ":flags=lanczos+accurate_rnd+full_chroma_inp"
     if layout == "split" and facecam and source_w and source_h \
             and source_w < source_h:
         # V55 sorgente verticale: niente split distruttivo, video
@@ -31569,7 +31574,9 @@ def layout_filter(
         base = (f"[0:v:{video_index}]" + ",".join(_pre)
                 + ",setsar=1[vin];"
                 + base.replace(f"[0:v:{video_index}]", "[vin]", 1))
-    sharp = "eq=contrast=1.01:saturation=1.02"
+    # V155 niente eq contrasto/saturazione: amplificava la
+    # grana di compressione gia' ingrandita dall'upscale.
+    sharp = "null"
     if subtitle_path:
         escaped = _escape_subtitle_path(subtitle_path)
         return f"{base};[base]{sharp},subtitles={escaped}[vout]"
@@ -32565,7 +32572,11 @@ def render_clip(
     # V54: split con facecam a CRF16 (misurato: +3% tempo, file
     # +17% su clip test; preset faster costava +40% tempo per un
     # guadagno visivo minimo su facecam sorgente piccola).
-    crf = "16" if effective_layout == "split" and facecam else "17"
+    # V155 CRF -1 (split 15, altri 16): il gameplay verticale
+    # e' un crop ingrandito 1,78x (1080p) / 2,67x (720p), ogni
+    # artefatto sorgente si vede doppio; bit in piu' servono
+    # a non aggiungere una seconda compressione visibile.
+    crf = "15" if effective_layout == "split" and facecam else "16"
     command += [
         "-c:v",
         "libx264",
@@ -32576,9 +32587,20 @@ def render_clip(
         # mordeva sul dettaglio gameplay (qualita' giu'
         # segnalata da Jack). Misurato: SSIM 0,99251->
         # 0,99525, CPU +10%, RSS ffmpeg 170->227MB.
-        "-x264-params", ("rc-lookahead=0:sync-lookahead=0:"
-                         "bframes=3:ref=1" if LOW_MEM else
-                         "rc-lookahead=0:sync-lookahead=0"),
+        # V155 rc-lookahead ripristinato (era 0: allocazione
+        # bit cieca, scene gameplay dettagliate/movimento
+        # ricevevano bit a caso = grana/blocchi). aq-mode=2
+        # protegge zone scure/dettaglio. Benchmark 6s 1080p
+        # crop->1080x1920 threads=2: V154 veryfast SSIM
+        # 0,95165/23,1s/12,05MB -> V155 0,95339/25,5s/12,62MB
+        # (+10% tempo render, +5% file, RSS ffmpeg 372MB su
+        # Railway 1GB). LOW_MEM lookahead 10/ref=2: RSS
+        # 245MB (lookahead 20 = 312MB, troppo su Render
+        # 512MB), SSIM 0,95278 contro 0,95179 V154 superfast.
+        "-x264-params", ("rc-lookahead=10:bframes=3:ref=2:"
+                         "aq-mode=2" if LOW_MEM else
+                         "rc-lookahead=20:bframes=3:ref=3:"
+                         "aq-mode=2"),
         "-threads",
         str(RENDER_THREADS),
         # V150: coda muxing piccola (default enorme = RAM su
@@ -32592,12 +32614,16 @@ def render_clip(
         # come 1080p su disco/banda dell'host gratuito.
         # V153: 1080p torna 20M/40M anche FAST_CPU (14M
         # V149 mordeva nelle scene dettagliate).
+        # V155 VBV alzato (1080p 24M/48M, 720p 14M/28M,
+        # FAST 10M/20M): col CRF15 il tetto 20M mordeva nei
+        # picchi gameplay e YouTube ricomprime comunque,
+        # partire con piu' bit veri = meno grana finale.
         "-maxrate", ("50M" if out_h >= 3840 else
-                     "8M" if out_h <= 1280 and FAST_CPU else
-                     "12M" if out_h <= 1280 else "20M"),
+                     "10M" if out_h <= 1280 and FAST_CPU else
+                     "14M" if out_h <= 1280 else "24M"),
         "-bufsize", ("100M" if out_h >= 3840 else
-                     "16M" if out_h <= 1280 and FAST_CPU else
-                     "24M" if out_h <= 1280 else "40M"),
+                     "20M" if out_h <= 1280 and FAST_CPU else
+                     "28M" if out_h <= 1280 else "48M"),
         "-profile:v", "high",
         "-pix_fmt", "yuv420p",
         "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -35618,7 +35644,7 @@ def process_job(job: Job) -> None:
           # clip 45s puo' pesare ~112MB+audio (tipico CRF
           # molto meno); 720p e 4K in proporzione.
           _per_clip = (260 if _is_4k_out else
-                       50 if _out_h <= 1280 else 115) * 1024 * 1024
+                       65 if _out_h <= 1280 else 140) * 1024 * 1024
           # V74 claim atomico nel ledger disco (chunk paralleli
           # inclusi): il solo controllo libero<needed era
           # check-then-write, i chunk in volo sfondavano il
@@ -36792,9 +36818,9 @@ def _reserve_floor_bytes(plan: str,
     per_clip = (260 if plan_4k and OUTPUT_4K != "0"
                 and (height >= 2160 or height == 0
                      or OUTPUT_4K == "1")
-                else 50 if int(PLANS.get(plan, PLANS["free"]).get(
+                else 65 if int(PLANS.get(plan, PLANS["free"]).get(
                     "output_h", 1920)) <= 1280
-                else 115) * 1024 * 1024
+                else 140) * 1024 * 1024
     return _render_disk_needed(plan, per_clip)
 
 
@@ -36842,9 +36868,9 @@ def _output_reserve_bytes(duration_seconds: Any, plan: str,
         per_clip = 200
     elif int(PLANS.get(plan, PLANS["free"]).get(
             "output_h", 1920)) <= 1280:
-        per_clip = 40  # V154 Free 720p clip 30-45s
+        per_clip = 45  # V155 Free 720p clip 30-45s CRF15/16
     else:
-        per_clip = 75  # V154 1080p clip 30-45s tipica
+        per_clip = 85  # V155 1080p clip 30-45s tipica CRF15
     raw = (24 + expected * per_clip) * 1024 * 1024
     try:
         total_disk = shutil.disk_usage(DATA_DIR).total
