@@ -367,7 +367,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v155-qualita-gameplay"
+VERSION = "v156-centratura-streamer"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -29726,7 +29726,7 @@ def choose_segment_facecam(
                     and not (cand is not None and math.hypot(
                         cand[0] - _ref[0], cand[1] - _ref[1])
                         <= max(0.08, _ref[2] * 0.9)):
-                return None, "global_absent_segment_blur"
+                return global_box, "global_absent_hold_global"  # V156 mai streamer sparito
         return global_box, reason
     if candidate is None or cand is None:
         # V115 cam spenta nel segmento (fullscreen/BRB): scan
@@ -31116,6 +31116,232 @@ def _webcam_enhance_chain(label: str, native_w: float,
             + sharp)
 
 
+# --- V156 centratura dinamica gameplay + hold streamer -------------
+# Clip reale Jack V155: personaggi tagliati ai bordi (crop statico
+# centrale) e streamer assente alcuni secondi (overlay sorgente
+# intermittente tra scene). Analisi leggera: ffmpeg estrae frame
+# grigi 320px a 2fps, numpy calcola centroide del movimento fuori
+# dall'overlay e correlazione della zona overlay col riferimento.
+# Niente OpenCV, memoria pochi MB: ok Railway 1GB e Render 512MB.
+
+def _smooth_game_track(samples, game_w, gx_default,
+                       hard_x0=0.0, hard_x1=0.0):
+    """Campioni (t, centro_azione, confidenza, taglio_scena) ->
+    keyframe (t, gx) smussati. Velocita' max 0,09 frazioni/s,
+    zona morta, fallback centro/gx_default se incerto, reset su
+    taglio scena. gx non interseca mai [hard_x0,hard_x1] (overlay)
+    se esiste un lato valido."""
+    gw = min(1.0, max(0.05, float(game_w)))
+    hi = max(0.0, 1.0 - gw)
+    def clamp_gx(gx):
+        gx = min(max(float(gx), 0.0), hi)
+        if hard_x1 > hard_x0 and gx < hard_x1 and gx + gw > hard_x0:
+            cands = [c for c in (hard_x0 - gw, hard_x1)
+                     if -1e-9 <= c <= hi + 1e-9]
+            if cands:
+                gx = min(cands, key=lambda c: abs(c - gx))
+                gx = min(max(gx, 0.0), hi)
+        return gx
+    cur = clamp_gx(gx_default)
+    out = []
+    prev_t = None
+    for sample in samples or []:
+        try:
+            t, center, conf = float(sample[0]), float(sample[1]), float(sample[2])
+            cut = bool(sample[3]) if len(sample) > 3 else False
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not (math.isfinite(t) and math.isfinite(center)
+                and math.isfinite(conf)) or t < 0:
+            continue
+        dt = 0.5 if prev_t is None else min(2.0, max(0.05, t - prev_t))
+        prev_t = t
+        if cut:
+            target = clamp_gx(gx_default)
+            cur = target  # taglio scena: reset immediato, niente scia
+        elif conf >= 0.35:
+            target = clamp_gx(min(max(center, 0.0), 1.0) - gw / 2)
+            if abs(target - cur) < 0.018:
+                target = cur  # zona morta anti-tremolio
+            step = (target - cur) * 0.65  # smoothing forte
+            max_step = 0.09 * dt
+            step = min(max(step, -max_step), max_step)
+            cur = clamp_gx(cur + step)
+        # incerto: hold ultima posizione valida
+        if not out or abs(cur - out[-1][1]) > 0.004 or cut:
+            out.append((round(t, 3), round(cur, 4)))
+    return out
+
+
+def _absent_intervals(samples, min_len=1.0):
+    """Campioni (t, presente) 2fps -> intervalli assenza >=min_len.
+    Buchi di rilevamento <1s riempiti: niente lampeggi."""
+    pts = []
+    for sample in samples or []:
+        try:
+            pts.append((float(sample[0]), bool(sample[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    pts.sort()
+    intervals = []
+    start = None
+    for t, present in pts:
+        if not present and start is None:
+            start = t
+        elif present and start is not None:
+            if t - start >= min_len:
+                intervals.append((round(start, 3), round(t, 3)))
+            start = None
+    if start is not None and pts and pts[-1][0] + 0.5 - start >= min_len:
+        intervals.append((round(start, 3), round(pts[-1][0] + 0.5, 3)))
+    return intervals
+
+
+def _track_expr(keyframes, default):
+    """Espressione ffmpeg (frazione gx) lineare a tratti in t."""
+    pts = [(float(t), float(v)) for t, v in (keyframes or [])
+           if math.isfinite(float(t)) and math.isfinite(float(v))]
+    if not pts:
+        return f"{float(default):.4f}"
+    if pts[0][0] > 0:
+        pts.insert(0, (0.0, pts[0][1]))
+    expr = f"{pts[-1][1]:.4f}"
+    for (t0, v0), (t1, v1) in reversed(list(zip(pts, pts[1:]))):
+        if t1 <= t0:
+            continue
+        seg = (f"({v0:.4f}+({v1 - v0:.4f})*"
+               f"min(1\\,max(0\\,(t-{t0:.3f})/{t1 - t0:.3f})))")
+        expr = f"if(lt(t\\,{t1:.3f})\\,{seg}\\,{expr})"
+    return expr
+
+
+def _analyze_clip_track(source, start, end, facecam,
+                        timeline_offset=0.0, deadline=None):
+    """(campioni_movimento, intervalli_assenza_streamer) o ([],[]).
+    Frame grigi 320x180 a 2fps via pipe ffmpeg: decode leggero,
+    niente file temporanei, timeout e cap frame."""
+    try:
+        import numpy as np
+        dur = float(end) - float(start)
+        if not (math.isfinite(dur) and 1.0 <= dur <= 600):
+            return [], []
+        w, h, fps = 320, 180, 2
+        n_max = int(dur * fps) + 2
+        cmd = ["ffmpeg", "-v", "error", "-nostats",
+               "-protocol_whitelist", "file,crypto,data",
+               "-format_whitelist", _FF_FORMATS,
+               "-ss", str(max(0.0, float(start) + float(timeline_offset or 0))),
+               "-i", str(source), "-t", str(dur),
+               "-vf", f"fps={fps},scale={w}:{h}:flags=bilinear,format=gray",
+               "-f", "rawvideo", "-"]
+        timeout = 60.0
+        if deadline is not None:
+            timeout = max(5.0, min(60.0, deadline - time.time()))
+        res = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        raw = res.stdout[:n_max * w * h]
+        n = len(raw) // (w * h)
+        if n < 4:
+            return [], []
+        frames = np.frombuffer(raw[:n * w * h], dtype=np.uint8)
+        frames = frames.reshape(n, h, w).astype(np.float32)
+        # Zona overlay da escludere dal movimento e da sorvegliare.
+        ov = (facecam or {}).get("overlay") or {}
+        face = (facecam or {}).get("face") or facecam or {}
+        try:
+            ox = float(ov.get("x", float(face["x"]) - 0.08))
+            oy = float(ov.get("y", float(face["y"]) - 0.04))
+            ow = float(ov.get("w", float(face["w"]) + 0.16))
+            oh = float(ov.get("h", float(face["h"]) + 0.10))
+        except (KeyError, TypeError, ValueError):
+            ox, oy, ow, oh = 0.0, 0.0, 0.0, 0.0
+        x0 = int(min(max(ox - 0.02, 0.0), 1.0) * w)
+        x1 = int(min(max(ox + ow + 0.02, 0.0), 1.0) * w)
+        y0 = int(min(max(oy - 0.02, 0.0), 1.0) * h)
+        y1 = int(min(max(oy + oh + 0.02, 0.0), 1.0) * h)
+        samples = []
+        cols = np.arange(w, dtype=np.float32)
+        for i in range(1, n):
+            diff = np.abs(frames[i] - frames[i - 1])
+            mean_diff = float(diff.mean())
+            cut = mean_diff > 34.0
+            mask = np.clip(diff - 22.0, 0.0, None)
+            if x1 > x0 and y1 > y0:
+                mask[y0:y1, x0:x1] = 0.0
+            mask[int(h * 0.90):, :] = 0.0  # sottotitoli gioco/HUD basso
+            col = mask.sum(axis=0)
+            total = float(col.sum())
+            center, conf = 0.5, 0.0
+            if total > 0:
+                center = float((col * cols).sum() / total) / w
+                near = float(col[max(0, int((center - 0.16) * w)):
+                                 min(w, int((center + 0.16) * w))].sum())
+                mass = total / (w * h * 7.0)
+                conf = min(1.0, mass) * (near / total)
+                if mass < 0.002:
+                    conf = 0.0  # quasi fermo: non inseguire rumore
+            samples.append((i / fps, center, round(conf, 3), cut))
+        # Presenza streamer: correlazione zona overlay col frame
+        # di riferimento (quello con piu' dettaglio statico nella
+        # zona). Overlay assente = zona diventa gameplay, la
+        # correlazione crolla anche se il volto e' di profilo.
+        absent = []
+        if x1 - x0 >= 24 and y1 - y0 >= 18:
+            zone = frames[:, y0:y1, x0:x1]
+            detail = np.abs(np.diff(zone, axis=2)).mean(axis=(1, 2))
+            ref_i = int(np.argmax(detail))
+            ref = zone[ref_i].ravel()
+            ref_c = ref - ref.mean()
+            ref_n = float(np.sqrt((ref_c ** 2).sum())) or 1.0
+            presence = []
+            for i in range(n):
+                z = zone[i].ravel()
+                z_c = z - z.mean()
+                z_n = float(np.sqrt((z_c ** 2).sum())) or 1.0
+                corr = float((z_c * ref_c).sum() / (z_n * ref_n))
+                presence.append((i / fps, corr >= 0.42))
+            # Riferimento valido solo se la maggioranza lo conferma:
+            # altrimenti la zona non e' un overlay stabile, niente hold.
+            if sum(1 for _t, ok in presence if ok) >= 0.45 * n:
+                absent = _absent_intervals(presence, min_len=1.0)
+        return samples, absent
+    except Exception:
+        return [], []
+
+
+
+def _card_overlay_chain(card_x, card_y, hold_intervals):
+    """Overlay card streamer. V156: negli intervalli in cui
+    l'overlay sorgente sparisce (scene senza facecam), sopra la
+    card live va un frame fermo dello streamer (primo frame
+    presente utile): mai buchi, mai card con gameplay dentro.
+    Transizione secca al confine scena, come il taglio sorgente."""
+    ivs = []
+    for iv in hold_intervals or []:
+        try:
+            a, b = float(iv[0]), float(iv[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if math.isfinite(a) and math.isfinite(b) and 0 <= a < b <= 3600:
+            ivs.append((a, b))
+    if not ivs:
+        return (f"[withshadow][cardv]overlay={card_x}:{card_y},"
+                "setsar=1[base]")
+    # Frame fermo: ultimo istante presente prima della prima
+    # assenza, o primo presente dopo se assente dall'inizio.
+    hold_t = max(0.0, ivs[0][0] - 0.6) if ivs[0][0] >= 0.7 \
+        else min(ivs[0][1] + 0.3, ivs[0][1] + 1.0)
+    enable = "+".join(f"between(t\\,{a:.3f}\\,{b:.3f})"
+                      for a, b in ivs[:12])
+    return (
+        "[cardv]split=2[cardlive][cardholdsrc];"
+        f"[cardholdsrc]trim=start={hold_t:.3f}:end={hold_t + 0.05:.3f},"
+        "setpts=PTS-STARTPTS,loop=loop=-1:size=1,"
+        "setpts=N/FRAME_RATE/TB[cardhold];"
+        f"[withshadow][cardlive]overlay={card_x}:{card_y}[withcard];"
+        f"[withcard][cardhold]overlay={card_x}:{card_y}:"
+        f"enable='{enable}',setsar=1[base]")
+
+
 def layout_filter(
     layout: str, subtitle_path: Path | None, facecam: dict[str, Any] | None = None,
     width: int = 1080, height: int = 1920,
@@ -31123,7 +31349,8 @@ def layout_filter(
     video_index: int = 0, field_order: str = "",
     color_transfer: str = "", color_primaries: str = "",
     color_space: str = "", rotation: float = 0,
-    color_range: str = "",
+    color_range: str = "", game_track=None,
+    face_hold_intervals=None,
 ) -> str:
     top_h = round(height * 0.315)
     bot_h = height - top_h
@@ -31160,12 +31387,12 @@ def layout_filter(
         top_aspect = 1.42  # V143 crop testa/spalle stretto: meno stanza, volto grande
         overlay = facecam.get("overlay") or {}
         has_overlay = bool(overlay.get("w") and overlay.get("h"))
-        crop_h = max(face_h * 2.30, 0.18)
+        crop_h = max(face_h * 2.05, 0.16)
         if has_overlay:
             # Overlay intero come base, senza superare di molto la
             # sua altezza: sotto ci sarebbe gameplay, non ambiente.
-            crop_h = max(crop_h, float(overlay["h"]) * 0.90)
-            crop_h = min(crop_h, float(overlay["h"]) * 1.05)
+            crop_h = max(crop_h, float(overlay["h"]) * 0.80)
+            crop_h = min(crop_h, float(overlay["h"]) * 0.88)  # V156: sotto c'e' la chat
         crop_h = min(0.36, crop_h)
         crop_w = crop_h * top_aspect / src_aspect
         # Audit duo: face e' l'unione dei due volti, il moltiplicatore
@@ -31222,9 +31449,9 @@ def layout_filter(
             # card e la reazione si legge, senza uscire
             # dall'overlay (niente gameplay nel pannello).
             _ow = float(overlay["w"]); _oh = float(overlay["h"])
-            crop_h = min(_oh, max(face_h * 2.30, _oh * 0.90))
+            crop_h = min(_oh * 0.88, max(face_h * 2.05, _oh * 0.78))  # V156 niente chat
             crop_w = min(_ow, crop_h * top_aspect / src_aspect)
-            crop_w = max(crop_w, min(_ow, face_w * 2.15))
+            crop_w = max(crop_w, min(_ow, face_w * 2.45))
             crop_h = min(_oh, max(
                 crop_h, crop_w * src_aspect / top_aspect))
             tx = min(max(fcx - crop_w / 2, float(overlay["x"])),
@@ -31440,9 +31667,15 @@ def layout_filter(
               "if(gt(X,W-{r})*gt(Y,H-{r}),"
               "if(lte(hypot(X-(W-{r}),Y-(H-{r})),{r}),255,0),255))))"
           ).format(r=_radius)
+          _gx_expr = f"{gx:.4f}"
+          if game_track:
+              _keys = _smooth_game_track(game_track, game_w, gx,
+                                         _hard_x0, _hard_x1)
+              if _keys:
+                  _gx_expr = _track_expr(_keys, gx)
           base = (
             f"[0:v:{video_index}]split=2[top][bottom];"
-            f"[bottom]crop=w=iw*{game_w:.4f}:h=ih*{game_h:.4f}:x=iw*{gx:.4f}:y=ih*{gy:.4f},"
+            f"[bottom]crop=w=iw*{game_w:.4f}:h=ih*{game_h:.4f}:x='iw*({_gx_expr})':y=ih*{gy:.4f},"
             f"scale={width}:{height}:force_original_aspect_ratio=increase{sc},crop={width}:{height}[gamev];"
             f"[top]crop=w=iw*{crop_w:.4f}:h=ih*{crop_h:.4f}:x=iw*{tx:.4f}:y=ih*{ty:.4f}[topcrop];" +
             _webcam_enhance_chain(
@@ -31460,7 +31693,7 @@ def layout_filter(
             "boxblur=14:3,loop=loop=-1:size=1,"
             "setpts=N/FRAME_RATE/TB[cardshadow];"
             f"[gamev][cardshadow]overlay={_card_x + 7}:{_card_y + 10}[withshadow];"
-            f"[withshadow][cardv]overlay={_card_x}:{_card_y},setsar=1[base]"
+            + _card_overlay_chain(_card_x, _card_y, face_hold_intervals)
           )
         # V135 scena mista: tratti facecam piena commutati
         # sopra lo split normale con una sola card grande.
@@ -32513,6 +32746,11 @@ def render_clip(
                   f"afade=t=out:st={_fade_out:.2f}:d=0.25,"
                   "alimiter=limit=0.95:level=false[aout]")
 
+    _game_track, _face_hold = [], []
+    if effective_layout == "split" and facecam:
+        _game_track, _face_hold = _analyze_clip_track(
+            source, _m_start, _m_end, facecam,
+            timeline_offset=_tl_off, deadline=deadline)
     _filter_cache: dict[tuple[bool, bool, float, bool], str] = {}
 
     def _filter_for(_subs: bool, _hdr: bool,
@@ -32529,6 +32767,8 @@ def render_clip(
             _lay = layout_filter(
                 effective_layout, ass_path if _subs else None,
                 facecam, out_w, out_h, *src_size,
+                game_track=_game_track,
+                face_hold_intervals=_face_hold,
                 source_sar=source_sar, video_index=video_index,
                 field_order=field_order,
                 color_transfer=color_transfer if _hdr else "",
@@ -34280,7 +34520,7 @@ def transcribe_clip_words(wav_path: Path, start: float, end: float,
                 segments, _info = model.transcribe(
                     audio[_wa:_wb], language=language,
                     word_timestamps=True,
-                    condition_on_previous_text=False, **kw)
+                    condition_on_previous_text=not LOW_MEM, **kw)  # V156 contesto fuori bassa mem
                 _before = len(out)
                 for segment in segments:
                     if _past_deadline():
@@ -34350,7 +34590,8 @@ def transcribe_clip_words(wav_path: Path, start: float, end: float,
         # parlato/reazione), beam 2.
         try:
             words, info, mean_prob, word_probs = _run(
-                beam_size=1 if FAST_CPU else 2, vad_filter=True,
+                beam_size=1 if FAST_CPU else (2 if LOW_MEM else 5), vad_filter=True,
+                temperature=[0.0, 0.2, 0.4] if not LOW_MEM else 0.0,
                 vad_parameters={"threshold": 0.25,
                                 "min_speech_duration_ms": 100,
                                 "min_silence_duration_ms": 300,
