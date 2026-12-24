@@ -367,7 +367,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v158-anteprime"
+VERSION = "v159-clip-fallite"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -31165,6 +31165,22 @@ def _render_attempt_cap(target_clips: int) -> int:
     return target + min(8, target)
 
 
+def _per_clip_reserve(base_bytes: int, clips: list) -> int:
+    """V159 riserva disco adattiva: dopo le prime clip la stima
+    segue la dimensione vera osservata (sorgente 640x360: clip
+    da pochi MB, riserva fissa 140MB fermava il job a meta'
+    con disco quasi pieno di vecchi progetti). Mai sotto 40MB,
+    mai sopra la base teorica."""
+    base = max(1, int(base_bytes))
+    sizes = [int(c.get("size_bytes") or 0) for c in (clips or [])
+             if isinstance(c, dict)]
+    sizes = [x for x in sizes if x > 0]
+    if len(sizes) < 2:
+        return base
+    observed = int(max(sizes) * 1.6) + 8 * 1024 * 1024
+    return max(40 * 1024 * 1024, min(base, observed))
+
+
 def _ffmpeg_timeout(clip_len: float,
                     deadline: float | None = None,
                     now: float | None = None) -> int:
@@ -36116,6 +36132,7 @@ def process_job(job: Job) -> None:
         attempt = 0
         _consecutive_failures = 0
         _disk_stop = False
+        _fail_reasons: dict[str, int] = {}
         _renderable_cache: dict[int, tuple] = {}
         _malloc_trim()  # V150: arene facecam/analisi rese prima
         # V153 ETA: campioni puliti per clip + batch a parte.
@@ -36215,8 +36232,9 @@ def process_job(job: Job) -> None:
           # V154 riserva per clip 30-45s: 1080p maxrate 20M,
           # clip 45s puo' pesare ~112MB+audio (tipico CRF
           # molto meno); 720p e 4K in proporzione.
-          _per_clip = (260 if _is_4k_out else
-                       65 if _out_h <= 1280 else 140) * 1024 * 1024
+          _per_clip = _per_clip_reserve(
+              (260 if _is_4k_out else
+               65 if _out_h <= 1280 else 140) * 1024 * 1024, clips)
           # V74 claim atomico nel ledger disco (chunk paralleli
           # inclusi): il solo controllo libero<needed era
           # check-then-write, i chunk in volo sfondavano il
@@ -36227,7 +36245,14 @@ def process_job(job: Job) -> None:
               _render_disk_needed(
                   _floor_plan, _per_clip) - _per_clip,
               for_plan=_floor_plan)
-          if not _disk_reserve_claim(_per_clip, _render_floor):
+          _claimed = _disk_reserve_claim(_per_clip, _render_floor)
+          if not _claimed:
+              # V159 prima di fermarsi: libera davvero disco
+              # (vecchi progetti finiti) e riprova una volta.
+              cleanup_disk(need_bytes=_per_clip + _render_floor)
+              _claimed = _disk_reserve_claim(
+                  _per_clip, _render_floor)
+          if not _claimed:
               # V72 floor per piano anche in render: stop e
               # rimborso clip mancanti esistente, mai riserva
               # paganti consumata da un job Free/Creator.
@@ -36648,6 +36673,8 @@ def process_job(job: Job) -> None:
                 pass
             failed_clips += 1
             _consecutive_failures += 1
+            _fr = type(clip_exc).__name__
+            _fail_reasons[_fr] = _fail_reasons.get(_fr, 0) + 1
             print(f"[job {job.id}] clip {index} fallita: {clip_exc}", flush=True)
             if _consecutive_failures >= 5:
                 print(f"[job {job.id}] stop render: 5 fallimenti "
@@ -36712,7 +36739,10 @@ def process_job(job: Job) -> None:
         with JOBS_LOCK:
             job.clips = clips
         done_msg = "Clip pronte"
-        if failed_clips:
+        if failed_clips and _disk_stop:
+            done_msg = ("Clip pronte · spazio sul server finito: "
+                        f"{failed_clips} clip non create e rimborsate")
+        elif failed_clips:
             # V63: mai dire "rimborsate" se il rimborso e' fallito.
             done_msg = (f"Clip pronte · {failed_clips} clip non riuscite "
                         + ("sono state rimborsate"
