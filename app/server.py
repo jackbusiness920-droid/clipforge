@@ -367,7 +367,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v157-momenti-taglio"
+VERSION = "v158-anteprime"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -17321,7 +17321,11 @@ SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 # Prima qualsiasi nome sicuro era servito, inclusi cookies.txt (cookie
 # YouTube del proprietario copiati nel workdir), job.json e source.*:
 # chi creava un job conosceva l'id e poteva scaricarli.
-CLIP_FILE_RE = re.compile(r"^clip-\d+-score-\d+\.mp4$|^clip-\d+-poster\.jpg$")
+# V158: V157 poteva scrivere score decimale nel nome file
+# (clip-1-score-87.43.mp4): whitelist/firme lo rifiutavano e
+# anteprime/poster davano 404 neri. Accetta anche quel formato
+# cosi' le clip V157 gia' create tornano riproducibili.
+CLIP_FILE_RE = re.compile(r"^clip-\d+-score-\d+(?:\.\d+)?\.mp4$|^clip-\d+-poster\.jpg$")
 
 
 def _delivered_file_names(clips: Any) -> set[str]:
@@ -36236,7 +36240,13 @@ def process_job(job: Job) -> None:
                           if attempt - 1 < len(segment_facecams)
                           else facecam)
           try:
-            filename = f"clip-{index}-score-{moment['score']}.mp4"
+            # V158: score nel nome file sempre intero (mai 87.43).
+            try:
+                _score_name = max(0, min(100, int(round(
+                    float(moment.get("score") or 0)))))
+            except (TypeError, ValueError, OverflowError):
+                _score_name = 0
+            filename = f"clip-{index}-score-{_score_name}.mp4"
             out_path = workdir / filename
             if attempt in _renderable_cache:
                 _renderable, _seek_gap = _renderable_cache[attempt]
