@@ -367,7 +367,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v159-clip-fallite"
+VERSION = "v160-sottotitoli-veloci"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -18975,7 +18975,7 @@ INDEX_HTML = (
     "st(\"✅ Fatto: \"+j.clips.length+\" clip pronte\"+(j.message&&j.message!==\"Clip pronte\"?\" · \"+j.message:\"\")+(j.locked_clips&&String(j.message||\"\").indexOf(\"oltre il limite\")<0?\" · 🔒 altre \"+j.locked_clips+\" clip trovate oltre il limite del piano: con un piano superiore le ottieni ricaricando il video\":\"\")+\". Le trovi anche in Progetti precedenti.\",\"ok\");\n"
     "if(window.loadMyJobs)loadMyJobs();window.__cfScroll($(\"results-head\"));return}\n"
     "if(j.status===\"error\"){stopPolling();finishBtn();st(\"❌ \"+(j.error||j.message),\"err\");return}\n"
-    "st(\"\"+j.message+(j.quality_warning?\"\\n⚠️ \"+j.quality_warning:\"\")+\" · \"+j.progress+\"% · tempo trascorso \"+fmt(el)+(j.eta_seconds?((j.eta_low_seconds&&j.eta_high_seconds&&j.eta_high_seconds-j.eta_low_seconds>=180)?(\" · circa \"+Math.max(1,Math.round(j.eta_low_seconds/60))+\"–\"+Math.max(2,Math.round(j.eta_high_seconds/60))+\" min rimasti\"):(\" · circa \"+fmt(j.eta_seconds)+\" rimasti\")):\" · stima tempo in aggiornamento\")+\"\\nPuoi lasciare la pagina aperta: le clip pronte compaiono qui sotto e puoi scaricarle subito.\")}\n"
+    "st(\"\"+j.message+\" · \"+j.progress+\"% · tempo trascorso \"+fmt(el)+(j.eta_seconds?((j.eta_low_seconds&&j.eta_high_seconds&&j.eta_high_seconds-j.eta_low_seconds>=180)?(\" · circa \"+Math.max(1,Math.round(j.eta_low_seconds/60))+\"–\"+Math.max(2,Math.round(j.eta_high_seconds/60))+\" min rimasti\"):(\" · circa \"+fmt(j.eta_seconds)+\" rimasti\")):\" · stima tempo in aggiornamento\")+\"\\nPuoi lasciare la pagina aperta: le clip pronte compaiono qui sotto e puoi scaricarle subito.\")}\n"
     "catch(e){if(!alive())return;pollFails++;if(pollFails>=40){stopPolling();finishBtn();st(\"Connessione persa da troppo tempo. Ricarica la pagina e controlla Progetti precedenti: se il server si è riavviato, il lavoro potrebbe essere andato perso e va ricaricato il video.\",\"err\");return}st(\"Connessione momentaneamente persa. Riprovo automaticamente… (\"+pollFails+\"/40)\")}finally{if(window.__cfPollBusyGen===gen)window.__cfPollBusyGen=0}}\n"
     "function startPolling(id,createdAt){stopPolling();const gen=pollGen;currentJob=id;started=createdAt||Date.now();pollFails=0;\n"
     "timer=setInterval(()=>poll(id,gen),3000);poll(id,gen)}\n"
@@ -34906,7 +34906,7 @@ def transcribe_clip_words(wav_path: Path, start: float, end: float,
         # parlato/reazione), beam 2.
         try:
             words, info, mean_prob, word_probs = _run(
-                beam_size=1 if FAST_CPU else (2 if LOW_MEM else 5), vad_filter=True,
+                beam_size=1 if (FAST_CPU or LOW_MEM) else 5, vad_filter=True,
                 temperature=[0.0, 0.2, 0.4] if not LOW_MEM else 0.0,
                 vad_parameters={"threshold": 0.35,
                                 "min_speech_duration_ms": 150,
@@ -34943,7 +34943,7 @@ def transcribe_clip_words(wav_path: Path, start: float, end: float,
         # VAD (soglia permissiva 0,25 dopo gain) trova ZERO
         # parole; rescue conservato, beam 1, se qualche parola
         # vera c'e' gia' ma sono troppo poche.
-        if len(words) < (max(4, (end - start) * 0.25) if FAST_CPU else max(4, (end - start) * 0.45)) \
+        if len(words) < (max(4, (end - start) * 0.25) if FAST_CPU else max(3, (end - start) * (0.15 if LOW_MEM else 0.45))) \
                 and (mean_prob >= 0.35 or not words) \
                 and not (LOW_MEM and not words) \
                 and not _past_deadline():
@@ -35092,7 +35092,7 @@ def _transcribe_batch_worker(req_path: str, resp_path: str) -> int:
 # tiny forzato + niente passata senza VAD su zero parole
 # tiene il picco totale sotto il target 380-400MB (NOTA-V152).
 WHISPER_BATCH_CHILD_ITEMS = _env_int(
-    "WHISPER_BATCH_CHILD_ITEMS", 4 if LOW_MEM else 1000, 1, 1000)
+    "WHISPER_BATCH_CHILD_ITEMS", (8 if MEM_LIMIT_MB >= 900 else 4) if LOW_MEM else 1000, 1, 1000)
 
 
 def _transcribe_batch_subprocess(
@@ -35176,10 +35176,11 @@ def _transcribe_batch_subprocess(
             except OSError:
                 break
             env = dict(os.environ)
-            env.update({"WHISPER_THREADS": "1",
-                        "OMP_NUM_THREADS": "1",
-                        "OPENBLAS_NUM_THREADS": "1",
-                        "MKL_NUM_THREADS": "1",
+            _wt = "2" if (MEM_LIMIT_MB >= 900 or CPU_BUDGET >= 1.75) else "1"
+            env.update({"WHISPER_THREADS": _wt,
+                        "OMP_NUM_THREADS": _wt,
+                        "OPENBLAS_NUM_THREADS": _wt,
+                        "MKL_NUM_THREADS": _wt,
                         "MALLOC_ARENA_MAX": "1",
                         # V152: arene glibc rese prima, picco
                         # figlio piu' basso tra una clip e l'altra.
@@ -35629,12 +35630,15 @@ def process_job(job: Job) -> None:
         # V157 avviso qualita' sorgente subito dopo la probe:
         # visibile durante il lavoro e a clip pronte, mai blocco.
         try:
-            job.quality_warning = _source_quality_warning(
+            _qw = _source_quality_warning(
                 source_size[0], source_size[1],
                 source.stat().st_size if source else 0,
                 float(media.get("duration") or 0))
+            if _qw:
+                print("[qualita sorgente]", _qw, flush=True)
         except Exception:
-            job.quality_warning = ""
+            pass
+        job.quality_warning = ""  # V160: mai visibile all'utente
         duration = float(media["duration"] or 0)
         if duration <= 0 or not math.isfinite(duration):
             raise RuntimeError("Durata video non leggibile: il file potrebbe essere danneggiato. Prova un altro video.")
@@ -36324,7 +36328,7 @@ def process_job(job: Job) -> None:
                     # dei render, RAM resa). Trascrive le clip che
                     # servono per arrivare al target, non tutto il
                     # backfill: se servira', un secondo batch.
-                    _need = max(1, target_clips - len(clips))
+                    _need = min(4, max(1, target_clips - len(clips)))  # V160 gruppi: clip pronte prima
                     _items = []
                     for _off in range(_need):
                         _ai = attempt + _off
@@ -36367,12 +36371,16 @@ def process_job(job: Job) -> None:
                             persist=False)
 
                     def _batch_progress(done_n, total_n, _elapsed):
+                        _frac = (len(clips) + (done_n / max(1, total_n)) * min(4, max(1, target_clips - len(clips)))) / max(1, target_clips)
+                        _eta = ""
+                        if done_n > 0 and done_n < total_n and _elapsed > 5:
+                            _left = _elapsed / done_n * (total_n - done_n)
+                            _eta = f" · circa {max(1, round(_left/60))} min per questi sottotitoli"
                         set_job(
                             job, "rendering",
-                            65 + int(30 * (index - 1)
-                                     / max(1, target_clips)),
+                            min(94, 65 + int(30 * _frac)),
                             "Ascolto la voce e scrivo i "
-                            f"sottotitoli ({done_n}/{total_n} clip)",
+                            f"sottotitoli ({done_n}/{total_n} clip){_eta}",
                             persist=False)
 
                     _batch_t0 = time.time()  # V153 batch a parte
@@ -36404,6 +36412,10 @@ def process_job(job: Job) -> None:
                                 "errore server sottotitoli", False))
                     if _sub_fallback_clip:
                         job.sub_fallback = True
+                    set_job(job, "rendering",
+                            min(94, 65 + int(30 * len(clips) / max(1, target_clips))),
+                            f"Clip {index} di {target_clips}: creo il video",
+                            persist=False)
                 else:
                     set_job(job, "rendering",
                             65 + int(30 * (index - 1)
@@ -36764,8 +36776,7 @@ def process_job(job: Job) -> None:
             done_msg += f" · {_credit_refund} crediti rimborsati"
         if _voice_note:
             done_msg += " · Nota: " + _voice_note
-        if job.quality_warning:
-            done_msg += " · " + job.quality_warning
+        # V160: avviso sorgente bassa solo nei log, mai in UI
         set_job(job, "done", 100, done_msg)
     except Exception as exc:  # il job deve riportare l'errore, non far cadere il server
         delivered = len(job.clips or [])
