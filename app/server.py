@@ -385,7 +385,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v162-clip-sicure"
+VERSION = "v163-veloce-vera"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -30677,6 +30677,18 @@ def output_size(source: Path, allow_4k: bool = False,
     """V151: Free 720x1280, Creator/Pro 1080x1920 reali.
     2160x3840 solo piano Pro/proprietario e sorgente >=2160p
     (OUTPUT_4K=auto) o OUTPUT_4K=1. Mai upscale finto."""
+    # V163 sorgente bassa (<720 lato corto, es. 640x360):
+    # output 720x1280 onesto. Upscale finto a 1080x1920
+    # costava 2,25x pixel encode/filtri senza dettaglio vero
+    # (Jack 25/12: clip 1 ferma 1695s su Railway).
+    _sw, _sh = source_size or (0, 0)
+    if not (_sw and _sh):
+        try:
+            _sw, _sh = probe_video_size(source)
+        except Exception:
+            _sw, _sh = 0, 0
+    if _sw and _sh and min(_sw, _sh) < 720:
+        return 720, 1280
     if output_h and int(output_h) <= 1280:
         return 720, 1280
     if not allow_4k:
@@ -31386,7 +31398,8 @@ def _streamer_overlay_geometry(native_w, native_h, display_native_w,
 def _webcam_enhance_chain(label: str, native_w: float,
                           native_h: float, card_w: int,
                           card_h: int,
-                          fullcam: bool = False) -> str:
+                          fullcam: bool = False,
+                          fast: bool = False) -> str:
     """V137 webcam davvero piu' nitida senza inventare pixel.
 
     A/B su frame reali Jack: hqdn3d forte V135 impastava
@@ -31399,6 +31412,13 @@ def _webcam_enhance_chain(label: str, native_w: float,
     native_w = max(1.0, float(native_w or 1.0))
     native_h = max(1.0, float(native_h or 1.0))
     upscale = max(card_w / native_w, card_h / native_h)
+    if fast:
+        # V163 sorgente bassa: un solo scale bicubic + micro
+        # unsharp. Via deblock/hqdn3d/eq/CAS/doppio lanczos:
+        # su crop 360p non creano dettaglio, costano CPU a
+        # ogni frame. Card stessa % schermo (output 720).
+        return (f"[{label}]scale={card_w}:{card_h}"
+                ":flags=bicubic,unsharp=3:3:0.18:3:3:0.0")
     if fullcam and upscale <= 1.8:
         return (f"[{label}]hqdn3d=0.7:0.7:1.0:1.0,"
                 f"scale={card_w}:{card_h}:flags=lanczos+accurate_rnd,"
@@ -32016,28 +32036,48 @@ def layout_filter(
                                          _hard_x0, _hard_x1)
               if _keys:
                   _gx_expr = _track_expr(_keys, gx)
-          base = (
-            f"[0:v:{video_index}]split=2[top][bottom];"
-            f"[bottom]crop=w=iw*{game_w:.4f}:h=ih*{game_h:.4f}:x='iw*({_gx_expr})':y=ih*{gy:.4f},"
-            f"scale={width}:{height}:force_original_aspect_ratio=increase{sc},crop={width}:{height}[gamev];"
-            f"[top]crop=w=iw*{crop_w:.4f}:h=ih*{crop_h:.4f}:x=iw*{tx:.4f}:y=ih*{ty:.4f}[topcrop];" +
-            _webcam_enhance_chain(
-                "topcrop", native_w, native_h, card_w, card_h)
-            + ",pad=iw+6:ih+6:3:3:color=0x141414,format=rgba,"
-              "split=3[cardmain][cardmasksrc][cardshadowsrc];"
-            # V143: trim PRIMA di geq, altrimenti la maschera
-            # viene ricalcolata a ogni frame (render lentissimo).
-            "[cardmasksrc]format=gray,trim=end_frame=1,"
-            f"geq=lum='{_mask_expr}',"
-            "loop=loop=-1:size=1,setpts=N/FRAME_RATE/TB[cardmask];"
-            "[cardmain][cardmask]alphamerge[cardv];"
-            "[cardshadowsrc]format=rgba,trim=end_frame=1,"
-            "colorchannelmixer=rr=0:gg=0:bb=0:aa=0.45,"
-            "boxblur=14:3,loop=loop=-1:size=1,"
-            "setpts=N/FRAME_RATE/TB[cardshadow];"
-            f"[gamev][cardshadow]overlay={_card_x + 7}:{_card_y + 10}[withshadow];"
-            + _card_overlay_chain(_card_x, _card_y, face_hold_intervals)
-          )
+          if fast_scale:
+                # V163 card semplice sorgente bassa: bordo +
+                # un overlay. Via split=3, maschera geq/loop,
+                # alphamerge, ombra boxblur e secondo overlay
+                # RGBA a tutto frame: streamer stessa grandezza
+                # relativa, angoli squadrati invece di tondi.
+                base = (
+                f"[0:v:{video_index}]split=2[top][bottom];"
+                f"[bottom]crop=w=iw*{game_w:.4f}:h=ih*{game_h:.4f}:x='iw*({_gx_expr})':y=ih*{gy:.4f},"
+                f"scale={width}:{height}:force_original_aspect_ratio=increase{sc},crop={width}:{height}[gamev];"
+                f"[top]crop=w=iw*{crop_w:.4f}:h=ih*{crop_h:.4f}:x=iw*{tx:.4f}:y=ih*{ty:.4f}[topcrop];" +
+                _webcam_enhance_chain(
+                    "topcrop", native_w, native_h, card_w, card_h,
+                    fast=True)
+                + ",pad=iw+6:ih+6:3:3:color=0x141414[cardv];"
+                + _card_overlay_chain(_card_x, _card_y,
+                                      face_hold_intervals).replace(
+                                          "[withshadow]", "[gamev]", 1)
+                )
+          else:
+              base = (
+                f"[0:v:{video_index}]split=2[top][bottom];"
+                f"[bottom]crop=w=iw*{game_w:.4f}:h=ih*{game_h:.4f}:x='iw*({_gx_expr})':y=ih*{gy:.4f},"
+                f"scale={width}:{height}:force_original_aspect_ratio=increase{sc},crop={width}:{height}[gamev];"
+                f"[top]crop=w=iw*{crop_w:.4f}:h=ih*{crop_h:.4f}:x=iw*{tx:.4f}:y=ih*{ty:.4f}[topcrop];" +
+                _webcam_enhance_chain(
+                    "topcrop", native_w, native_h, card_w, card_h)
+                + ",pad=iw+6:ih+6:3:3:color=0x141414,format=rgba,"
+                  "split=3[cardmain][cardmasksrc][cardshadowsrc];"
+                # V143: trim PRIMA di geq, altrimenti la maschera
+                # viene ricalcolata a ogni frame (render lentissimo).
+                "[cardmasksrc]format=gray,trim=end_frame=1,"
+                f"geq=lum='{_mask_expr}',"
+                "loop=loop=-1:size=1,setpts=N/FRAME_RATE/TB[cardmask];"
+                "[cardmain][cardmask]alphamerge[cardv];"
+                "[cardshadowsrc]format=rgba,trim=end_frame=1,"
+                "colorchannelmixer=rr=0:gg=0:bb=0:aa=0.45,"
+                "boxblur=14:3,loop=loop=-1:size=1,"
+                "setpts=N/FRAME_RATE/TB[cardshadow];"
+                f"[gamev][cardshadow]overlay={_card_x + 7}:{_card_y + 10}[withshadow];"
+                + _card_overlay_chain(_card_x, _card_y, face_hold_intervals)
+              )
         # V135 scena mista: tratti facecam piena commutati
         # sopra lo split normale con una sola card grande.
         # Fuori dagli intervalli torna streamer sopra e
@@ -33214,9 +33254,13 @@ def render_clip(
     #   percepita intatta, meno CPU/RAM.
     _src_short = min(src_size) if src_size and min(src_size) > 0 else 1080
     if _src_short < 720:
-        crf, _preset = "19", "superfast"
-        _x264 = "rc-lookahead=0:bframes=2:ref=1:aq-mode=1"
-        _maxrate, _bufsize = ("8M", "16M") if out_h <= 1280 else ("12M", "24M")
+        # V163 profilo basso radicale: output 720 (vedi
+        # output_size), ultrafast CRF20, tetto 6M: da 0,6Mbps
+        # sorgente 6M conserva tutto il dettaglio vero senza
+        # file da decine di MB. Benchmark in NOTA-V163.
+        crf, _preset = "20", "ultrafast"
+        _x264 = "rc-lookahead=0:bframes=1:ref=1:aq-mode=0"
+        _maxrate, _bufsize = ("6M", "12M") if out_h <= 1280 else ("12M", "24M")
     elif _src_short < 1080:
         crf, _preset = "17", "superfast"
         _x264 = "rc-lookahead=5:bframes=3:ref=2:aq-mode=2"
@@ -33301,13 +33345,18 @@ def render_clip(
                                    _copyts, _fast_scale)
         _mem = _memory_mb or RENDER_MEMORY_MB
         _tout = _timeout_s or _ffmpeg_timeout(_clip_len, deadline)
+        if _timeout_s is None and _src_short < 720:
+            # V163: timeout primario basso 6x clip (150..360s).
+            # Prima catena 304+304+760s = 1695s percepiti.
+            _tout = min(_tout, int(max(150, min(360,
+                                                _clip_len * 6))))
         # V64 timeout adattivo 20x clip 300..1800s; V72 cappato
         # alla deadline residua del job.
         _res = run(_cmd, timeout=_tout, memory_mb=_mem)
         # V161 timeout clip: UNA riprova leggera (ultrafast
         # CRF20, lookahead 0) invece di perdere la clip o
         # aspettare altri minuti. Mai su disco pieno/deadline.
-        if _res.returncode == 124 and (
+        if _res.returncode == 124 and _preset != "ultrafast" and (
                 deadline is None or time.time() < deadline - 30):
             print("[render] timeout clip, riprova leggera", flush=True)
             _cmd_light = list(_cmd)
@@ -33433,6 +33482,10 @@ def render_clip(
                 "read-only file system"))
             _safe_timeout = int(max(300, min(
                 1800, _clip_len * 20)))
+            if _src_short < 720:
+                # V163 sicuro basso cappato 300s: percorso
+                # lento dopo timeout non deve rubare il job.
+                _safe_timeout = min(_safe_timeout, 300)
             if deadline is not None:
                 _safe_timeout = max(1, min(
                     _safe_timeout,
@@ -33454,24 +33507,35 @@ def render_clip(
                                 "-filter_complex_threads") \
                             and _i + 1 < len(_cmd_safe):
                         _cmd_safe[_i + 1] = "1"
-                _safe_vals = {
-                    "-preset": ("superfast" if FAST_CPU
-                                else "veryfast"),
-                    "-crf": ("15" if effective_layout == "split"
-                             and facecam else "16"),
-                    "-x264-params": (
-                        "rc-lookahead=10:bframes=3:ref=2:"
-                        "aq-mode=2" if LOW_MEM else
-                        "rc-lookahead=20:bframes=3:ref=3:"
-                        "aq-mode=2"),
-                    "-maxrate": ("50M" if out_h >= 3840 else
-                                 "14M" if out_h <= 1280
-                                 else "24M"),
-                    "-bufsize": ("100M" if out_h >= 3840 else
-                                 "28M" if out_h <= 1280
-                                 else "48M"),
-                    "-b:a": "128k" if FAST_CPU else "192k",
-                }
+                if _src_short < 720:
+                    # V163 sicuro basso: 1 thread, superfast
+                    # CRF19, filtri semplici, output 720.
+                    _safe_vals = {
+                        "-preset": "superfast", "-crf": "19",
+                        "-x264-params": ("rc-lookahead=0:bframes=1:"
+                                         "ref=1:aq-mode=0"),
+                        "-maxrate": "8M", "-bufsize": "16M",
+                        "-b:a": "128k",
+                    }
+                else:
+                    _safe_vals = {
+                        "-preset": ("superfast" if FAST_CPU
+                                    else "veryfast"),
+                        "-crf": ("15" if effective_layout == "split"
+                                 and facecam else "16"),
+                        "-x264-params": (
+                            "rc-lookahead=10:bframes=3:ref=2:"
+                            "aq-mode=2" if LOW_MEM else
+                            "rc-lookahead=20:bframes=3:ref=3:"
+                            "aq-mode=2"),
+                        "-maxrate": ("50M" if out_h >= 3840 else
+                                     "14M" if out_h <= 1280
+                                     else "24M"),
+                        "-bufsize": ("100M" if out_h >= 3840 else
+                                     "28M" if out_h <= 1280
+                                     else "48M"),
+                        "-b:a": "128k" if FAST_CPU else "192k",
+                    }
                 for _flag, _val in _safe_vals.items():
                     if _flag in _cmd_safe:
                         _cmd_safe[_cmd_safe.index(_flag) + 1] = _val
@@ -33483,7 +33547,8 @@ def render_clip(
                         moment.pop(_fk, None)
                 result = _run_attempts(
                     _cmd_safe, _abs_start, True, _seek_gap,
-                    _fast_scale=False, _memory_mb=1536,
+                    _fast_scale=(_src_short < 720),
+                    _memory_mb=1536,
                     _timeout_s=_safe_timeout)
                 _valid, _pm = _output_valid(result)
                 if _valid:
@@ -36309,7 +36374,8 @@ def process_job(job: Job) -> None:
         _batch_per_clip = 0.0
         _eta_state: dict[str, float] = {}
 
-        def _update_eta(done_count: int) -> str:
+        def _update_eta(done_count: int,
+                        current_elapsed: float = 0.0) -> str:
             remaining = target_clips - done_count
             if remaining <= 0:
                 job.eta_seconds = 0
@@ -36333,10 +36399,13 @@ def process_job(job: Job) -> None:
                 prev_eta=_eta_state.get("eta"),
                 seconds_since_prev=_now - _eta_state.get("at", _now))
             if _est is None:
-                # V161 stima iniziale dichiarata larga (render
-                # ~75s/clip + batch sottotitoli noto): meglio un
-                # intervallo onesto di "in aggiornamento" fermo.
-                _rough = remaining * 75.0 + pending
+                # V163 ETA onesta anche prima della prima clip:
+                # se la clip corrente sta gia' durando 1695s,
+                # la stima per clip non puo' restare 75s.
+                _per = max(75.0, float(current_elapsed or 0.0))
+                _rough = (max(0.0, _per - float(
+                    current_elapsed or 0.0))
+                    + max(0, remaining - 1) * _per + pending)
                 job.eta_seconds = _rough
                 job.eta_low_seconds = _rough * 0.6
                 job.eta_high_seconds = _rough * 1.6
@@ -36344,6 +36413,13 @@ def process_job(job: Job) -> None:
                 return (f" · circa {max(1, round(_rough * 0.6 / 60))}"
                         f"–{max(2, round(_rough * 1.6 / 60))} "
                         "min alle altre")
+            if current_elapsed and _clip_durations:
+                _avg = sum(_clip_durations) / len(_clip_durations)
+                if current_elapsed > _avg:
+                    _extra = (current_elapsed - _avg) * remaining
+                    _est = {"eta": _est["eta"] + _extra,
+                            "low": _est["low"] + _extra * 0.8,
+                            "high": _est["high"] + _extra * 1.2}
             job.eta_seconds = _est["eta"]
             job.eta_low_seconds = _est["low"]
             job.eta_high_seconds = _est["high"]
@@ -36409,7 +36485,9 @@ def process_job(job: Job) -> None:
           # molto meno); 720p e 4K in proporzione.
           _per_clip = _per_clip_reserve(
               (260 if _is_4k_out else
-               65 if _out_h <= 1280 else 140) * 1024 * 1024, clips)
+               65 if (_out_h <= 1280 or (source_size
+                       and min(source_size) < 720))
+               else 140) * 1024 * 1024, clips)
           # V74 claim atomico nel ledger disco (chunk paralleli
           # inclusi): il solo controllo libero<needed era
           # check-then-write, i chunk in volo sfondavano il
@@ -36670,13 +36748,22 @@ def process_job(job: Job) -> None:
             _hb_t0 = time.time()
             def _heartbeat(_idx=index, _done=len(clips)):
                 while not _hb_stop.wait(15):
-                    _eta_note = _update_eta(_done)
+                    # V163 secondi = solo render clip corrente
+                    # (da _hb_t0, dopo sottotitoli); percentuale
+                    # si muove dentro la clip con curva
+                    # elapsed/(elapsed+atteso), mai ferma a 65.
+                    _elapsed = time.time() - _hb_t0
+                    _expected = (sum(_clip_durations)
+                                 / len(_clip_durations)
+                                 if _clip_durations else 75.0)
+                    _frac = _elapsed / max(1.0, _elapsed + _expected)
+                    _eta_note = _update_eta(_done, _elapsed)
                     set_job(
                         job, "rendering",
-                        min(94, 65 + int(30 * (_done + 0.5)
+                        min(94, 65 + int(30 * (_done + _frac)
                                          / max(1, target_clips))),
                         f"Clip {_idx} di {target_clips}: creo "
-                        f"il video ({int(time.time() - _hb_t0)}s)"
+                        f"il video ({int(_elapsed)}s)"
                         f"{_eta_note}", persist=False)
             _hb = threading.Thread(target=_heartbeat, daemon=True)
             _hb.start()
