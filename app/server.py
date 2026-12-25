@@ -337,7 +337,14 @@ MEM_LIMIT_MB = _env_int("CLIPFORGE_MEM_LIMIT_MB", 0, 0, 1048576) \
 _LOW_ENV = os.getenv("CLIPFORGE_LOW_MEM", "auto").strip().lower()
 LOW_MEM = (_LOW_ENV == "1" or (_LOW_ENV == "auto" and (
     FAST_CPU or (0 < MEM_LIMIT_MB <= 768))))
-RENDER_THREADS = 1 if LOW_MEM else HEAVY_THREADS
+# V161: su host 2vCPU veri il render usa 2 thread anche in
+# LOW_MEM (prima 1 thread: clip 1080x1920 lentissima, Jack
+# 25/12 65% dopo 19:48). RAM contenuta da lookahead basso
+# adattivo sotto. Host piccoli/Render free restano 1.
+RENDER_THREADS = (2 if ((CPU_BUDGET_SOURCE == "cgroup"
+                         and CPU_BUDGET >= 1.75)
+                        or MEM_LIMIT_MB >= 900)
+                  else 1 if LOW_MEM else HEAVY_THREADS)
 
 
 def _malloc_trim() -> None:
@@ -367,7 +374,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v160-sottotitoli-veloci"
+VERSION = "v161-render-veloce"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -31187,7 +31194,9 @@ def _ffmpeg_timeout(clip_len: float,
     """V72 timeout ffmpeg adattivo (20x clip, 300..1800s) ma mai
     oltre la deadline residua del job: un encode non puo'
     sforare la fase render di altri minuti."""
-    base = int(max(300, min(1800, float(clip_len) * 20)))
+    # V161 timeout per clip: 8x durata, 180..600s (prima 20x
+    # fino a 1800s: una clip appesa teneva il job fermo).
+    base = int(max(180, min(600, float(clip_len) * 8)))
     if deadline is None:
         return base
     remaining = float(deadline) - (time.time() if now is None
@@ -31661,7 +31670,7 @@ def layout_filter(
     color_transfer: str = "", color_primaries: str = "",
     color_space: str = "", rotation: float = 0,
     color_range: str = "", game_track=None,
-    face_hold_intervals=None,
+    face_hold_intervals=None, fast_scale: bool = False,
 ) -> str:
     top_h = round(height * 0.315)
     bot_h = height - top_h
@@ -31672,7 +31681,11 @@ def layout_filter(
     # deblock/hqdn3d sul gameplay: misurati peggiori (SSIM
     # 0,943-0,948, file +30%, tempo +74%: CAS amplifica la
     # grana di compressione, denoise impasta texture/HUD).
-    sc = ":flags=lanczos+accurate_rnd+full_chroma_inp"
+    # V161 sorgente bassa: bicubic (lanczos+accurate+full_chroma
+    # su upscale 640x360->1080x1920 costava CPU senza dettaglio
+    # vero da preservare). Sorgente buona: lanczos invariato.
+    sc = (":flags=bicubic" if fast_scale else
+          ":flags=lanczos+accurate_rnd+full_chroma_inp")
     if layout == "split" and facecam and source_w and source_h \
             and source_w < source_h:
         # V55 sorgente verticale: niente split distruttivo, video
@@ -32833,6 +32846,10 @@ def render_clip(
                        else max(15, min(60, _rounded_fps)))
         if FAST_CPU:
             _target_fps = min(_target_fps, 30)
+        # V161 sorgente bassa: tetto 30fps (60fps raddoppiava
+        # encode senza dettaglio vero in piu' su Shorts).
+        if src_size and min(src_size) < 720:
+            _target_fps = min(_target_fps, 30)
     # V74 GRAVE cambio risoluzione/formato a meta' clip:
     # setpts=PTS-STARTPTS si RIBASA a ogni reinizializzazione
     # del filtergraph (nuova risoluzione = nuovo STARTPTS):
@@ -33086,7 +33103,8 @@ def render_clip(
                 color_primaries=color_primaries if _hdr else "",
                 color_space=color_space if _hdr else "",
                 color_range=color_range if _hdr else "",
-                rotation=rotation)
+                rotation=rotation,
+                fast_scale=(min(src_size) < 720 if src_size and min(src_size) > 0 else False))
             _filter_cache[_key] = (
                 _video_chain(_so) + _lay.replace(
                     f"[0:v:{video_index}]", "[vtrim]", 1)
@@ -33127,54 +33145,44 @@ def render_clip(
     # e' un crop ingrandito 1,78x (1080p) / 2,67x (720p), ogni
     # artefatto sorgente si vede doppio; bit in piu' servono
     # a non aggiungere una seconda compressione visibile.
-    crf = "15" if effective_layout == "split" and facecam else "16"
+    # V161 encode ADATTIVO alla sorgente (dichiarato in nota):
+    # - bassa (<720 lato corto, es. 640x360): superfast CRF19,
+    #   lookahead 0/ref1/bframes2, VBV 12M. Upscale senza
+    #   dettaglio vero: CRF15/lookahead spendevano minuti e
+    #   decine di MB per conservare blocchi sorgente.
+    # - media (720-1079): superfast CRF17, lookahead 5/ref2, 16M.
+    # - buona (>=1080): veryfast CRF15 split/16 altri,
+    #   lookahead 10/ref2 (era 20/ref3), VBV 24M: qualita'
+    #   percepita intatta, meno CPU/RAM.
+    _src_short = min(src_size) if src_size and min(src_size) > 0 else 1080
+    if _src_short < 720:
+        crf, _preset = "19", "superfast"
+        _x264 = "rc-lookahead=0:bframes=2:ref=1:aq-mode=1"
+        _maxrate, _bufsize = ("8M", "16M") if out_h <= 1280 else ("12M", "24M")
+    elif _src_short < 1080:
+        crf, _preset = "17", "superfast"
+        _x264 = "rc-lookahead=5:bframes=3:ref=2:aq-mode=2"
+        _maxrate, _bufsize = ("10M", "20M") if out_h <= 1280 else ("16M", "32M")
+    else:
+        crf = "15" if effective_layout == "split" and facecam else "16"
+        _preset = "superfast" if FAST_CPU else "veryfast"
+        _x264 = "rc-lookahead=10:bframes=3:ref=2:aq-mode=2"
+        _maxrate, _bufsize = (("50M", "100M") if out_h >= 3840 else
+                              ("14M", "28M") if out_h <= 1280 else
+                              ("24M", "48M"))
     command += [
         "-c:v",
         "libx264",
         "-preset",
-        "superfast" if FAST_CPU else "veryfast",
-        # V153: bframes=3:ref=1 anche LOW_MEM. bframes=0
-        # (V152) rendeva superfast inefficiente e il VBV
-        # mordeva sul dettaglio gameplay (qualita' giu'
-        # segnalata da Jack). Misurato: SSIM 0,99251->
-        # 0,99525, CPU +10%, RSS ffmpeg 170->227MB.
-        # V155 rc-lookahead ripristinato (era 0: allocazione
-        # bit cieca, scene gameplay dettagliate/movimento
-        # ricevevano bit a caso = grana/blocchi). aq-mode=2
-        # protegge zone scure/dettaglio. Benchmark 6s 1080p
-        # crop->1080x1920 threads=2: V154 veryfast SSIM
-        # 0,95165/23,1s/12,05MB -> V155 0,95339/25,5s/12,62MB
-        # (+10% tempo render, +5% file, RSS ffmpeg 372MB su
-        # Railway 1GB). LOW_MEM lookahead 10/ref=2: RSS
-        # 245MB (lookahead 20 = 312MB, troppo su Render
-        # 512MB), SSIM 0,95278 contro 0,95179 V154 superfast.
-        "-x264-params", ("rc-lookahead=10:bframes=3:ref=2:"
-                         "aq-mode=2" if LOW_MEM else
-                         "rc-lookahead=20:bframes=3:ref=3:"
-                         "aq-mode=2"),
+        _preset,
+        "-x264-params", _x264,
         "-threads",
         str(RENDER_THREADS),
-        # V150: coda muxing piccola (default enorme = RAM su
-        # skew audio/video), qualita' invariata.
         "-max_muxing_queue_size", "128" if LOW_MEM else "512",
         "-crf",
         crf,
-        # V64 tetto VBV proporzionale output: CRF resta, ma picchi
-        # su rumore/grain non fanno esplodere file/disco.
-        # V151 VBV proporzionale: 720p Free non deve pesare
-        # come 1080p su disco/banda dell'host gratuito.
-        # V153: 1080p torna 20M/40M anche FAST_CPU (14M
-        # V149 mordeva nelle scene dettagliate).
-        # V155 VBV alzato (1080p 24M/48M, 720p 14M/28M,
-        # FAST 10M/20M): col CRF15 il tetto 20M mordeva nei
-        # picchi gameplay e YouTube ricomprime comunque,
-        # partire con piu' bit veri = meno grana finale.
-        "-maxrate", ("50M" if out_h >= 3840 else
-                     "10M" if out_h <= 1280 and FAST_CPU else
-                     "14M" if out_h <= 1280 else "24M"),
-        "-bufsize", ("100M" if out_h >= 3840 else
-                     "20M" if out_h <= 1280 and FAST_CPU else
-                     "28M" if out_h <= 1280 else "48M"),
+        "-maxrate", _maxrate,
+        "-bufsize", _bufsize,
         "-profile:v", "high",
         "-pix_fmt", "yuv420p",
         "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -33184,7 +33192,7 @@ def render_clip(
         "-c:a",
         "aac", "-ac", "2", "-ar", "48000",
         "-b:a",
-        "128k" if FAST_CPU else "192k",
+        "128k" if (FAST_CPU or _src_short < 720) else "192k",
         # V58 metadata sorgente MAI nelle clip: titolo/commenti/
         # posizione GPS del file caricato non devono finire nel
         # file scaricato ne' su YouTube (privacy + injection).
@@ -33234,6 +33242,24 @@ def render_clip(
         # alla deadline residua del job.
         _res = run(_cmd, timeout=_ffmpeg_timeout(
             _clip_len, deadline), memory_mb=1024 if LOW_MEM else 3072)
+        # V161 timeout clip: UNA riprova leggera (ultrafast
+        # CRF20, lookahead 0) invece di perdere la clip o
+        # aspettare altri minuti. Mai su disco pieno/deadline.
+        if _res.returncode == 124 and (
+                deadline is None or time.time() < deadline - 30):
+            print("[render] timeout clip, riprova leggera", flush=True)
+            _cmd_light = list(_cmd)
+            for _flag, _val in (("-preset", "ultrafast"),
+                                ("-crf", "20"),
+                                ("-x264-params",
+                                 "rc-lookahead=0:bframes=1:ref=1:aq-mode=0"),
+                                ("-maxrate", "10M"),
+                                ("-bufsize", "20M")):
+                if _flag in _cmd_light:
+                    _cmd_light[_cmd_light.index(_flag) + 1] = _val
+            _res = run(_cmd_light, timeout=_ffmpeg_timeout(
+                _clip_len, deadline),
+                memory_mb=1024 if LOW_MEM else 3072)
         # V67 fallback senza sottotitoli + V74 fallback senza
         # catena HDR: un guasto di filtro (burn-in ASS o
         # zscale/tonemap su metadati colore strani) non deve
@@ -36168,11 +36194,17 @@ def process_job(job: Job) -> None:
                 prev_eta=_eta_state.get("eta"),
                 seconds_since_prev=_now - _eta_state.get("at", _now))
             if _est is None:
-                job.eta_seconds = None
-                job.eta_low_seconds = None
-                job.eta_high_seconds = None
+                # V161 stima iniziale dichiarata larga (render
+                # ~75s/clip + batch sottotitoli noto): meglio un
+                # intervallo onesto di "in aggiornamento" fermo.
+                _rough = remaining * 75.0 + pending
+                job.eta_seconds = _rough
+                job.eta_low_seconds = _rough * 0.6
+                job.eta_high_seconds = _rough * 1.6
                 job.eta_updated_at = _now
-                return " · stima tempo in aggiornamento"
+                return (f" · circa {max(1, round(_rough * 0.6 / 60))}"
+                        f"–{max(2, round(_rough * 1.6 / 60))} "
+                        "min alle altre")
             job.eta_seconds = _est["eta"]
             job.eta_low_seconds = _est["low"]
             job.eta_high_seconds = _est["high"]
@@ -36492,7 +36524,25 @@ def process_job(job: Job) -> None:
                 if detected_lang and job.sub_lang_used is None:
                     with JOBS_LOCK:
                         job.sub_lang_used = detected_lang
-            subtitles_burned, layout_used = render_clip(
+            # V161 heartbeat render: messaggio/percentuale vivi
+            # ogni 15s durante la clip (prima fermo a 65% per
+            # minuti, Jack 25/12). ETA da clip finite + batch.
+            _hb_stop = threading.Event()
+            _hb_t0 = time.time()
+            def _heartbeat(_idx=index, _done=len(clips)):
+                while not _hb_stop.wait(15):
+                    _eta_note = _update_eta(_done)
+                    set_job(
+                        job, "rendering",
+                        min(94, 65 + int(30 * (_done + 0.5)
+                                         / max(1, target_clips))),
+                        f"Clip {_idx} di {target_clips}: creo "
+                        f"il video ({int(time.time() - _hb_t0)}s)"
+                        f"{_eta_note}", persist=False)
+            _hb = threading.Thread(target=_heartbeat, daemon=True)
+            _hb.start()
+            try:
+                subtitles_burned, layout_used = render_clip(
                 source, moment, clip_words, job.layout, out_path, workdir, clip_facecam,
                 has_audio=has_audio,
                 allow_4k=bool(PLANS.get(job.plan, PLANS['free']).get('uhd_4k')),
@@ -36514,7 +36564,9 @@ def process_job(job: Job) -> None:
                 packet_pts_offset=float(
                     media.get("packet_pts_offset") or 0.0),
                 seek_gap=_seek_gap,
-            )
+                )
+            finally:
+                _hb_stop.set()
             if has_audio:
                 # V71 clip muta: gate sull'evidenza SORGENTE, non
                 # score/parole (fallback score 50 senza parole ma
