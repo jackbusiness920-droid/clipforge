@@ -294,7 +294,7 @@ CPU_BUDGET, CPU_BUDGET_SOURCE = _cpu_budget()
 # V50 capacita': su ~1 vCPU un solo lavoro pesante alla volta rende
 # di piu' (niente thrash CPU/RAM/disco); con CPU vera si scala.
 # MAX_WORKERS esplicito resta sovrano, tetto 4 per macchina.
-MAX_WORKERS = _env_int("MAX_WORKERS",2 if (CPU_BUDGET_SOURCE == "cgroup" and CPU_BUDGET >= 1.75) else 1,1,4)
+MAX_WORKERS = _env_int("MAX_WORKERS",2 if (CPU_BUDGET_SOURCE == "cgroup" and CPU_BUDGET > 2.5) else 1,1,4)  # V164: su 2vCPU/1GB un job alla volta, prima clip pronta prima
 JOB_TTL_SECONDS = _env_int("JOB_TTL_SECONDS",86400,3600,2592000)
 RATE_LIMIT_PER_HOUR = _env_int("RATE_LIMIT_PER_HOUR",20,1,10000)
 # Lavori ammessi (in esecuzione + in coda): la coda assorbe i picchi
@@ -385,7 +385,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v163-veloce-vera"
+VERSION = "v164-seek-veloce"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -30682,6 +30682,8 @@ def output_size(source: Path, allow_4k: bool = False,
     # costava 2,25x pixel encode/filtri senza dettaglio vero
     # (Jack 25/12: clip 1 ferma 1695s su Railway).
     _sw, _sh = source_size or (0, 0)
+    _MEASURE_CAP.cap_s = 8.0 if (_sw and _sh
+                                 and min(_sw, _sh) < 720) else 30.0
     if not (_sw and _sh):
         try:
             _sw, _sh = probe_video_size(source)
@@ -31593,9 +31595,9 @@ def _analyze_clip_track(source, start, end, facecam,
                "-i", str(source), "-t", str(dur),
                "-vf", f"fps={fps},scale={w}:{h}:flags=bilinear,format=gray",
                "-f", "rawvideo", "-"]
-        timeout = 60.0
+        timeout = 20.0  # V164 analisi track: mai 60s prima del render
         if deadline is not None:
-            timeout = max(5.0, min(60.0, deadline - time.time()))
+            timeout = max(5.0, min(20.0, deadline - time.time()))
         res = subprocess.run(cmd, capture_output=True, timeout=timeout)
         raw = res.stdout[:n_max * w * h]
         n = len(raw) // (w * h)
@@ -32584,13 +32586,17 @@ def _antiphase_pan_filter(raw: bytes, rate: int = 16000,
             f":enable='{expr}',")
 
 
+_MEASURE_CAP = threading.local()  # V164 cap misure per-thread
+
+
 def _measure_timeout(deadline: float | None) -> float:
     """V106 timeout misura cappato alla deadline render:
     11 misure x 30s fuori deadline bruciavano il tentativo e
     tenevano il worker ~330s oltre il dichiarato."""
+    _cap = float(getattr(_MEASURE_CAP, "cap_s", 30.0) or 30.0)
     if deadline is None:
-        return 30.0
-    return max(0.0, min(30.0, deadline - time.time()))
+        return _cap
+    return max(0.0, min(_cap, deadline - time.time()))
 
 
 def _measure_clip_audio(source: Path, audio_index: int,
@@ -33308,6 +33314,15 @@ def render_clip(
     ]
     _filter_idx = command.index("-filter_complex") + 1
     _seek_idx = command.index("-ss") + 1
+    # V164 thread veri per profilo: bassa 1, buona RENDER_THREADS;
+    # filter/filter_complex sempre 1 (contesa misurata).
+    _enc_threads = 1 if _src_short < 720 else RENDER_THREADS
+    for _i, _tok in enumerate(command):
+        if _tok in ("-filter_threads", "-filter_complex_threads") \
+                and _i + 1 < len(command):
+            command[_i + 1] = "1"
+        elif _tok == "-threads" and _i + 1 < len(command):
+            command[_i + 1] = str(_enc_threads)
     _hdr_used = _has_hdr
 
     def _output_valid(_result: Any) -> tuple[bool, Any]:
@@ -33343,7 +33358,8 @@ def render_clip(
         _cmd = list(_cmd_base)
         _cmd[_f_idx] = _filter_for(has_subs, _hdr_used, _so,
                                    _copyts, _fast_scale)
-        _mem = _memory_mb or RENDER_MEMORY_MB
+        _mem = _memory_mb or (1536 if _src_short < 720
+                              else RENDER_MEMORY_MB)
         _tout = _timeout_s or _ffmpeg_timeout(_clip_len, deadline)
         if _timeout_s is None and _src_short < 720:
             # V163: timeout primario basso 6x clip (150..360s).
@@ -33407,6 +33423,9 @@ def render_clip(
                 _res = _result_try
         return _res
 
+    print(f"[render] inizio clip {_clip_len:.0f}s sorgente "
+          f"{src_size} out {out_w}x{out_h} seek {_seek_pre:.1f}s",
+          flush=True)
     result = None
     _valid = False
     # V118 stato originale subs/HDR: il retry seek-diretto
@@ -33494,7 +33513,8 @@ def render_clip(
                 not _enospc and _safe_timeout >= 60
                 and (result is None
                      or result.returncode != 124
-                     or _safe_timeout >= 300))
+                     or (_safe_timeout >= 300
+                         and _src_short >= 720)))  # V164 no sicuro post-timeout bassa
             if _safe_ok:
                 print("[render] percorso veloce fallito "
                       f"({_render_error_detail(result)['category']}"
