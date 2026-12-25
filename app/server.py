@@ -345,6 +345,17 @@ RENDER_THREADS = (2 if ((CPU_BUDGET_SOURCE == "cgroup"
                          and CPU_BUDGET >= 1.75)
                         or MEM_LIMIT_MB >= 900)
                   else 1 if LOW_MEM else HEAVY_THREADS)
+# V162 CAUSA zero clip V161 (riprodotta locale 25/12): render
+# a 2 thread ma limite memoria VIRTUALE (RLIMIT_AS/prlimit)
+# rimasto 1024MB in LOW_MEM. Il filtergraph split (card,
+# alphamerge, loop, sottotitoli) a 2 thread supera 1GB di VA:
+# libx264 non si apre ("Error while opening encoder", rc187),
+# ogni clip split fallisce in ~2s, 5 fallimenti consecutivi =
+# zero clip. A 1 thread (V159/V160) o con VA 1536MB+ passa.
+# RLIMIT_AS e' memoria virtuale, non RAM vera: 2048MB di VA
+# non alloca 2GB, lascia solo spazio a thread/stack/mmap.
+RENDER_MEMORY_MB = (2048 if RENDER_THREADS >= 2
+                    else 1024 if LOW_MEM else 3072)
 
 
 def _malloc_trim() -> None:
@@ -374,7 +385,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v161-render-veloce"
+VERSION = "v162-clip-sicure"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -20352,6 +20363,9 @@ class Job:
     duration_seconds: float = 0.0
     source_height: int = 0  # V66 per riserva disco 4K nel ledger
     facecam_diagnostics: dict[str, Any] = field(default_factory=dict)
+    # V162 diagnostica render (cause fallimento per clip):
+    # esposta solo al proprietario in public(owner=True).
+    render_diagnostics: dict[str, Any] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     queued_at: float = 0.0
@@ -20438,6 +20452,8 @@ class Job:
             "locked_clips": self.locked_clips,
             "duration_seconds": self.duration_seconds,
             "facecam_diagnostics": dict(self.facecam_diagnostics),
+            "render_diagnostics": (dict(self.render_diagnostics)
+                                   if owner else {}),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "queue_position": q.get("position"),
@@ -20850,6 +20866,8 @@ def save_job(job: Job) -> bool:
                          "pending_refunds": copy.deepcopy(
                              job.pending_refunds),
                          "source_height": job.source_height,
+                         "render_diagnostics": copy.deepcopy(
+                             job.render_diagnostics),
                          "queued_at": job.queued_at,
                          "bypasses": job.bypasses,
                          "upload_id": job.upload_id,
@@ -21658,6 +21676,7 @@ def _load_job_from_disk_locked(job_id: str) -> Job | None:
             duration_seconds=max(0.0, _safe_float(data.get("duration_seconds"))),
             source_height=max(0, _safe_int(data.get("source_height"))),
             facecam_diagnostics=data.get("facecam_diagnostics", {}) if isinstance(data.get("facecam_diagnostics", {}), dict) else {},
+            render_diagnostics=data.get("render_diagnostics", {}) if isinstance(data.get("render_diagnostics", {}), dict) else {},
             created_at=_safe_float(data.get("created_at")) or time.time(),
             updated_at=_safe_float(data.get("updated_at")) or time.time(),
             queued_at=_safe_float(data.get("queued_at")),
@@ -32691,6 +32710,39 @@ def _measure_mix_post_gain(
         return None  # V80 misura fallita != gain giusto 1.0
 
 
+def _render_error_detail(result: Any) -> dict[str, Any]:
+    """V162 causa leggibile di un render fallito (log/job owner).
+
+    Mai segreti: solo codice uscita, categoria e ultime righe
+    ffmpeg ripulite da percorsi lunghi. Serve a non ripetere
+    lo zero-clip silenzioso V161 senza sapere perche'."""
+    rc = int(getattr(result, "returncode", -1) or 0) \
+        if result is not None else -1
+    out = str(getattr(result, "stdout", "") or "")
+    low = out.lower()
+    if rc == 124:
+        cat, msg = "timeout", "tempo massimo di creazione superato"
+    elif any(_m in low for _m in ("no space left", "enospc",
+                                  "disk quota", "quota exceeded")):
+        cat, msg = "disco", "spazio disco insufficiente sul server"
+    elif "error while opening encoder" in low or rc in (187, -9, 137):
+        cat, msg = ("encoder",
+                    "encoder video non si e' aperto "
+                    "(memoria/thread del server)")
+    elif "could not open encoder" in low or "libx264" in low:
+        cat, msg = "encoder", "encoder video in errore"
+    elif any(_m in low for _m in ("ass", "subtitle", "font")):
+        cat, msg = "sottotitoli", "errore nei sottotitoli"
+    elif rc == 0:
+        cat, msg = "output", "video creato ma non valido"
+    else:
+        cat, msg = "ffmpeg", "errore di creazione video"
+    _lines = [ln.strip()[-240:] for ln in out.splitlines()
+              if ln.strip()][-4:]
+    return {"returncode": rc, "category": cat, "message": msg,
+            "ffmpeg_tail": _lines}
+
+
 def render_clip(
     source: Path,
     moment: dict[str, Any],
@@ -33079,18 +33131,24 @@ def render_clip(
         _game_track, _face_hold = _analyze_clip_track(
             source, _m_start, _m_end, facecam,
             timeline_offset=_tl_off, deadline=deadline)
-    _filter_cache: dict[tuple[bool, bool, float, bool], str] = {}
+    _filter_cache: dict[tuple, str] = {}
 
     def _filter_for(_subs: bool, _hdr: bool,
                     _so: float | None = None,
-                    _copyts: bool = False) -> str:
+                    _copyts: bool = False,
+                    _fast_scale: bool | None = None) -> str:
         """Filtergraph per (sottotitoli, catena HDR, seek_out):
         i fallback V74 riusano lo stesso layout/audio cambiando
         solo il pezzo guasto (burn-in o catena colore); il retry
         V117 seek-diretto ricostruisce trim/atrim da 0."""
         if _so is None:
             _so = _seek_out
-        _key = (_subs, _hdr, round(float(_so), 3), _copyts)
+        if _fast_scale is None:
+            _fast_scale = (min(src_size) < 720
+                           if src_size and min(src_size) > 0
+                           else False)
+        _key = (_subs, _hdr, round(float(_so), 3), _copyts,
+                bool(_fast_scale))
         if _key not in _filter_cache:
             _lay = layout_filter(
                 effective_layout, ass_path if _subs else None,
@@ -33104,7 +33162,7 @@ def render_clip(
                 color_space=color_space if _hdr else "",
                 color_range=color_range if _hdr else "",
                 rotation=rotation,
-                fast_scale=(min(src_size) < 720 if src_size and min(src_size) > 0 else False))
+                fast_scale=bool(_fast_scale))
             _filter_cache[_key] = (
                 _video_chain(_so) + _lay.replace(
                     f"[0:v:{video_index}]", "[vtrim]", 1)
@@ -33229,7 +33287,10 @@ def render_clip(
 
     def _run_attempts(_cmd_base: list, _so: float,
                       _allow_fallbacks: bool,
-                      _copyts: bool = False) -> Any:
+                      _copyts: bool = False,
+                      _fast_scale: bool | None = None,
+                      _memory_mb: int | None = None,
+                      _timeout_s: int | None = None) -> Any:
         """Encode + fallback filtro V67/V74 per un seek_out."""
         nonlocal has_subs, _hdr_used
         # V119 indice filtro dal comando vero: il retry diretto
@@ -33237,11 +33298,12 @@ def render_clip(
         _f_idx = _cmd_base.index("-filter_complex") + 1
         _cmd = list(_cmd_base)
         _cmd[_f_idx] = _filter_for(has_subs, _hdr_used, _so,
-                                   _copyts)
+                                   _copyts, _fast_scale)
+        _mem = _memory_mb or RENDER_MEMORY_MB
+        _tout = _timeout_s or _ffmpeg_timeout(_clip_len, deadline)
         # V64 timeout adattivo 20x clip 300..1800s; V72 cappato
         # alla deadline residua del job.
-        _res = run(_cmd, timeout=_ffmpeg_timeout(
-            _clip_len, deadline), memory_mb=1024 if LOW_MEM else 3072)
+        _res = run(_cmd, timeout=_tout, memory_mb=_mem)
         # V161 timeout clip: UNA riprova leggera (ultrafast
         # CRF20, lookahead 0) invece di perdere la clip o
         # aspettare altri minuti. Mai su disco pieno/deadline.
@@ -33257,9 +33319,8 @@ def render_clip(
                                 ("-bufsize", "20M")):
                 if _flag in _cmd_light:
                     _cmd_light[_cmd_light.index(_flag) + 1] = _val
-            _res = run(_cmd_light, timeout=_ffmpeg_timeout(
-                _clip_len, deadline),
-                memory_mb=1024 if LOW_MEM else 3072)
+            _res = run(_cmd_light, timeout=_tout,
+                       memory_mb=_mem)
         # V67 fallback senza sottotitoli + V74 fallback senza
         # catena HDR: un guasto di filtro (burn-in ASS o
         # zscale/tonemap su metadati colore strani) non deve
@@ -33278,10 +33339,10 @@ def render_clip(
                     break
                 _cmd_try = list(_cmd_base)
                 _cmd_try[_f_idx] = _filter_for(
-                    _subs_try, _hdr_try, _so, _copyts)
+                    _subs_try, _hdr_try, _so, _copyts,
+                    _fast_scale)
                 _result_try = run(
-                    _cmd_try, timeout=_ffmpeg_timeout(
-                        _clip_len, deadline), memory_mb=1024 if LOW_MEM else 3072)
+                    _cmd_try, timeout=_tout, memory_mb=_mem)
                 if _result_try.returncode == 0:
                     _res = _result_try
                     if has_subs and not _subs_try:
@@ -33354,16 +33415,94 @@ def render_clip(
                         moment.pop(_fk, None)
                 result = _run_attempts(_cmd_direct, 0.0, True)
                 _valid, _pm = _output_valid(result)
+        if not _valid:
+            # V162 percorso SICURO V159 per questa clip: 1 thread
+            # ovunque, encode noto buono (CRF15/16, lookahead
+            # 10/ref2 in LOW_MEM), scale lanczos, VA 1536MB,
+            # timeout V159 20x. Se il percorso veloce fallisce
+            # per qualsiasi guasto (thread/memoria/encoder/
+            # filtro), la clip esce comunque invece di dare
+            # zero clip. Mai su disco pieno o deadline finita;
+            # su timeout primario solo se resta tempo vero
+            # (il sicuro e' piu' lento, non deve rubare il job).
+            _low2 = str(getattr(result, "stdout", "")
+                        or "").lower()
+            _enospc = any(_m in _low2 for _m in (
+                "no space left", "enospc", "disk quota",
+                "quota exceeded", "file too large",
+                "read-only file system"))
+            _safe_timeout = int(max(300, min(
+                1800, _clip_len * 20)))
+            if deadline is not None:
+                _safe_timeout = max(1, min(
+                    _safe_timeout,
+                    int(deadline - time.time())))
+            _safe_ok = (
+                not _enospc and _safe_timeout >= 60
+                and (result is None
+                     or result.returncode != 124
+                     or _safe_timeout >= 300))
+            if _safe_ok:
+                print("[render] percorso veloce fallito "
+                      f"({_render_error_detail(result)['category']}"
+                      f" rc={getattr(result, 'returncode', '?')}),"
+                      " riprova sicura V159 1 thread",
+                      flush=True)
+                _cmd_safe = list(command)
+                for _i, _tok in enumerate(_cmd_safe):
+                    if _tok in ("-threads", "-filter_threads",
+                                "-filter_complex_threads") \
+                            and _i + 1 < len(_cmd_safe):
+                        _cmd_safe[_i + 1] = "1"
+                _safe_vals = {
+                    "-preset": ("superfast" if FAST_CPU
+                                else "veryfast"),
+                    "-crf": ("15" if effective_layout == "split"
+                             and facecam else "16"),
+                    "-x264-params": (
+                        "rc-lookahead=10:bframes=3:ref=2:"
+                        "aq-mode=2" if LOW_MEM else
+                        "rc-lookahead=20:bframes=3:ref=3:"
+                        "aq-mode=2"),
+                    "-maxrate": ("50M" if out_h >= 3840 else
+                                 "14M" if out_h <= 1280
+                                 else "24M"),
+                    "-bufsize": ("100M" if out_h >= 3840 else
+                                 "28M" if out_h <= 1280
+                                 else "48M"),
+                    "-b:a": "128k" if FAST_CPU else "192k",
+                }
+                for _flag, _val in _safe_vals.items():
+                    if _flag in _cmd_safe:
+                        _cmd_safe[_cmd_safe.index(_flag) + 1] = _val
+                has_subs, _hdr_used = _orig_subs, _orig_hdr
+                for _fk in ("karaoke_error", "hdr_fallback"):
+                    if _fk in _orig_flags:
+                        moment[_fk] = _orig_flags[_fk]
+                    else:
+                        moment.pop(_fk, None)
+                result = _run_attempts(
+                    _cmd_safe, _abs_start, True, _seek_gap,
+                    _fast_scale=False, _memory_mb=1536,
+                    _timeout_s=_safe_timeout)
+                _valid, _pm = _output_valid(result)
+                if _valid:
+                    moment["render_fallback"] = "sicuro-v159"
     finally:
         # .ass serviva solo al burn-in: via subito (disco + privacy).
         ass_path.unlink(missing_ok=True)
     if not _valid:
         tmp_path.unlink(missing_ok=True)
-        # Dettaglio ffmpeg solo nei log server, mai in faccia utente.
+        _detail = _render_error_detail(result)
+        moment["render_error"] = _detail
         print("[render] ffmpeg fallito:",
+              _detail["category"], "rc", _detail["returncode"],
               str(getattr(result, "stdout", "") or "")[-800:],
               flush=True)
-        raise RuntimeError("Creazione clip non riuscita per questo momento.")
+        raise RuntimeError(
+            "Creazione clip non riuscita per questo momento "
+            f"({_detail['message']}, codice "
+            f"{_detail['returncode']}).")
     os.replace(tmp_path, out_path)  # clip visibile solo quando completa
     return has_subs, effective_layout
 
@@ -36737,8 +36876,21 @@ def process_job(job: Job) -> None:
                 pass
             failed_clips += 1
             _consecutive_failures += 1
-            _fr = type(clip_exc).__name__
+            _rd = moment.get("render_error") \
+                if isinstance(moment, dict) else None
+            _fr = (str(_rd.get("category"))
+                   if isinstance(_rd, dict) and _rd.get("category")
+                   else type(clip_exc).__name__)
             _fail_reasons[_fr] = _fail_reasons.get(_fr, 0) + 1
+            with JOBS_LOCK:
+                job.render_diagnostics = {
+                    "failed": failed_clips,
+                    "reasons": dict(_fail_reasons),
+                    "last_error": str(clip_exc)[:300],
+                    "last_detail": _rd if isinstance(_rd, dict)
+                    else {},
+                    "version": VERSION,
+                }
             print(f"[job {job.id}] clip {index} fallita: {clip_exc}", flush=True)
             if _consecutive_failures >= 5:
                 print(f"[job {job.id}] stop render: 5 fallimenti "
@@ -36754,7 +36906,13 @@ def process_job(job: Job) -> None:
                     "Spazio insufficiente sul server per creare "
                     "le clip. Crediti e clip rimborsati: riprova "
                     "tra poco.")
-            raise RuntimeError("Non sono riuscito a creare nessuna clip da questo video. Crediti e clip rimborsati.")
+            _diag = job.render_diagnostics or {}
+            _last = str(_diag.get("last_error") or "")[:220]
+            raise RuntimeError(
+                "Non sono riuscito a creare nessuna clip da "
+                "questo video. Crediti e clip rimborsati."
+                + (f" Dettaglio tecnico: {_last}" if _last
+                   else ""))
         # Backfill riuscito = nessuna clip mancante da rimborsare.
         failed_clips = max(0, target_clips - len(clips))
         job.locked_clips = max(0, len(all_moments) - attempt)
