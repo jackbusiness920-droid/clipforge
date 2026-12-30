@@ -251,7 +251,7 @@ def _client_duration_seconds(value, size):
         return None
     return duration
 
-MAX_CLIPS = _env_int("MAX_CLIPS",40,1,100)
+MAX_CLIPS = _env_int("MAX_CLIPS",30,1,30)  # CF2_B max 30
 # V23 qualita' > quantita': 66 clip da 48 min erano troppe (Jack).
 # Soglia effettiva mai sotto 55 anche se un vecchio compose dice 45.
 MIN_CLIP_SCORE = max(55, _env_int("MIN_CLIP_SCORE",58,0,100))
@@ -390,7 +390,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v167-streamer-sopra-gameplay-sotto"
+VERSION = "clipforge-2.0"  # CF2_COORDINATOR
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -1031,7 +1031,7 @@ PLANS = {
                 "output_w": 720, "output_h": 1280, "resolution": "720p"},
     "creator": {"name": "Creator", "price_eur": 12, "credits": 300,
                 "price_eur_annual": 99, "videos_per_month": 30,
-                "trial": False, "max_clips_job": 45, "max_clips_total": 45,
+                "trial": False, "max_clips_job": 30, "max_clips_total": 45,
                 "zip": True,  "calendar_entries": 100,
                 "advanced_titles": True, "priority": True,
                 "youtube_channels": 1, "youtube_history": False,
@@ -1042,7 +1042,7 @@ PLANS = {
                 "output_w": 1080, "output_h": 1920, "resolution": "1080p"},
     "pro":     {"name": "Pro",     "price_eur": 24, "credits": 900,
                 "price_eur_annual": 199, "videos_per_month": 60,
-                "trial": False, "max_clips_job": 60, "max_clips_total": 120,
+                "trial": False, "max_clips_job": 30, "max_clips_total": 120,
                 "zip": True,  "calendar_entries": 100,
                 "advanced_titles": True, "priority": True,
                 "youtube_channels": 5, "youtube_history": True,
@@ -1053,7 +1053,7 @@ PLANS = {
                 "output_w": 1080, "output_h": 1920, "resolution": "1080p"},
     "owner":   {"name": "Proprietario", "price_eur": 0, "credits": None,
                 "price_eur_annual": 0, "videos_per_month": None,
-                "trial": False, "max_clips_job": 100, "max_clips_total": None,
+                "trial": False, "max_clips_job": 30, "max_clips_total": None,
                 "zip": True,  "calendar_entries": 100,
                 "advanced_titles": True, "priority": True,
                 "youtube_channels": 5, "youtube_history": True,
@@ -1130,6 +1130,11 @@ def _quota_cycle_key(acct: dict[str, Any]) -> str:
     """Chiave del ciclo quote corrente: distingue i reset
     mensili di un annuale (stesso paid_until per 12 mesi) dai
     cicli mensili/Free, per rimborsi ed export ledger."""
+    if _gift_active(acct) and not acct.get(
+            "paddle_subscription_id"):
+        _gstart = int(_safe_float(acct.get("quota_cycle_start")))
+        if _gstart:
+            return f"quota:{_gstart}"
     if acct.get("paddle_interval") == "year" and acct.get(
             "plan") in {"creator", "pro"}:
         start = int(_safe_float(acct.get("quota_cycle_start")))
@@ -4394,6 +4399,11 @@ def _normalize_account(acct: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             acct["free_publish_reservations"] = {}
     now = time.time()
+    # 2.0-A gift: piano effettivo/entitlement/quote mensili.
+    try:
+        plan = _gift_apply_normalize(acct, now)
+    except Exception:
+        pass
     status = str(acct.get("stripe_status") or "")
     # V57 timestamp assurdi (ms, futuro remoto): non sono scadenze.
     # Entitlement/period_end assurdi si buttano; un freeze assurdo
@@ -4910,6 +4920,10 @@ def _billing_public(acct: dict[str, Any] | None = None) -> dict[str, Any]:
                     if _provider == "paddle" else
                     acct.get("stripe_cancel_at_period_end")),
                 "has_customer": _has_customer,
+                "gift": ({"plan": acct.get("gift_plan"),
+                          "until": int(_safe_float(
+                              acct.get("gift_until"))) or None}
+                         if _gift_active(acct) else None),
                 "active": bool(_paddle_active_pub or _legacy_active),
                 "suspended": _suspended,
                 "paused": _status == "paused",
@@ -5015,6 +5029,21 @@ def account_public(identity: str, ip: str = "", owner: bool = False) -> dict[str
                 "credit_rule": ("1 credito = 1 minuto di video, arrotondato "
                             "per eccesso al minuto intero, minimo 3 crediti")}
     acct = get_account(identity, ip)
+    # 2.0-A: Paddle fonte di verita + gift pending, solo se
+    # serve (Free/senza sub Paddle o riconciliazione vecchia):
+    # dashboard normale non paga una chiamata di rete a giro.
+    try:
+        _need_reconcile = (
+            acct.get("plan") not in {"creator", "pro"}
+            or not acct.get("paddle_subscription_id")) and (
+            time.time() - _safe_float(
+                acct.get("paddle_reconciled_at")) > 6 * 3600)
+        if _need_reconcile:
+            _rec = reconcile_paddle_plan(identity)
+            if _rec.get("changed"):
+                acct = get_account(identity, ip)
+    except Exception:
+        pass
     plan = acct.get("plan") if isinstance(acct.get("plan"), str) and acct.get("plan") in PLANS else "free"
     # V84: residui tetti Free per connessione (None per i pagati,
     # che non hanno tetto IP): gate e UI li usano PRIMA dell'upload.
@@ -6420,9 +6449,27 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
                     "duplicate": True}
         key = _paddle_find_account(data, obj)
         if not key:
-            # Transazione senza account noto: 500, Paddle riprova
-            # (subscription/custom_data possono arrivare dopo).
-            return {"ok": False, "account_found": False}
+            # 2.0-A account ignoto (DB perso o login non ancora
+            # avvenuto): niente retry storm per giorni. Evento
+            # registrato come orfano e ack; al login la
+            # riconciliazione da Paddle API per email concede
+            # il piano vero (fonte di verita = Paddle).
+            _orphans = data.get("_paddle_orphan_events")
+            if not isinstance(_orphans, list):
+                _orphans = []
+            _orphans.append({
+                "event_id": event_id, "event_type": event_type,
+                "customer_id": str(obj.get("customer_id") or ""),
+                "subscription_id": str(
+                    obj.get("subscription_id") or obj.get("id")
+                    or ""),
+                "at": time.time()})
+            data["_paddle_orphan_events"] = _orphans[-200:]
+            processed[event_id] = time.time()
+            data["_paddle_processed_events"] = processed
+            _save_accounts(data, strict=True)
+            return {"ok": True, "account_found": False,
+                    "orphan_recorded": True}
         acct = data[key]
         if _is_deleted_identity(data, "google:" + str(
                 acct.get("google_sub") or "")):
@@ -6761,6 +6808,764 @@ def handle_paddle_event(event: dict[str, Any]) -> dict[str, Any]:
             pass
     return {"ok": True, "account_found": True,
             "event_type": event_type}
+
+
+
+
+# --- ClipForge 2.0 A: gift plan, riconciliazione Paddle,
+# backup esterno, watchdog coda, cancel/resume -----------------
+# Blocco additivo (patch_a_queue_paddle.py). Paddle e' la fonte
+# di verita' per i piani pagati: se accounts.json si perde, al
+# login/dashboard il piano si ricostruisce da Paddle API per
+# email esatta del customer. Gift plan = entitlement owner senza
+# Paddle. Backup: snapshot JSON owner + upload S3/R2 SigV4 con
+# sole env (nessuna dipendenza nuova, chiavi mai in log/chat).
+
+_PLAN_RANK_A = {"free": 0, "creator": 1, "pro": 2, "owner": 3}
+_EMAIL_RE_A = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,}$")
+
+
+class _JobCancelled(Exception):
+    """Cancel cooperativo: sollevata da set_job alla milestone
+    successiva alla richiesta, gestita dal worker con rimborso."""
+
+
+def _gift_active(acct: dict[str, Any],
+                 now: float | None = None) -> bool:
+    now = time.time() if now is None else now
+    return bool(acct.get("gift_plan") in {"creator", "pro"}
+                and _safe_float(acct.get("gift_until")) > now)
+
+
+def _gift_apply_normalize(acct: dict[str, Any], now: float) -> str:
+    """Sanifica gift dentro _normalize_account; ritorna il piano
+    effettivo da usare come variabile locale `plan`.
+
+    Gift attivo: piano almeno gift (mai sotto un pagato superiore),
+    entitlement kind=gift fino a gift_until cosi' _paid_active e le
+    scadenze esistenti lo trattano come periodo vero, quote
+    rinnovate ogni mese dall'ancora gift. Gift scaduto: campi e
+    entitlement gift rimossi, il downgrade esistente fa il resto.
+    Sospeso (refund/dispute): il gift non riaccende nulla."""
+    gift_plan = acct.get("gift_plan")
+    gift_until = _safe_float(acct.get("gift_until"))
+    if gift_plan not in {"creator", "pro"} or not gift_until \
+            or gift_until > now + 400 * 86400:
+        acct.pop("gift_plan", None)
+        acct.pop("gift_until", None)
+        if acct.get("stripe_entitlement_kind") == "gift":
+            acct.pop("stripe_entitlement_until", None)
+            acct.pop("stripe_entitlement_kind", None)
+        return str(acct.get("plan") or "free")
+    acct["gift_until"] = int(gift_until)
+    if gift_until <= now:
+        acct.pop("gift_plan", None)
+        acct.pop("gift_until", None)
+        acct.pop("gift_granted_at", None)
+        if acct.get("stripe_entitlement_kind") == "gift":
+            acct.pop("stripe_entitlement_until", None)
+            acct.pop("stripe_entitlement_kind", None)
+        return str(acct.get("plan") or "free")
+    if _is_suspended(acct, now):
+        return str(acct.get("plan") or "free")
+    plan = str(acct.get("plan") or "free")
+    if _PLAN_RANK_A.get(plan, 0) < _PLAN_RANK_A[gift_plan]:
+        acct["plan"] = plan = gift_plan
+    _ent = _safe_float(acct.get("stripe_entitlement_until"))
+    if _ent < gift_until:
+        acct["stripe_entitlement_until"] = int(gift_until)
+        acct["stripe_entitlement_kind"] = "gift"
+    # Quote gift rinnovate mensilmente (come annuale Paddle):
+    # un solo reset lazy, niente accumulo da dormiente.
+    _anchor = _safe_float(acct.get("quota_anchor_at"))
+    _next = _safe_float(acct.get("quota_next_reset"))
+    if _anchor and _next and now >= _next \
+            and not acct.get("paddle_subscription_id"):
+        _quota_reset_counters(acct)
+        acct["period"] = _period()
+        _start = _next
+        for _k in range(1, 25):
+            _cand = _add_months_rome(_anchor, _k)
+            if _cand > now:
+                _start = _add_months_rome(_anchor, _k - 1) \
+                    if _k > 1 else _anchor
+                acct["quota_next_reset"] = int(_cand)
+                break
+        else:
+            acct["quota_next_reset"] = int(
+                _add_months_rome(_next, 1))
+        acct["quota_cycle_start"] = int(_start)
+    return plan
+
+
+def _apply_gift_to_account(acct: dict[str, Any], plan: str,
+                           days: int, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    previous = str(acct.get("plan") or "free")
+    until = now + int(days) * 86400
+    # Estensione di un gift attivo dello stesso piano: si somma
+    # dalla scadenza attuale, quote non azzerate di nuovo.
+    if _gift_active(acct, now) and acct.get("gift_plan") == plan:
+        until = _safe_float(acct.get("gift_until")) + int(days) * 86400
+    acct["gift_plan"] = plan
+    acct["gift_until"] = int(until)
+    acct["gift_granted_at"] = int(now)
+    acct["gift_by"] = "owner"
+    if _PLAN_RANK_A.get(previous, 0) < _PLAN_RANK_A[plan]:
+        acct["plan"] = plan
+        _quota_reset_counters(acct)
+        acct["period"] = _period()
+        acct["plan_activated_at"] = int(now)
+        if not acct.get("paddle_subscription_id"):
+            acct["quota_anchor_at"] = int(now)
+            acct["quota_cycle_start"] = int(now)
+            acct["quota_next_reset"] = int(_add_months_rome(now, 1))
+    acct["stripe_entitlement_until"] = int(until)
+    acct["stripe_entitlement_kind"] = "gift"
+    if plan == "pro":
+        try:
+            globals()["_free_publish_reconcile_account"](
+                acct, release_queued=True)
+        except Exception:
+            pass
+
+
+def owner_grant_gift(email: str, plan: str, days: int,
+                     revoke: bool = False) -> dict[str, Any]:
+    """Regala/revoca un piano per email, senza Paddle.
+
+    Account esistente: applicato subito. Email non ancora
+    registrata: gift pending in accounts.json, applicato al primo
+    login/dashboard con quella email Google esatta."""
+    email = str(email or "").strip().lower()
+    if not _EMAIL_RE_A.fullmatch(email):
+        return {"ok": False, "code": "bad_email",
+                "error": "Email non valida."}
+    if plan not in {"creator", "pro"}:
+        return {"ok": False, "code": "bad_plan",
+                "error": "Piano gift non valido (creator o pro)."}
+    try:
+        days = int(days)
+    except (TypeError, ValueError):
+        days = 0
+    if not revoke and not (1 <= days <= 365):
+        return {"ok": False, "code": "bad_days",
+                "error": "Durata gift: da 1 a 365 giorni."}
+    now = time.time()
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        pending = data.get("_gift_plans")
+        if not isinstance(pending, dict):
+            pending = {}
+        target_key = ""
+        for key, acct in data.items():
+            if isinstance(acct, dict) and acct.get("google_sub") \
+                    and str(acct.get("email") or "").strip().lower() \
+                    == email:
+                target_key = str(key)
+                break
+        if revoke:
+            pending.pop(email, None)
+            data["_gift_plans"] = pending
+            if target_key:
+                acct = data[target_key]
+                acct.pop("gift_plan", None)
+                acct.pop("gift_until", None)
+                acct.pop("gift_granted_at", None)
+                if acct.get("stripe_entitlement_kind") == "gift":
+                    acct.pop("stripe_entitlement_until", None)
+                    acct.pop("stripe_entitlement_kind", None)
+                if not acct.get("paddle_subscription_id"):
+                    acct["plan"] = "free"
+                    _downgrade_usage(acct, now,
+                                     cap_on_expiry_month=True)
+                _normalize_account(acct)
+            _save_accounts(data, strict=True)
+            return {"ok": True, "revoked": True,
+                    "applied": bool(target_key)}
+        if target_key:
+            acct = data[target_key]
+            if _is_deleted_identity(
+                    data, "google:" + str(acct.get("google_sub"))):
+                return {"ok": False, "code": "deleted",
+                        "error": "Account eliminato: gift non applicato."}
+            _normalize_account(acct)
+            _apply_gift_to_account(acct, plan, days, now)
+            pending.pop(email, None)
+            data["_gift_plans"] = pending
+            _save_accounts(data, strict=True)
+            return {"ok": True, "applied": True, "plan": plan,
+                    "gift_until": int(acct["gift_until"])}
+        pending[email] = {"plan": plan, "days": days, "at": now}
+        # Tetto pending: niente crescita illimitata da typo owner.
+        if len(pending) > 500:
+            for old in sorted(pending,
+                              key=lambda e: _safe_float(
+                                  (pending.get(e) or {}).get("at")))[:len(pending) - 500]:
+                pending.pop(old, None)
+        data["_gift_plans"] = pending
+        _save_accounts(data, strict=True)
+        return {"ok": True, "applied": False, "pending": True,
+                "plan": plan, "days": days,
+                "message": "Gift in attesa: si attiva al primo "
+                           "accesso Google con questa email."}
+
+
+def _apply_pending_gift(identity: str) -> bool:
+    """Applica un gift pending all'email dell'account loggato."""
+    if not str(identity).startswith("google:"):
+        return False
+    key = _anon_key(identity)
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        acct = data.get(key)
+        pending = data.get("_gift_plans")
+        if not isinstance(acct, dict) or not isinstance(pending, dict):
+            return False
+        email = str(acct.get("email") or "").strip().lower()
+        gift = pending.get(email) if email else None
+        if not isinstance(gift, dict):
+            return False
+        plan = str(gift.get("plan") or "")
+        days = _safe_int(gift.get("days"))
+        if plan not in {"creator", "pro"} or not (1 <= days <= 365):
+            pending.pop(email, None)
+            data["_gift_plans"] = pending
+            _save_accounts(data, strict=True)
+            return False
+        _normalize_account(acct)
+        _apply_gift_to_account(acct, plan, days)
+        pending.pop(email, None)
+        data["_gift_plans"] = pending
+        _save_accounts(data, strict=True)
+        return True
+
+
+# --- Riconciliazione Paddle (fonte di verita') -------------------
+_PADDLE_API_LIST_OVERRIDE = None  # test: callable(path)->list
+_RECONCILE_CACHE: dict[str, float] = {}
+_RECONCILE_LOCK = threading.Lock()
+RECONCILE_TTL_SECONDS = _env_int("PADDLE_RECONCILE_TTL_SECONDS",
+                                 900, 60, 86400)
+
+
+def _paddle_api_list(path: str) -> list[dict[str, Any]]:
+    """GET lista Paddle (customers/subscriptions), mockabile.
+
+    paddle_api esistente ritorna solo l'inner dict; le liste
+    servono per ritrovare customer/subscription dopo perdita DB."""
+    if _PADDLE_API_LIST_OVERRIDE is not None:
+        out = _PADDLE_API_LIST_OVERRIDE(path)
+        return [x for x in out if isinstance(x, dict)] \
+            if isinstance(out, list) else []
+    if not PADDLE_ENABLED:
+        raise RuntimeError("paddle_not_configured")
+    req = urllib.request.Request(
+        PADDLE_API_BASE + path, method="GET",
+        headers={"Authorization": "Bearer " + PADDLE_API_KEY,
+                 "Content-Type": "application/json",
+                 "Paddle-Version": "1",
+                 "User-Agent": "ClipForge/2.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = _read_capped(resp)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"paddle_http_{exc.code}") from None
+    except Exception:
+        raise RuntimeError("paddle_unreachable") from None
+    data = safe_json_loads(raw) if raw else {}
+    inner = data.get("data") if isinstance(data, dict) else None
+    return [x for x in inner if isinstance(x, dict)] \
+        if isinstance(inner, list) else []
+
+
+def _paddle_best_subscription(subs: list[dict[str, Any]],
+                              now: float) -> dict[str, Any] | None:
+    """Migliore subscription pagata: price configurato, status
+    attivo/past_due/paused con periodo futuro, piano piu' alto."""
+    best = None
+    best_rank = (-1, 0.0)
+    for sub in subs:
+        plan, interval = _paddle_items_info(sub)
+        if plan not in {"creator", "pro"}:
+            continue
+        status = str(sub.get("status") or "")
+        end = _paddle_period_end(sub)
+        if status in {"active", "trialing"}:
+            pass
+        elif status in {"past_due", "paused"} and end > now:
+            pass
+        else:
+            continue
+        rank = (_PLAN_RANK_A[plan], end)
+        if rank > best_rank:
+            best, best_rank = sub, rank
+    return best
+
+
+def reconcile_paddle_plan(identity: str, force: bool = False,
+                          api_list=None) -> dict[str, Any]:
+    """Ricostruisce il piano da Paddle per email Google esatta.
+
+    Throttled (default 15 min/account, force bypassa). Non
+    downgrada mai un gift attivo ne' un piano pagato locale se
+    Paddle e' irraggiungibile: in quel caso resta tutto com'e'.
+    Ritorna {ok, changed, plan, source} senza segreti."""
+    if not str(identity).startswith("google:"):
+        return {"ok": False, "changed": False, "source": "no_login"}
+    now = time.time()
+    with _RECONCILE_LOCK:
+        last = _RECONCILE_CACHE.get(identity, 0.0)
+        if not force and now - last < RECONCILE_TTL_SECONDS:
+            return {"ok": True, "changed": False, "source": "throttled"}
+        _RECONCILE_CACHE[identity] = now
+        if len(_RECONCILE_CACHE) > 4096:
+            _RECONCILE_CACHE.clear()
+            _RECONCILE_CACHE[identity] = now
+    try:
+        _apply_pending_gift(identity)
+    except Exception:
+        pass
+    key = _anon_key(identity)
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        acct = data.get(key)
+        if not isinstance(acct, dict) or _is_deleted_identity(
+                data, identity):
+            return {"ok": False, "changed": False, "source": "no_account"}
+        _normalize_account(acct)
+        email = str(acct.get("email") or "").strip().lower()
+        local_plan = str(acct.get("plan") or "free")
+        gift_on = _gift_active(acct, now)
+    if not email or not _EMAIL_RE_A.fullmatch(email):
+        return {"ok": False, "changed": False, "source": "no_email"}
+    if not PADDLE_ENABLED and api_list is None \
+            and _PADDLE_API_LIST_OVERRIDE is None:
+        return {"ok": True, "changed": False, "plan": local_plan,
+                "source": "paddle_off"}
+    fetch = api_list or _paddle_api_list
+    try:
+        customers = fetch("/customers?email=" + quote(email)
+                          + "&status=active&per_page=10")
+        subs: list[dict[str, Any]] = []
+        for cust in customers[:5]:
+            cid = str(cust.get("id") or "")
+            if str(cust.get("email") or "").strip().lower() != email:
+                continue
+            if not _PADDLE_ID_RE.fullmatch(cid):
+                continue
+            for sub in fetch("/subscriptions?customer_id=" + cid
+                             + "&per_page=50"):
+                sub = dict(sub)
+                sub.setdefault("customer_id", cid)
+                subs.append(sub)
+    except Exception:
+        return {"ok": False, "changed": False, "plan": local_plan,
+                "source": "paddle_unreachable"}
+    best = _paddle_best_subscription(subs, now)
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        acct = data.get(key)
+        if not isinstance(acct, dict):
+            return {"ok": False, "changed": False, "source": "no_account"}
+        _normalize_account(acct)
+        before = str(acct.get("plan") or "free")
+        if best is None:
+            # Nessuna sub pagata su Paddle: downgrade solo se il
+            # piano locale veniva da Paddle (non gift, non legacy
+            # Stripe) e la sub nota risulta chiusa/scaduta.
+            if before in {"creator", "pro"} and not _gift_active(acct, now) \
+                    and acct.get("billing_provider") == "paddle" \
+                    and acct.get("paddle_subscription_id"):
+                _paddle_downgrade(acct, "canceled", now)
+                acct["paddle_reconciled_at"] = int(now)
+                _save_accounts(data, strict=True)
+                return {"ok": True, "changed": True, "plan": "free",
+                        "source": "paddle_no_active_sub"}
+            acct["paddle_reconciled_at"] = int(now)
+            _save_accounts(data)
+            return {"ok": True, "changed": False, "plan": before,
+                    "source": "paddle_no_active_sub"}
+        plan, interval = _paddle_items_info(best)
+        end = _paddle_period_end(best)
+        if not end or end <= now:
+            end = now + (366 if interval == "year" else 32) * 86400
+        sub_id = str(best.get("id") or "")
+        cust_id = str(best.get("customer_id") or "")
+        if cust_id and _PADDLE_ID_RE.fullmatch(cust_id):
+            acct["paddle_customer_id"] = cust_id
+        if sub_id and _PADDLE_ID_RE.fullmatch(sub_id):
+            acct["paddle_subscription_id"] = sub_id
+        acct["paddle_env"] = PADDLE_ENV
+        scheduled = best.get("scheduled_change")
+        acct["paddle_cancel_at_period_end"] = bool(
+            isinstance(scheduled, dict)
+            and scheduled.get("action") == "cancel")
+        # cycle_key stabile per ciclo: replay/riconciliazioni
+        # ripetute non azzerano le quote una seconda volta.
+        _paddle_grant(acct, plan, end,
+                      cycle_key=f"reconcile:{sub_id}:{int(end)}",
+                      status="active", interval=interval)
+        acct["paddle_reconciled_at"] = int(now)
+        _save_accounts(data, strict=True)
+        return {"ok": True, "changed": before != plan
+                or not gift_on, "plan": str(acct.get("plan")),
+                "source": "paddle_api"}
+
+
+# --- Backup snapshot + S3/R2 via env (SigV4, zero dipendenze) ---
+_BACKUP_S3_TRANSPORT = None  # test: callable(url, headers, body)
+
+
+def _backup_snapshot() -> dict[str, Any]:
+    """Snapshot esportabile dati account/eventi (no clip, no env).
+
+    Contiene dati personali: solo owner o bucket privato env."""
+    snap: dict[str, Any] = {"version": VERSION,
+                            "created_at": time.time(), "files": {}}
+    for name in ("accounts.json", "events.json",
+                 "youtube_tokens.json", "owner_revoked.json"):
+        path = DATA_DIR / name
+        try:
+            if path.is_file():
+                snap["files"][name] = safe_json_loads(
+                    path.read_bytes())
+        except Exception:
+            snap["files"][name] = None
+    return snap
+
+
+def _restore_snapshot(snap: Any) -> dict[str, Any]:
+    """Restore owner da snapshot: valida forma, copia pre-restore
+    accanto ai file, scrittura atomica. Mai restore parziale
+    silenzioso: accounts.json valido obbligatorio."""
+    if not isinstance(snap, dict) \
+            or not isinstance(snap.get("files"), dict):
+        return {"ok": False, "error": "Snapshot non valido."}
+    files = snap["files"]
+    if not isinstance(files.get("accounts.json"), dict):
+        return {"ok": False,
+                "error": "Snapshot senza accounts.json valido: "
+                         "niente ripristinato."}
+    restored = []
+    for name in ("accounts.json", "events.json",
+                 "youtube_tokens.json", "owner_revoked.json"):
+        content = files.get(name)
+        if not isinstance(content, dict):
+            continue
+        path = DATA_DIR / name
+        try:
+            if path.is_file():
+                shutil.copyfile(
+                    path, DATA_DIR / (name + ".pre-restore"))
+            _write_json_atomic(path, content, backup=True,
+                               fsync=True)
+            restored.append(name)
+        except OSError:
+            return {"ok": False, "restored": restored,
+                    "error": f"Restore interrotto su {name}: "
+                             "controlla il disco e riprova."}
+    return {"ok": True, "restored": restored,
+            "message": "Snapshot ripristinato. Riavvia il server "
+                       "per ricaricare tutto in modo pulito."}
+
+
+def _s3_backup_config() -> dict[str, str]:
+    return {
+        "endpoint": os.getenv("BACKUP_S3_ENDPOINT", "").strip().rstrip("/"),
+        "bucket": os.getenv("BACKUP_S3_BUCKET", "").strip(),
+        "access_key": os.getenv(
+            "BACKUP_S3_ACCESS_KEY_ID", "").strip(),
+        "secret_key": os.getenv(
+            "BACKUP_S3_SECRET_ACCESS_KEY", "").strip(),
+        "region": os.getenv("BACKUP_S3_REGION", "auto").strip()
+        or "auto",
+        "prefix": os.getenv("BACKUP_S3_PREFIX", "clipforge/")
+        .strip().lstrip("/"),
+    }
+
+
+def _backup_upload_s3(body: bytes, key_name: str) -> dict[str, Any]:
+    """PUT SigV4 path-style su S3/R2 compatibile, solo env.
+
+    R2: endpoint https://<account>.r2.cloudflarestorage.com,
+    region auto. Chiavi solo in header firmati, mai loggate."""
+    cfg = _s3_backup_config()
+    if not all(cfg[k] for k in
+               ("endpoint", "bucket", "access_key", "secret_key")):
+        return {"ok": False, "code": "backup_not_configured",
+                "error": "Backup esterno non configurato (env "
+                         "BACKUP_S3_* assenti)."}
+    if not cfg["endpoint"].startswith("https://"):
+        return {"ok": False, "code": "backup_bad_endpoint",
+                "error": "BACKUP_S3_ENDPOINT deve essere https."}
+    host = urlparse(cfg["endpoint"]).netloc
+    path = "/" + cfg["bucket"] + "/" + quote(
+        cfg["prefix"] + key_name, safe="/")
+    now = datetime.now(timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(body).hexdigest()
+    headers = {"host": host, "x-amz-content-sha256": payload_hash,
+               "x-amz-date": amz_date,
+               "content-type": "application/json"}
+    signed = ";".join(sorted(headers))
+    canonical = "\n".join(
+        ["PUT", path, "",
+         "".join(f"{k}:{headers[k]}\n" for k in sorted(headers)),
+         signed, payload_hash])
+    scope = f"{date_stamp}/{cfg['region']}/s3/aws4_request"
+    to_sign = "\n".join(
+        ["AWS4-HMAC-SHA256", amz_date, scope,
+         hashlib.sha256(canonical.encode()).hexdigest()])
+
+    def _hmac(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+    signing = _hmac(_hmac(_hmac(_hmac(
+        ("AWS4" + cfg["secret_key"]).encode(), date_stamp),
+        cfg["region"]), "s3"), "aws4_request")
+    signature = hmac.new(signing, to_sign.encode(),
+                         hashlib.sha256).hexdigest()
+    headers["Authorization"] = (
+        f"AWS4-HMAC-SHA256 Credential={cfg['access_key']}/{scope}, "
+        f"SignedHeaders={signed}, Signature={signature}")
+    url = cfg["endpoint"] + path
+    try:
+        if _BACKUP_S3_TRANSPORT is not None:
+            status = int(_BACKUP_S3_TRANSPORT(url, headers, body))
+        else:
+            req = urllib.request.Request(
+                url, data=body, method="PUT", headers=headers)
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                status = int(resp.status)
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "code": f"backup_http_{exc.code}",
+                "error": "Upload backup rifiutato dal provider."}
+    except Exception:
+        return {"ok": False, "code": "backup_unreachable",
+                "error": "Provider backup non raggiungibile."}
+    if status not in {200, 201, 204}:
+        return {"ok": False, "code": f"backup_http_{status}",
+                "error": "Upload backup non riuscito."}
+    return {"ok": True, "key": cfg["prefix"] + key_name,
+            "bytes": len(body)}
+
+
+def backup_now_external() -> dict[str, Any]:
+    body = json.dumps(_backup_snapshot(),
+                      ensure_ascii=False).encode()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return _backup_upload_s3(body, f"snapshot-{stamp}.json")
+
+
+def _backup_loop() -> None:
+    interval = _env_int("BACKUP_INTERVAL_SECONDS", 21600, 900,
+                        7 * 86400)
+    while True:
+        time.sleep(interval)
+        try:
+            if all(_s3_backup_config()[k] for k in
+                   ("endpoint", "bucket", "access_key",
+                    "secret_key")):
+                backup_now_external()
+        except Exception:
+            pass
+
+
+# --- Watchdog coda: mai 1di1 bloccato a 0% in silenzio ---------
+JOB_STALE_SECONDS = _env_int("JOB_STALE_SECONDS", 1800, 300, 86400)
+_WATCHDOG_STARTED = threading.Event()
+
+
+def _record_job_duration(seconds: float) -> None:
+    """Durate reali job completati, persistite per ETA onesta
+    anche dopo restart (mediana, cap 24 campioni)."""
+    try:
+        _JOB_DURATIONS.append(max(5.0, float(seconds)))
+    except Exception:
+        return
+    try:
+        _write_json_atomic(
+            DATA_DIR / "job_durations.json",
+            {"durations": list(_JOB_DURATIONS)[-24:]},
+            backup=False, fsync=False)
+    except Exception:
+        pass
+
+
+def _load_job_durations() -> None:
+    try:
+        data = _read_json_dict(DATA_DIR / "job_durations.json")
+        vals = data.get("durations") if isinstance(data, dict) else None
+        if isinstance(vals, list):
+            for v in vals[-24:]:
+                f = _safe_float(v)
+                if 5.0 <= f <= 86400:
+                    _JOB_DURATIONS.append(f)
+    except Exception:
+        pass
+
+
+def _queue_watchdog_once(now: float | None = None) -> dict[str, Any]:
+    """Un giro di watchdog (testabile senza thread).
+
+    - Coda non vuota e nessun worker vivo: respawn + notify.
+    - Job attivo senza heartbeat da JOB_STALE_SECONDS: messaggio
+      leggibile all'utente e, se altri aspettano in coda, worker
+      extra (cap MAX_WORKERS+2) cosi' la coda non resta ferma
+      dietro un job appeso. Il thread appeso non e' uccidibile
+      in sicurezza: niente kill finto."""
+    now = time.time() if now is None else now
+    actions: list[str] = []
+    with _JOB_COND:
+        queued = list(_JOB_DEQUE)
+    with JOBS_LOCK:
+        jobs = list(JOBS.values())
+    active = [j for j in jobs if j.status in
+              {"downloading", "analyzing", "rendering"}]
+    alive = _workers_alive()
+    if queued and alive == 0:
+        _spawn_job_worker()
+        actions.append("respawn_worker")
+        with _JOB_COND:
+            _JOB_COND.notify_all()
+    stale = [j for j in active
+             if now - max(_safe_float(getattr(j, "heartbeat_at", 0)),
+                          _safe_float(j.updated_at)) > JOB_STALE_SECONDS]
+    for job in stale:
+        msg = ("Sta impiegando piu' del solito: il lavoro continua "
+               "e le clip pronte restano qui sotto. Se resta fermo "
+               "ancora a lungo, annullalo e rimetti il video: "
+               "i crediti non usati ti vengono rimborsati.")
+        if job.message != msg:
+            with JOBS_LOCK:
+                job.message = msg
+                job.updated_at = now
+            save_job(job)
+            actions.append(f"stale_message:{job.id}")
+    if queued and stale and alive < MAX_WORKERS + 2:
+        _spawn_job_worker()
+        actions.append("extra_worker_for_queue")
+        with _JOB_COND:
+            _JOB_COND.notify_all()
+    if queued and not active and alive > 0:
+        # Orfano in coda con worker libero (notify persa): sveglia.
+        oldest = min(_safe_float(j.queued_at) or now for j in queued)
+        if now - oldest > 60:
+            with _JOB_COND:
+                _JOB_COND.notify_all()
+            actions.append("notify_orphan_queue")
+    return {"ok": True, "queued": len(queued),
+            "active": len(active), "workers_alive": alive,
+            "stale": [j.id for j in stale], "actions": actions}
+
+
+def _queue_watchdog_loop() -> None:
+    interval = _env_int("JOB_WATCHDOG_SECONDS", 15, 5, 300)
+    while True:
+        time.sleep(interval)
+        try:
+            _queue_watchdog_once()
+        except Exception:
+            pass
+
+
+def _start_queue_watchdog() -> None:
+    if _WATCHDOG_STARTED.is_set():
+        return
+    _WATCHDOG_STARTED.set()
+    _load_job_durations()
+    threading.Thread(target=_queue_watchdog_loop,
+                     name="clipforge-watchdog", daemon=True).start()
+    if all(_s3_backup_config()[k] for k in
+           ("endpoint", "bucket", "access_key", "secret_key")):
+        threading.Thread(target=_backup_loop,
+                         name="clipforge-backup", daemon=True).start()
+
+
+def cancel_job(job) -> tuple[int, dict[str, Any]]:
+    """Cancel leggibile: in coda rimozione+rimborso subito;
+    attivo flag cooperativo (si ferma alla prossima milestone,
+    rimborso dal worker); terminale errore chiaro."""
+    if job.status in {"done", "error"}:
+        return 409, {"ok": False, "code": "already_finished",
+                     "error": "Questo lavoro e' gia' finito: "
+                              "non c'e' niente da annullare."}
+    if job.status == "queued":
+        with _JOB_COND:
+            in_deque = job in _JOB_DEQUE
+            if in_deque:
+                _JOB_DEQUE.remove(job)
+        if not in_deque:
+            job.cancel_requested = True
+            save_job(job)
+            return 200, {"ok": True, "code": "cancel_requested",
+                         "message": "Annullamento richiesto: si "
+                                    "ferma appena possibile."}
+        with JOBS_LOCK:
+            job.cancel_requested = True
+            job.status = "error"
+            job.error = "Lavoro annullato da te prima dell'avvio."
+            job.message = "Lavoro annullato"
+            job.updated_at = time.time()
+            job.heartbeat_at = time.time()
+        try:
+            _restore_refund(job)
+            if job.pending_refunds:
+                _retry_pending_refunds(job)
+        except Exception:
+            pass
+        save_job(job)
+        return 200, {"ok": True, "code": "cancelled_queued",
+                     "message": "Lavoro annullato prima dell'avvio: "
+                                "nessun credito consumato."}
+    job.cancel_requested = True
+    with JOBS_LOCK:
+        job.message = "Annullamento in corso..."
+        job.updated_at = time.time()
+    save_job(job)
+    return 200, {"ok": True, "code": "cancel_requested",
+                 "message": "Annullamento richiesto: il lavoro si "
+                            "ferma alla prossima fase e i crediti "
+                            "non usati ti vengono rimborsati."}
+
+
+def resume_job(job) -> tuple[int, dict[str, Any]]:
+    """Resume di un job error/interrotto con sorgente su disco:
+    riusa checkpoint/clip gia' fatte via process_job esistente."""
+    if job.status in {"queued", "downloading", "analyzing",
+                      "rendering"}:
+        return 409, {"ok": False, "code": "already_running",
+                     "error": "Questo lavoro e' gia' in corso."}
+    if job.status == "done" and job.clips:
+        return 409, {"ok": False, "code": "already_done",
+                     "error": "Questo lavoro e' gia' pronto: "
+                              "le clip sono qui sotto."}
+    job_dir = _job_dir(job.id)
+    has_source = job_dir.is_dir() and any(
+        (job_dir / name).is_file()
+        for name in os.listdir(job_dir)
+        if name.startswith("source."))
+    if not has_source:
+        return 409, {"ok": False, "code": "source_gone",
+                     "error": "Il file sorgente non e' piu' sul "
+                              "server: rimetti il video per "
+                              "ricreare le clip."}
+    job.cancel_requested = False
+    job.error = None
+    job.progress = 0
+    job.attempts = max(0, _safe_int(getattr(job, "attempts", 0))) + 1
+    if submit_job(job):
+        return 200, {"ok": True, "code": "resumed",
+                     "message": "Lavoro rimesso in coda: riprende "
+                                "da dove era rimasto."}
+    return 507, {"ok": False, "code": "save_failed",
+                 "error": "Non sono riuscito a rimettere il lavoro "
+                          "in coda (spazio sul server). Riprova tra "
+                          "poco."}
+
+
 
 
 # --- Programmazioni legacy onorate, niente nuove Free/Creator ---
@@ -17390,7 +18195,7 @@ if LEGAL_OWNER_EMAIL and not re.fullmatch(
     LEGAL_OWNER_EMAIL = ""  # mai pubblicare un contatto rotto/inventato
 LEGAL_OWNER_VAT = os.getenv("LEGAL_OWNER_VAT", "").strip()[:40]
 LEGAL_OWNER_ADDRESS = os.getenv("LEGAL_OWNER_ADDRESS", "").strip()[:200]
-LEGAL_UPDATED = "20 dicembre 2026"
+LEGAL_UPDATED = "30 dicembre 2026"
 FAVICON_SVG = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
                "<rect width='64' height='64' rx='12' fill='#faf6ee'/>"
                "<text x='32' y='43' font-family='Arial' font-size='27' "
@@ -17716,14 +18521,34 @@ def _legal_esc(text: str) -> str:
 
 
 def _legal_contact_line() -> str:
+    # CF2-DESIGN-C: nessun dato inventato. Finche' i campi titolare
+    # (nome del titolare legale, sede, P.IVA/codice fiscale, contatto,
+    # dominio definitivo) non sono completi in env, la pagina lo
+    # dichiara invece di mostrare un placeholder come fosse vero.
+    if not legal_ready():
+        bits = []
+        if LEGAL_OWNER_NAME not in {"", "ClipForge"}:
+            bits.append("Titolare del servizio: <b>"
+                        + _legal_esc(LEGAL_OWNER_NAME) + "</b>.")
+        if LEGAL_OWNER_ADDRESS:
+            bits.append(f"Sede: {_legal_esc(LEGAL_OWNER_ADDRESS)}.")
+        if LEGAL_OWNER_VAT:
+            bits.append("Partita IVA / codice fiscale: "
+                        + _legal_esc(LEGAL_OWNER_VAT) + ".")
+        if LEGAL_OWNER_EMAIL:
+            e = _legal_esc(LEGAL_OWNER_EMAIL)
+            bits.append(
+                f'Contatti e segnalazioni: <a href="mailto:{e}">{e}</a>.')
+        bits.append(
+            "I dati completi del titolare (nome, sede, partita IVA o "
+            "codice fiscale e contatto) saranno pubblicati in questa "
+            "pagina prima dell'attivazione dei pagamenti.")
+        return " ".join(bits)
     bits = [f"Titolare del servizio: <b>{_legal_esc(LEGAL_OWNER_NAME)}</b>."]
-    if LEGAL_OWNER_ADDRESS:
-        bits.append(f"Sede: {_legal_esc(LEGAL_OWNER_ADDRESS)}.")
-    if LEGAL_OWNER_VAT:
-        bits.append(f"Partita IVA / codice fiscale: {_legal_esc(LEGAL_OWNER_VAT)}.")
-    if LEGAL_OWNER_EMAIL:
-        e = _legal_esc(LEGAL_OWNER_EMAIL)
-        bits.append(f'Contatti e segnalazioni: <a href="mailto:{e}">{e}</a>.')
+    bits.append(f"Sede: {_legal_esc(LEGAL_OWNER_ADDRESS)}.")
+    bits.append(f"Partita IVA / codice fiscale: {_legal_esc(LEGAL_OWNER_VAT)}.")
+    e = _legal_esc(LEGAL_OWNER_EMAIL)
+    bits.append(f'Contatti e segnalazioni: <a href="mailto:{e}">{e}</a>.')
     return " ".join(bits)
 
 
@@ -17731,7 +18556,7 @@ def _legal_email_ref() -> str:
     if LEGAL_OWNER_EMAIL:
         e = _legal_esc(LEGAL_OWNER_EMAIL)
         return f'a <a href="mailto:{e}">{e}</a>'
-    return "al titolare del servizio (contatti in aggiornamento)"
+    return ("al titolare del servizio (il contatto sarà pubblicato in questa pagina prima dell'attivazione dei pagamenti)")
 
 
 def legal_page(kind: str, base: str = "") -> str:
@@ -17754,7 +18579,7 @@ minorenne, usa il servizio solo con il consenso di un genitore o tutore;
 gli abbonamenti a pagamento devono essere acquistati da un maggiorenne.</p>
 <h2>Eliminazione dell'account</h2>
 <p>Puoi eliminare l'account in qualsiasi momento dal sito.
-L'eliminazione è <b>irreversibile</b>: progetti, clip, calendario e
+L'eliminazione è <b>irreversibile</b>: progetti, clip, pubblicazioni e
 dati personali vengono cancellati, il canale YouTube viene scollegato
 e un eventuale abbonamento a pagamento viene <b>annullato subito</b>
 (non a fine periodo, senza rimborso automatico del periodo residuo).
@@ -17789,13 +18614,13 @@ qualita' 720p, niente watermark, progetti 7 giorni. ZIP,
 collegamento YouTube, titoli AI, descrizioni AI, multi-canale e
 storico pubblicazioni non inclusi.</li>
 <li><b>Creator</b> €12 al mese o €99 all'anno IVA inclusa: 300 minuti,
-30 video e 45 clip esportabili al mese, qualita' 1080p, ZIP,
+30 video e 45 clip esportabili al mese, fino a 1080p se la sorgente lo consente, ZIP,
 priorita', progetti 30 giorni, collegamento di 1 canale YouTube,
 pubblicazione manuale immediata, 3 proposte titolo AI per clip ed
-esiti delle pubblicazioni manuali. Programmazione automatica,
+esiti delle pubblicazioni immediate (lo storico completo è incluso solo in Pro). Programmazione automatica,
 descrizioni/hashtag/keyword AI e multi-canale non inclusi.</li>
 <li><b>Pro</b> €24 al mese o €199 all'anno IVA inclusa: 900 minuti,
-60 video e 120 clip esportabili al mese, qualita' 1080p, ZIP,
+60 video e 120 clip esportabili al mese, fino a 1080p se la sorgente lo consente, ZIP,
 priorita' massima, progetti 90 giorni, pubblicazione YouTube
 immediata e programmazione automatica data e ora, fino a 5 canali
 YouTube collegati, 3 proposte titolo AI per clip,
@@ -17963,7 +18788,7 @@ finché non elimini l'account.</p>
 <li><b>Progetti e clip:</b> 7 giorni nel piano Free, 30 giorni in
 Creator, 90 giorni in Pro, poi eliminazione.</li>
 <li><b>Dati account:</b> finché l'account è attivo. Se elimini
-l'account, progetti, clip, calendario, collegamento YouTube ed eventi
+l'account, progetti, clip, pubblicazioni, collegamento YouTube ed eventi
 associati alla tua email vengono cancellati e l'abbonamento annullato
 subito; le clip già su YouTube restano sul tuo canale.</li>
 <li><b>Presenza online:</b> rimossa subito al logout e, senza segnali,
@@ -18687,6 +19512,117 @@ INDEX_HTML = (
     "[aria-invalid=\"true\"]{border-color:#9c2b1b!important}\n"
     "@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto!important}}\n"
     "</style>\n"
+    "<style id=\"cf2-design\">\n"
+    "/* CF2-DESIGN-C: strato finale, premium adulto chiaro. */\n"
+    ":root{--bg:#faf6ee;--panel:#ffffff;--panel2:#f4ecdc;--line:#ddd0b8;--line2:#c3ae85;--text:#211c14;--muted:#5f5138;--gold:#8a6d2f;--gold2:#7a5f24;--beige:#e8dcc3;--green:#1e7a3c;--red:#b3261e;color-scheme:light}\n"
+    "html{scroll-behavior:smooth}\n"
+    "body{background:#faf6ee;color:#211c14;font-family:Inter,system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif}\n"
+    "body:before{background:#faf6ee;background-image:none}\n"
+    "#auracanvas,#spot{display:none!important}\n"
+    ".wrap{max-width:1140px;padding:0 20px}\n"
+    "nav{position:sticky;top:0;z-index:50;background:#faf6ee;border-bottom:1px solid #ddd0b8;padding:14px 0;margin:0}\n"
+    ".logo{text-transform:none;letter-spacing:-.5px;color:#211c14;font-size:24px}\n"
+    ".logo span{background:none;-webkit-background-clip:initial;background-clip:initial;color:#8a6d2f}\n"
+    ".logo small{color:#6b5d45;letter-spacing:.18em}\n"
+    ".navlinks{display:flex;gap:20px;color:#4d4230}\n"
+    ".navlinks a{min-height:44px;display:inline-flex;align-items:center;color:#4d4230;text-decoration:none}\n"
+    ".navlinks a:after{display:none}\n"
+    ".navlinks a:hover{color:#211c14;text-decoration:underline;text-underline-offset:4px}\n"
+    ".authbox{display:flex;gap:8px;align-items:center;flex-wrap:wrap}\n"
+    ".hero{display:grid;grid-template-columns:1.12fr .88fr;column-gap:48px;align-items:center;text-align:left;padding:64px 0 48px;animation:none}\n"
+    ".hero>*{grid-column:1}\n"
+    ".hero .badge{justify-self:start;background:#fff;border:1px solid #ddd0b8;color:#5f5138;text-transform:none;letter-spacing:0;font-size:13px;font-weight:650}\n"
+    ".hero h1{font-size:clamp(36px,5vw,58px);line-height:1.06;letter-spacing:-.02em;text-transform:none;font-weight:850;margin:18px 0 14px;max-width:640px;color:#211c14}\n"
+    ".hero h1 em{background:none;-webkit-background-clip:initial;background-clip:initial;filter:none;color:#8a6d2f;font-style:normal}\n"
+    ".hero p{margin:0;opacity:1;animation:none;color:#4d4230;font-size:17.5px;line-height:1.65;max-width:600px}\n"
+    ".pills{justify-content:flex-start;margin-top:22px}\n"
+    ".pill{background:#fff;border:1px solid #ddd0b8;color:#4d4230;padding:8px 13px;margin:0;font-size:13.5px}\n"
+    ".hero-cta{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:26px}\n"
+    ".goldline{grid-column:1/-1;height:1px;background:#c3ae85;width:auto;margin:44px 0 0;animation:none}\n"
+    ".hero-mock{grid-column:2;grid-row:1/7;margin:0;justify-self:center;width:min(300px,100%)}\n"
+    ".mock-phone{background:#211c14;border:1px solid #c3ae85;border-radius:26px;padding:10px;box-shadow:0 24px 60px rgba(90,70,35,.18)}\n"
+    ".mock-top{background:#e8dcc3;color:#4d4230;border-radius:18px 18px 6px 6px;min-height:150px;display:flex;align-items:center;justify-content:center;font-weight:800;letter-spacing:.06em;text-transform:uppercase;font-size:13px}\n"
+    ".mock-sub{background:#fff;color:#211c14;text-align:center;font-weight:900;letter-spacing:.04em;padding:9px 6px;margin:6px 14px;border-radius:8px;font-size:15px;position:relative;z-index:1}\n"
+    ".mock-bottom{background:#3a332a;color:#e8dcc3;border-radius:6px 6px 18px 18px;min-height:190px;display:flex;align-items:center;justify-content:center;font-weight:800;letter-spacing:.06em;text-transform:uppercase;font-size:13px}\n"
+    ".hero-mock figcaption{text-align:center;color:#5f5138;font-size:13.5px;margin-top:12px;line-height:1.5}\n"
+    ".marquee{display:none}\n"
+    ".studio,.cal,.card,.clip,.plan,.modal .box,details{background:#fff;border:1px solid #ddd0b8;border-radius:16px;box-shadow:0 10px 32px rgba(90,70,35,.08);backdrop-filter:none;-webkit-backdrop-filter:none;color:#211c14}\n"
+    ".studio,.cal{padding:30px;margin-top:40px}\n"
+    "section.block{padding:56px 0 8px}\n"
+    "section.block h2{color:#211c14;letter-spacing:-.02em}\n"
+    "section.block .lead,.card p,details p,.meta,.estimate{color:#5f5138}\n"
+    ".card .ico{color:#8a6d2f;font-weight:900}\n"
+    ".stepnum{color:#8a6d2f}\n"
+    ".btn{background:#fff;border:1px solid #a68f5f;color:#211c14;border-radius:12px;min-height:48px;display:inline-flex;align-items:center;justify-content:center;box-shadow:none;backdrop-filter:none}\n"
+    ".btn:hover{border-color:#7a5f24}\n"
+    ".btn.primary,.cta,.dl{background:#7a5f24;border:1px solid #7a5f24;color:#fff;box-shadow:none}\n"
+    ".btn.primary:hover,.cta:hover:not(:disabled){background:#6b5220}\n"
+    ".btn:disabled,.cta:disabled{opacity:.6;cursor:wait}\n"
+    "input,select,textarea{background:#fff!important;color:#211c14!important;border:1px solid #a68f5f;border-radius:12px;color-scheme:light}\n"
+    "input:focus,select:focus,textarea:focus{border-color:#7a5f24;box-shadow:0 0 0 3px rgba(138,109,47,.25);outline:none}\n"
+    ".drop{background:#fffdf8;border:1.5px dashed #a68f5f;color:#5f5138;border-radius:16px}\n"
+    ".drop b{color:#211c14}\n"
+    ".drop:hover,.drop.over{border-color:#7a5f24;background:#f7f0e1;color:#211c14}\n"
+    ".credits{background:#fff;border:1px solid #ddd0b8;border-radius:16px;padding:18px;display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px 20px;align-items:center;color:#211c14}\n"
+    ".credits .bar2{display:block;width:100%;min-width:0;height:10px;background:#e8dcc3;border-radius:99px;overflow:hidden;margin-top:6px}\n"
+    ".credits .bar2 i{display:block;height:100%;background:#8a6d2f}\n"
+    ".credits.low{border-color:#b3261e;background:#fff8f6}\n"
+    ".progress{background:#fffdf8;border:1px solid #ddd0b8;border-radius:16px}\n"
+    ".bar{background:#e8dcc3}\n"
+    ".bar i{background:#8a6d2f}\n"
+    ".phase{color:#5f5138}\n"
+    ".phase.active,.phase.done{color:#211c14}\n"
+    ".phase i{background:#fff;border-color:#c3ae85}\n"
+    ".phase.active i{border-color:#7a5f24;box-shadow:0 0 0 4px rgba(138,109,47,.18);animation:none}\n"
+    ".phase.done i{border-color:#1e7a3c;background:#eef7f0}\n"
+    ".status{background:#f7f0e1;border:1px solid #ddd0b8;border-radius:12px;padding:13px 15px;color:#211c14}\n"
+    ".status:empty{display:none}\n"
+    ".status.err{background:#fdf0ef;border-color:#b3261e;color:#7a1a14;font-weight:650}\n"
+    ".status.ok{background:#eef7f0;border-color:#1e7a3c;color:#14532a;font-weight:650}\n"
+    ".cal-msg{color:#5f5138}\n"
+    ".billing-toggle{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin:18px 0 26px}\n"
+    ".plans3{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;align-items:stretch}\n"
+    ".plan{padding:28px;display:flex;flex-direction:column}\n"
+    ".plan.creator{border:2px solid #8a6d2f;box-shadow:0 16px 44px rgba(90,70,35,.14)}\n"
+    ".plan .tag{background:#7a5f24;color:#fff;border-radius:99px}\n"
+    ".price{color:#211c14}\n"
+    ".price small{color:#5f5138}\n"
+    ".plan-numbers{display:grid!important;grid-template-columns:repeat(3,1fr)!important;gap:8px}\n"
+    ".plan-numbers div{background:#f7f0e1;border:1px solid #d8c9a8;border-radius:10px}\n"
+    ".plan-numbers b{color:#211c14}\n"
+    ".feat li{color:#211c14}\n"
+    ".feat li.off{color:#6b5d45}\n"
+    ".feat .ck{color:#1e7a3c}\n"
+    ".feat .xx{color:#b3261e}\n"
+    ".plan .btn{margin-top:auto;width:100%}\n"
+    ".faq-piani,.faq{max-width:820px;margin:34px auto 0}\n"
+    "details{padding:6px 20px;margin-bottom:11px}\n"
+    "summary{font-weight:750;cursor:pointer;min-height:48px;display:flex;align-items:center;color:#211c14}\n"
+    "footer{border-top:1px solid #ddd0b8;color:#5f5138;margin-top:64px}\n"
+    "footer a{color:#7a5f24}\n"
+    ".modal{background:rgba(33,28,20,.55)}\n"
+    ".modal p{color:#4d4230}\n"
+    ":focus-visible{outline:3px solid #7a5f24;outline-offset:2px}\n"
+    ".skip:focus{background:#fff;color:#211c14}\n"
+    "@media(max-width:900px){.plans3{grid-template-columns:1fr}.plan.creator{order:-1}}\n"
+    "@media(max-width:760px){\n"
+    " .wrap{padding:0 16px}\n"
+    " nav{flex-wrap:wrap;gap:8px 14px;padding:12px 0}\n"
+    " .navlinks{display:flex;order:3;width:100%;gap:16px;overflow-x:auto}\n"
+    " .hero{grid-template-columns:1fr;padding:40px 0 32px}\n"
+    " .hero>*{grid-column:1}\n"
+    " .hero-mock{grid-column:1;grid-row:auto;margin-top:30px;width:min(260px,100%)}\n"
+    " .studio,.cal{padding:20px 16px}\n"
+    " .cards,.grid2{grid-template-columns:1fr}\n"
+    " .billing-toggle .btn{flex:1}\n"
+    " .plan-numbers b{font-size:24px}\n"
+    " .credits{grid-template-columns:1fr}\n"
+    " .phases{grid-template-columns:repeat(4,1fr)}\n"
+    " .phase{font-size:11px}\n"
+    " .hero-cta .btn{flex:1}\n"
+    "}\n"
+    "@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}html{scroll-behavior:auto}}\n"
+    "</style>\n"
     "</head>\n"
     "<body>\n"
     "\n"
@@ -18695,16 +19631,16 @@ INDEX_HTML = (
     "<div class=\"wrap\">\n"
     "<nav aria-label=\"Principale\">\n"
     "  <div class=\"logo\">Clip<span>Forge</span><small>SHORT AUTOMATICI</small></div>\n"
-    "  <div class=\"navlinks\"><a href=\"#studio\">Crea clip</a><a href=\"#calendario\">Programma</a><a href=\"#come\">Come funziona</a><a href=\"#piani\">Piani</a></div>\n"
-    "  <span id=\"authbox\" class=\"authbox\"></span>\n"
+    "  <div class=\"navlinks\"><a href=\"#studio\">Crea clip</a><a href=\"#come\">Come funziona</a><a href=\"/prezzi\">Piani</a></div>\n"
+    "  <span id=\"authbox\" class=\"authbox\"><a class=\"btn primary\" href=\"/login\">Accedi con Google</a></span>\n"
     "</nav>\n"
     "\n"
     "<header class=\"hero\">\n"
     "  <span class=\"badge\">Momenti forti · Facecam automatica · Sottotitoli parola per parola</span>\n"
     "  <h1>Un video lungo. <em>Short pronti.</em> Zero montaggio.</h1>\n"
-    "  <p>Carica il video. Momenti forti, streamer inquadrato, sottotitoli pronti. Fino a 60 minuti gratis al mese. Minimo 3 crediti per video. Zero watermark.</p>\n"
-    "  <div class=\"pills\"><span class=\"pill\">Fino a 60 minuti gratis</span><span class=\"pill\">Video fino a 2 ore · Creator/Pro</span><span class=\"pill\">Solo le migliori</span><span class=\"pill\">1080p · 9:16</span><span class=\"pill\">Sottotitoli max 4 parole</span><span class=\"pill\">Titoli pronti</span><span class=\"pill\">Pubblicazione YouTube automatica · Pro</span></div>\n"
-    "  <div style=\"display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:28px\"><a class=\"btn primary\" href=\"/api/auth/login\">Inizia gratis con Google</a><a class=\"btn\" href=\"#piani\">Vedi i piani</a><span class=\"meta\">Nessuna carta per il Free.</span></div>\n"
+    "  <p>Carica il file del tuo video: troviamo i momenti forti e creiamo Short 9:16 con streamer sopra, gameplay sotto e sottotitoli parola per parola. Fino a 60 minuti gratis al mese, zero watermark.</p>\n"
+    "  <div class=\"pills\"><span class=\"pill\">60 minuti gratis al mese</span><span class=\"pill\">Video fino a 2 ore · Creator/Pro</span><span class=\"pill\">Facecam automatica</span><span class=\"pill\">Fino a 1080p con Creator/Pro, se la sorgente lo consente</span><span class=\"pill\">Sottotitoli max 4 parole</span><span class=\"pill\">Titoli AI · Creator/Pro</span><span class=\"pill\">YouTube: Creator pubblica subito · Pro programma</span></div>\n"
+    "  <div class=\"hero-cta\"><a class=\"btn primary\" href=\"/login\">Inizia gratis con Google</a><a class=\"btn\" href=\"/prezzi\">Vedi i piani</a><span class=\"meta\">Nessuna carta per il Free.</span></div><figure class=\"hero-mock\" role=\"img\" aria-label=\"Anteprima del layout: streamer sopra a tutta larghezza, gameplay sotto, sottotitoli grandi parola per parola\"><div class=\"mock-phone\" aria-hidden=\"true\"><div class=\"mock-top\">Streamer</div><div class=\"mock-sub\">MAX 4 PAROLE</div><div class=\"mock-bottom\">Gameplay</div></div><figcaption>Streamer sopra, gameplay sotto, sottotitoli parola per parola.</figcaption></figure>\n"
     "  <div class=\"goldline\" aria-hidden=\"true\"></div>\n"
     "</header>\n"
     "<div class=\"marquee\" aria-hidden=\"true\"><div class=\"track\"><span>Momenti forti — <b>Facecam automatica</b> — Sottotitoli parola per parola — <b>1080p</b> — Titoli pronti — <b>Programma su YouTube</b> — </span><span>Momenti forti — <b>Facecam automatica</b> — Sottotitoli parola per parola — <b>1080p</b> — Titoli pronti — <b>Programma su YouTube</b> — </span></div></div>\n"
@@ -18725,12 +19661,14 @@ INDEX_HTML = (
     "    <label for=\"file\">File video</label>\n"
     "    <div class=\"drop\" id=\"drop\" tabindex=\"0\" role=\"button\" aria-disabled=\"true\" aria-label=\"Scegli il file video da caricare\"><b>Trascina il video</b><br>o tocca per sceglierlo · MP4 · WebM · MKV · MOV · TS · AVI · MTS · max 512 MB Free · 1024 MB Creator · 1500 MB Pro, 2 ore (Creator/Pro)<br><span id=\"filename\"></span><input id=\"file\" type=\"file\" disabled tabindex=\"-1\" aria-hidden=\"true\" accept=\"video/*,.mkv,.mov,.m4v,.ts,.avi,.mts,.m2ts,.wmv,.flv,.mpg,.mpeg,.ogv,.3gp\"></div>\n"
     "    <p class=\"meta\" style=\"margin-top:9px\">Sottotitoli automatici, parola per parola. Serve un video con audio.</p>\n"
+    "    <p class=\"meta\" style=\"margin-top:9px\">Consigliato: file originale 1080p o superiore, senza sottotitoli gia' bruciati nel video: le clip escono piu' nitide.</p>\n"
+    "    <details style=\"margin-top:10px\"><summary>Hai un link? (Twitch, Kick o MP4 diretto)</summary><p class=\"meta\">Caricare il file resta il modo migliore. Da link: VOD/clip Twitch e Kick pubblici o file MP4/WebM/MOV diretto. I link YouTube sono solo un tentativo, senza garanzia: se non riesce, carica il file.</p><input type=\"url\" id=\"importurl\" placeholder=\"https://...\" autocomplete=\"off\" style=\"width:100%\"><button class=\"cta\" id=\"importgo\" type=\"button\">Crea le clip dal link</button><p class=\"meta\" id=\"importmsg\" role=\"status\" aria-live=\"polite\"></p></details>\n"
     "    <div class=\"filecost\" id=\"filecost\" tabindex=\"-1\" role=\"status\" aria-live=\"polite\"><b>Minuti arrotondati per eccesso, minimo 3 minuti per video.</b></div>\n"
     "  </div>\n"
     "\n"
     "  <div class=\"grid2\">\n"
     "    <div><label for=\"layout\">Layout</label><select id=\"layout\">\n"
-    "      <option value=\"split\" selected>Streamer in alto a destra · gameplay grande</option>\n"
+    "      <option value=\"split\" selected>Streamer sopra · gameplay sotto (consigliato)</option>\n"
     "      <option value=\"blur\">Video intero · sfondo sfocato</option>\n"
     "      <option value=\"crop\">Riempimento verticale</option></select></div>\n"
     "    <div><label for=\"sublang\">Lingua della voce</label><select id=\"sublang\">\n"
@@ -18798,8 +19736,8 @@ INDEX_HTML = (
     "  <p class=\"lead\">Niente da installare. Il lavoro lo fa il server.</p>\n"
     "  <div class=\"cards\">\n"
     "    <div class=\"card\"><div class=\"stepnum\">PASSO 1</div><div class=\"ico\" aria-hidden=\"true\">1</div><h3>Accedi</h3><p>Con Google. Crediti e clip restano tuoi.</p></div>\n"
-    "    <div class=\"card\"><div class=\"stepnum\">PASSO 2</div><div class=\"ico\" aria-hidden=\"true\">2</div><h3>Carica</h3><p>Trascina il file. Troviamo i momenti forti.</p></div>\n"
-    "    <div class=\"card\"><div class=\"stepnum\">PASSO 3</div><div class=\"ico\" aria-hidden=\"true\">3</div><h3>Scarica o programma</h3><p>Clip 9:16 pronte. Creator pubblica subito su YouTube. Pro programma data e ora.</p></div>\n"
+    "    <div class=\"card\"><div class=\"stepnum\">PASSO 2</div><div class=\"ico\" aria-hidden=\"true\">2</div><h3>Carica</h3><p>Trascina il file già scaricato. Troviamo i momenti forti e la facecam, ovunque sia nel video.</p></div>\n"
+    "    <div class=\"card\"><div class=\"stepnum\">PASSO 3</div><div class=\"ico\" aria-hidden=\"true\">3</div><h3>Scarica o pubblica</h3><p>Guarda le clip in anteprima e scarica quelle che vuoi. Creator pubblica subito su YouTube, Pro programma data e ora.</p></div>\n"
     "  </div>\n"
     "</section>\n"
     "\n"
@@ -18807,9 +19745,9 @@ INDEX_HTML = (
     "  <h2 id=\"perche-title\">Perché ClipForge</h2>\n"
     "  <p class=\"lead\">Per chi clippa. Senza montare a mano.</p>\n"
     "  <div class=\"cards\">\n"
-    "    <div class=\"card\"><div class=\"ico\"></div><h3>Facecam automatica</h3><p>La cerchiamo automaticamente. Reazione vera, sopra.</p></div>\n"
-    "    <div class=\"card\"><div class=\"ico\"></div><h3>Sottotitoli che trattengono</h3><p>Max 4 parole. Fissi in basso. Parola evidenziata.</p></div>\n"
-    "    <div class=\"card\"><div class=\"ico\"></div><h3>Clip subito</h3><p>La prima arriva appena è pronta. Guardala, scaricala.</p></div>\n"
+    "    <div class=\"card\"><div class=\"ico\" aria-hidden=\"true\">◉</div><h3>Facecam automatica</h3><p>Streamer sopra a tutta larghezza, gameplay sotto: reazione e azione sempre in quadro.</p></div>\n"
+    "    <div class=\"card\"><div class=\"ico\" aria-hidden=\"true\">Aa</div><h3>Sottotitoli parola per parola</h3><p>Grandi, massimo 4 parole per blocco, cambio rapido a ritmo della voce.</p></div>\n"
+    "    <div class=\"card\"><div class=\"ico\" aria-hidden=\"true\">▶</div><h3>Anteprima di tutte le clip</h3><p>Vedi tutte le clip trovate: il limite del piano vale solo quando esporti.</p></div>\n"
     "  </div>\n"
     "</section>\n"
     "\n"
@@ -18830,7 +19768,7 @@ INDEX_HTML = (
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Progetti salvati · <b>7 giorni</b></li></ul>"
     "<a class=\"btn\" href=\"#studio\">Inizia gratis</a></div>"
     "<div class=\"plan creator\"><span class=\"tag\">CONSIGLIATO</span><h3>Creator</h3><div class=\"price\" data-price-creator>€12<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>300</b><span>minuti<br>al mese</span></div><div><b>30</b><span>video<br>al mese</span></div><div><b>45</b><span>clip esportabili<br>al mese</span></div></div><ul class=\"feat\">"
-    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>1080p Full HD</b>, niente watermark</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>fino a 1080p</b> se la sorgente lo consente, niente watermark</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> ZIP con tutte le clip</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Elaborazione prioritaria</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Collega YouTube, <b>pubblica subito</b> da ClipForge</li>"
@@ -18838,11 +19776,11 @@ INDEX_HTML = (
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Titoli AI, <b>3 proposte</b> per clip</li>"
     "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Descrizioni, hashtag e keyword AI</li>"
     "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Multi-canale YouTube (fino a 5)</li>"
-    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Esiti pubblicazioni manuali</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Esiti delle pubblicazioni immediate (storico completo solo Pro)</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Progetti salvati · <b>30 giorni</b></li></ul>"
-    "<button class=\"btn primary\" type=\"button\" data-wait=\"creator\" data-buy=\"creator\">Entra in lista d'attesa</button></div>"
+    "<button class=\"btn primary\" type=\"button\" data-wait=\"creator\" data-buy=\"creator\" disabled>Carico i piani…</button></div>"
     "<div class=\"plan pro\"><h3>Pro</h3><div class=\"price\" data-price-pro>€24<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>900</b><span>minuti<br>al mese</span></div><div><b>60</b><span>video<br>al mese</span></div><div><b>120</b><span>clip esportabili<br>al mese</span></div></div><ul class=\"feat\">"
-    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>1080p Full HD</b>, niente watermark</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>fino a 1080p</b> se la sorgente lo consente, niente watermark</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> ZIP con tutte le clip</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Priorità massima</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Collega YouTube, pubblica subito</li>"
@@ -18852,10 +19790,10 @@ INDEX_HTML = (
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Multi-canale YouTube, <b>fino a 5 canali</b></li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Storico pubblicazioni</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Progetti salvati · <b>90 giorni</b></li></ul>"
-    "<button class=\"btn primary\" type=\"button\" data-wait=\"pro\" data-buy=\"pro\">Entra in lista d'attesa</button></div></div>\n"
+    "<button class=\"btn primary\" type=\"button\" data-wait=\"pro\" data-buy=\"pro\" disabled>Carico i piani…</button></div></div>\n"
     "<p class=\"lead\" style=\"text-align:center;font-size:14px;margin-top:18px\">Stessa qualità AI di analisi, taglio e sottotitoli in tutti i piani: titoli, descrizioni e funzioni YouTube cambiano per piano. Vedi in anteprima tutte le clip trovate: il limite vale solo quando esporti (download, ZIP o pubblicazione). Ri-scaricare una clip già esportata non conta di nuovo. Minuti: durata arrotondata per eccesso, minimo 3 minuti per video. Errori del server non consumano quote.</p>\n"
     "<label class=\"checkout-consent\" id=\"checkoutconsentwrap\" style=\"display:none\"><input type=\"checkbox\" id=\"checkoutconsent\" aria-describedby=\"billingmsg\"> <span>Accetto i <a href=\"/termini\">Termini di servizio</a> e la <a href=\"/privacy\">Privacy</a> e chiedo l'erogazione immediata del servizio digitale, consapevole che il diritto di recesso si perde per la parte gia' erogata. Prezzo IVA inclusa, rinnovo automatico mensile o annuale secondo la scelta, cancellabile quando vuoi.</span></label>\n"
-    "<div class=\"cal-msg\" id=\"billingmsg\" role=\"status\" aria-live=\"polite\" style=\"text-align:center;margin-top:22px\"></div><p class=\"lead\" style=\"text-align:center;font-size:14px\">Prezzi IVA inclusa. Mensile o annuale con rinnovo automatico, cancellabile quando vuoi: piano attivo fino a fine periodo pagato. Quote rinnovate ogni mese. <a href=\"/termini\">Termini</a> · <a href=\"/privacy\">Privacy</a></p><p class=\"lead\" id=\"waitlead\" style=\"margin-top:22px;display:none\">Pagamenti in arrivo. Lascia l'email con il tuo consenso: la salviamo solo per avvisarti al lancio.</p>\n"
+    "<div class=\"cal-msg\" id=\"billingmsg\" role=\"status\" aria-live=\"polite\" style=\"text-align:center;margin-top:22px\"></div><p class=\"lead\" style=\"text-align:center;font-size:14px\">Prezzi IVA inclusa. Mensile o annuale con rinnovo automatico, cancellabile quando vuoi: piano attivo fino a fine periodo pagato. Quote rinnovate ogni mese. <a href=\"/termini\">Termini</a> · <a href=\"/privacy\">Privacy</a></p><p class=\"lead\" id=\"waitlead\" style=\"margin-top:22px;display:none\">I pagamenti non sono ancora attivi. Lascia l'email con il tuo consenso: la salviamo solo per avvisarti quando Creator e Pro si potranno acquistare.</p>\n"
     "<form class=\"wait\" id=\"waitform\" style=\"display:none\">\n"
     " <input type=\"email\" id=\"waitemail\" placeholder=\"La tua email\" aria-label=\"La tua email per la lista d'attesa\" aria-describedby=\"waitmsg\" autocomplete=\"email\" required>\n"
     " <label class=\"wait-consent\"><input type=\"checkbox\" id=\"waitconsent\" aria-describedby=\"waitmsg\" required> <span>Acconsento a salvare la mia email solo per avvisarmi del lancio dei pagamenti, come spiegato nella <a href=\"/privacy\">Privacy</a>.</span></label>\n"
@@ -18867,7 +19805,7 @@ INDEX_HTML = (
     "<details><summary>Ri-scaricare una clip conta di nuovo?</summary><p>No. Una clip già esportata si ri-scarica gratis. Lo ZIP conta solo le clip nuove.</p></details>"
     "<details><summary>Annuale: le quote arrivano tutte subito?</summary><p>No: minuti, video e clip si rinnovano ogni mese dalla data di attivazione, anche con l'annuale.</p></details>"
     "<details><summary>Se cancello, perdo subito il piano?</summary><p>No: resta attivo fino a fine periodo pagato, poi torni Free. I progetti non si perdono subito.</p></details>"
-    "<details><summary>Creator o Pro per YouTube?</summary><p>Creator collega 1 canale YouTube, pubblica subito e riceve 3 proposte titolo AI per clip. Pro programma data e ora, collega fino a 5 canali, ha descrizioni/hashtag/keyword AI e lo storico pubblicazioni.</p></details></div>\n"
+    "<details><summary>Creator o Pro per YouTube?</summary><p>Creator collega 1 canale YouTube, pubblica subito, riceve 3 proposte titolo AI per clip e vede gli esiti delle pubblicazioni immediate. Pro programma data e ora, collega fino a 5 canali, ha descrizioni/hashtag/keyword AI e lo storico completo delle pubblicazioni.</p></details><details><summary>Il 1080p è garantito su ogni video?</summary><p>Creator e Pro esportano fino a 1080p quando la sorgente lo consente; il Free esporta a 720p. La nitidezza finale dipende anche dal file caricato: un video sorgente a bassa risoluzione resta più morbido.</p></details></div>\n"
     "</section>\n"
     "\n"
     "\n"
@@ -18880,8 +19818,8 @@ INDEX_HTML = (
     "<script>if(/TikTok|Instagram|FBAN|FBAV/i.test(navigator.userAgent)){var d=document.createElement('div');d.setAttribute('role','alert');d.style.cssText='background:#211c14;color:#faf6ee;padding:14px;text-align:center;font-weight:700';d.textContent=\"Sei dentro un'app: apri ClipForge in Chrome o Safari per accedere con Google e caricare video.\";document.body.prepend(d)}</script>\n"
     "</main>\n"
     "<footer><div class=\"foot\">\n"
-    "  <div><b style=\"color:#fffaf0\">ClipForge</b> — Short automatici.<br></div>\n"
-    "  <div>Progetti salvati secondo il piano.<br>Programma su YouTube dal calendario.</div>\n"
+    "  <div><b>ClipForge</b> — Short automatici da video lunghi.<br></div>\n"
+    "  <div>Progetti salvati secondo il piano.<br>Creator pubblica subito su YouTube, Pro programma data e ora.</div>\n"
     "  <div><a href=\"/termini\">Termini di servizio</a> · <a href=\"/privacy\">Privacy</a><!--CF_SUPPORT--></div>\n"
     "</div></footer>\n"
     "</div>\n"
@@ -18890,9 +19828,9 @@ INDEX_HTML = (
     "<div class=\"modal\" id=\"upsell\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"upsell-title\">\n"
     " <div class=\"box\"><h2 id=\"upsell-title\">Non fermarti qui</h2>\n"
     " <p id=\"upsell-text\"></p>\n"
-        " <p><b>Creator €12/mese IVA inclusa</b>: fino a 300 minuti per periodo di abbonamento, massimo 45 clip per periodo, massimo 30 clip per video, ZIP, calendario.<br>\n"
-    " <b>Pro €24/mese IVA inclusa</b>: fino a 900 minuti per periodo di abbonamento, massimo 120 clip per periodo, massimo 40 clip per video, pubblicazione automatica YouTube.</p>\n"
-    " <p class=\"meta\" id=\"upsell-note\">Pagamenti in arrivo. Entra in lista d'attesa.</p>\n"
+        " <p><b>Creator €12/mese IVA inclusa</b>: 300 minuti, 30 video e 45 clip esportabili al mese, fino a 1080p se la sorgente lo consente, ZIP, titoli AI, pubblicazione YouTube immediata.<br>\n"
+    " <b>Pro €24/mese IVA inclusa</b>: 900 minuti, 60 video e 120 clip esportabili al mese, fino a 1080p se la sorgente lo consente, ZIP, programmazione YouTube data e ora, multi-canale, descrizioni AI e storico pubblicazioni.</p>\n"
+    " <p class=\"meta\" id=\"upsell-note\">Carico lo stato dei pagamenti…</p>\n"
     " <div class=\"cal-actions\"><a class=\"btn primary\" href=\"#piani\" id=\"upsell-go\">Vedi i piani</a>\n"
     " <button class=\"btn\" type=\"button\" id=\"upsell-close\">Chiudi</button></div></div>\n"
     "</div>\n"
@@ -18987,17 +19925,17 @@ INDEX_HTML = (
     "async function poll(id,gen){if(id!==currentJob||gen!==pollGen)return;if(window.__cfPollBusyGen===gen)return;window.__cfPollBusyGen=gen;const alive=()=>id===currentJob&&gen===pollGen;try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+id,{cache:\"no-store\"},15000),r=_fr.r,d=_fr.d||{};\n"
     "if(!alive())return;\n"
     "if(r.status===404){pollFails++;if(pollFails<10){st(\"Server in riavvio o aggiornamento: ricontrollo il progetto… (\"+pollFails+\"/10)\");return}stopPolling();finishBtn();\n"
-    "st(\"❌ Il server si è riavviato e questo progetto è andato perso (sul server gratuito i lavori in corso non sopravvivono a un riavvio). Ricarica il video qui sopra per rifarlo: se ti erano stati scalati crediti per questo lavoro, controlla il saldo in alto.\",\"err\");if(window.loadMyJobs)loadMyJobs();return}\n"
+    "st(\"Errore: Il server si è riavviato e questo progetto è andato perso (sul server gratuito i lavori in corso non sopravvivono a un riavvio). Ricarica il video qui sopra per rifarlo: se ti erano stati scalati crediti per questo lavoro, controlla il saldo in alto.\",\"err\");if(window.loadMyJobs)loadMyJobs();return}\n"
     "if(r.status===401){stopPolling();finishBtn();st(\"Sessione scaduta: accedi di nuovo con Google e controlla Progetti precedenti.\",\"err\");if(window.loadAccount)loadAccount();return}\n"
-    "if(!r.ok&&r.status<500&&r.status!==408&&r.status!==429){stopPolling();finishBtn();st(\"❌ \"+(d.error||\"Progetto non disponibile.\")+\" Ricarica la pagina o crea un nuovo progetto.\",\"err\");return}\n"
+    "if(!r.ok&&r.status<500&&r.status!==408&&r.status!==429){stopPolling();finishBtn();st(\"Errore: \"+(d.error||\"Progetto non disponibile.\")+\" Ricarica la pagina o crea un nuovo progetto.\",\"err\");return}\n"
     "if(!r.ok||!d.ok)throw Error(d.error||(\"HTTP \"+r.status));\n"
     "pollFails=0;const j=d.job,el=Math.round((Date.now()-started)/1000);prog(j.progress);paintPhases(j);\n"
     "if(j.clips&&j.clips.length)show(j,j.status!==\"done\");\n"
-    "if(j.status===\"queued\"){const eta=j.queue_eta_seconds?(\" · attesa stimata circa \"+Math.max(1,Math.round(j.queue_eta_seconds/60))+\" min\"):\"\";st(\"In coda: posizione \"+(j.queue_position||\"?\")+\" di \"+(j.queue_total||\"?\")+eta+\". Puoi lasciare la pagina aperta, parte da solo.\");return}\n"
+    "if(j.status===\"queued\"){const eta=j.queue_eta_seconds?(\" · attesa stimata circa \"+Math.max(1,Math.round(j.queue_eta_seconds/60))+\" min\"):\"\";st(\"In coda: posizione \"+(j.queue_position||\"?\")+\" di \"+(j.queue_total||\"?\")+eta+\". Parte da solo: puoi anche chiudere la pagina, ritrovi lavoro e clip in Progetti precedenti.\");return}\n"
     "if(j.status===\"done\"){stopPolling();finishBtn();prog(100);\n"
     "st(\"✅ Fatto: \"+j.clips.length+\" clip pronte\"+(j.message&&j.message!==\"Clip pronte\"?\" · \"+j.message:\"\")+(j.locked_clips&&String(j.message||\"\").indexOf(\"oltre il limite\")<0?\" · 🔒 altre \"+j.locked_clips+\" clip trovate oltre il limite del piano: con un piano superiore le ottieni ricaricando il video\":\"\")+\". Le trovi anche in Progetti precedenti.\",\"ok\");\n"
     "if(window.loadMyJobs)loadMyJobs();window.__cfScroll($(\"results-head\"));return}\n"
-    "if(j.status===\"error\"){stopPolling();finishBtn();st(\"❌ \"+(j.error||j.message),\"err\");return}\n"
+    "if(j.status===\"error\"){stopPolling();finishBtn();st(\"Errore: \"+(j.error||j.message),\"err\");return}\n"
     "st(\"\"+j.message+\" · \"+j.progress+\"% · tempo trascorso \"+fmt(el)+(j.eta_seconds?((j.eta_low_seconds&&j.eta_high_seconds&&j.eta_high_seconds-j.eta_low_seconds>=180)?(\" · circa \"+Math.max(1,Math.round(j.eta_low_seconds/60))+\"–\"+Math.max(2,Math.round(j.eta_high_seconds/60))+\" min rimasti\"):(\" · circa \"+fmt(j.eta_seconds)+\" rimasti\")):\" · stima tempo in aggiornamento\")+\"\\nPuoi lasciare la pagina aperta: le clip pronte compaiono qui sotto e puoi scaricarle subito.\")}\n"
     "catch(e){if(!alive())return;pollFails++;if(pollFails>=40){stopPolling();finishBtn();st(\"Connessione persa da troppo tempo. Ricarica la pagina e controlla Progetti precedenti: se il server si è riavviato, il lavoro potrebbe essere andato perso e va ricaricato il video.\",\"err\");return}st(\"Connessione momentaneamente persa. Riprovo automaticamente… (\"+pollFails+\"/40)\")}finally{if(window.__cfPollBusyGen===gen)window.__cfPollBusyGen=0}}\n"
     "function startPolling(id,createdAt){stopPolling();const gen=pollGen;currentJob=id;started=createdAt||Date.now();pollFails=0;\n"
@@ -19151,7 +20089,8 @@ INDEX_HTML = (
     "stopPolling();currentJob=null;window._cfUploading=true;setStudioInputs(true);$(\"go\").disabled=true;$(\"go\").textContent=\"Lavoro in corso…\";allClips=[];lastClipSig=\"\";skeletons(3);prog(2);paintPhases({status:\"downloading\",message:\"\"});\n"
     "const _myGen=(window._cfUploadGen||0)+1;try{st(\"Carico il file sul server… 0%\");const d=await uploadChunked(file);\n"
     "if(_myGen!==window._cfUploadGen)return;window._cfUploading=false;setStudioInputs(false);st(\"Lavoro avviato. Analizzo il video e preparo le clip…\");startPolling(d.job.id)}\n"
-    "catch(e){if(_myGen!==window._cfUploadGen)return;finishBtn();$(\"results\").innerHTML=\"\";$(\"results-head\").style.display=\"none\";st(\"❌ \"+e.message,\"err\")}};\n"
+    "catch(e){if(_myGen!==window._cfUploadGen)return;finishBtn();$(\"results\").innerHTML=\"\";$(\"results-head\").style.display=\"none\";st(\"Errore: \"+e.message,\"err\")}};\n"
+    "document.getElementById(\"importgo\").onclick=async()=>{const u=document.getElementById(\"importurl\").value.trim();const m=document.getElementById(\"importmsg\");if(!u){m.textContent=\"Incolla prima il link.\";return}const a=window._account;if(!a||(!a.owner&&!a.logged_in)){m.textContent=\"Accedi con Google per creare le clip.\";return}const b=document.getElementById(\"importgo\");b.disabled=true;m.textContent=\"Scarico il video dal link: puo' volerci qualche minuto, non chiudere la pagina…\";try{const r=await fetch(\"/api/import-url\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({url:u,layout:document.getElementById(\"layout\").value,sublang:document.getElementById(\"sublang\").value,project_title:document.getElementById(\"projecttitle\").value.trim()})});const d=await r.json().catch(()=>null);if(!r.ok||!d||!d.job)throw Error((d&&d.error)||\"Import non riuscito: carica il file video.\");m.textContent=\"Lavoro avviato. Analizzo il video e preparo le clip…\";if(typeof startPolling===\"function\")startPolling(d.job.id)}catch(e){m.textContent=\"❌ \"+e.message}finally{b.disabled=false}};\n"
     "try{localStorage.removeItem(\"clipforge_job\")}catch(e){}\n"
     "\n"
     "// --- V12 calendario pubblicazioni ---\n"
@@ -19445,7 +20384,7 @@ INDEX_HTML = (
     "t.textContent=msg||\"Hai raggiunto un limite del piano Free.\";\n"
     "const title=$(\"upsell-title\"),note=$(\"upsell-note\"),go=$(\"upsell-go\");m.dataset.kind=login?\"login\":\"plan\";\n"
     "if(title)title.textContent=login?\"Accedi per continuare\":\"Non fermarti qui\";\n"
-    "if(note)note.textContent=login?\"Dopo l'accesso torni qui. Crediti e clip restano legati al tuo account Google.\":((window._account&&window._account.billing_enabled)?\"Si attiva subito dal sito. Prezzo IVA inclusa, rinnovo mensile o annuale, cancelli quando vuoi.\":\"Pagamenti in arrivo. Entra in lista d'attesa.\");\n"
+    "if(note)note.textContent=login?\"Dopo l'accesso torni qui. Crediti e clip restano legati al tuo account Google.\":((window._account&&window._account.billing_enabled)?\"Si attiva subito dal sito. Prezzo IVA inclusa, rinnovo mensile o annuale, cancelli quando vuoi.\":(window._account?\"I pagamenti non sono ancora attivi: puoi entrare in lista d'attesa.\":\"Carico lo stato dei pagamenti…\"));\n"
     "if(go){go.textContent=login?\"Accedi con Google\":\"Vedi i piani\";go.href=login?\"/api/auth/login\":\"#piani\"}\n"
     "if(m.classList.contains(\"open\"))return;\n"
     "window.__cfOpenModal(m,login?go:$(\"upsell-close\"))}\n"
@@ -19482,9 +20421,9 @@ INDEX_HTML = (
     "if(typeof calReset===\"function\")calReset();\n"
     "show(j,j.status!==\"done\");$(\"rt\").textContent=j.project_title||\"Le clip\";\n"
     "if([\"queued\",\"downloading\",\"analyzing\",\"rendering\"].indexOf(j.status)>=0){$(\"go\").disabled=true;$(\"go\").textContent=\"Lavoro in corso…\";startPolling(j.id,started)}\n"
-    "else if(j.status===\"error\"){prog(0);if(!window._cfUploading)finishBtn();st(\"❌ \"+(j.project_title||\"Progetto\")+\": \"+(j.error||j.message||\"lavoro non riuscito. Ricarica il video e riprova.\"),\"err\")}\n"
+    "else if(j.status===\"error\"){prog(0);if(!window._cfUploading)finishBtn();st(\"Errore: \"+(j.project_title||\"Progetto\")+\": \"+(j.error||j.message||\"lavoro non riuscito. Ricarica il video e riprova.\"),\"err\")}\n"
     "else{prog(100);if(!window._cfUploading)finishBtn();st(\"✅ \"+(j.project_title||\"Progetto\")+\" · \"+j.clips.length+\" clip pronte\"+(j.message&&j.message!==\"Clip pronte\"?\" · \"+j.message:\"\")+\".\",\"ok\")}\n"
-    "window.__cfScroll($(\"results-head\"))}catch(e){st(\"❌ \"+e.message,\"err\")}finally{b.disabled=false}}});\n"
+    "window.__cfScroll($(\"results-head\"))}catch(e){st(\"Errore: \"+e.message,\"err\")}finally{b.disabled=false}}});\n"
     "mj.querySelectorAll(\"[data-del]\").forEach(function(b){b.onclick=async function(){\n"
     "if(b.disabled)return;if(!confirm(b.dataset.delStatus===\"queued\"?\"Annullare questo lavoro in coda? Non parte e non consuma crediti.\":\"Eliminare questo progetto e le sue clip?\"))return;b.disabled=true;\n"
     "try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+b.dataset.del+\"/delete\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:\"{}\"},30000),r=_fr.r;\n"
@@ -19496,7 +20435,7 @@ INDEX_HTML = (
     "const est=$(\"estimate\")||document.createElement(\"div\");est.className=\"estimate\";est.id=\"estimate\";\n"
     "if(!est.parentNode)$(\"go\").after(est);\n"
     "async function loadAccount(){const _focusId=document.activeElement&&document.activeElement.id?document.activeElement.id:\"\";try{const _fr=await window.__cfFetchJson(\"/api/account\",{cache:\"no-store\"},20000),r=_fr.r;\n"
-    "const d=_fr.d;if(!r.ok||!d||!d.account)throw Error((d&&d.error)||\"Account non caricato.\");const a=d.account;const _wasAuthed=window.__cfWasAuthed;window.__cfWasAuthed=!!(a.owner||a.logged_in);window._account=a;const _prevId=window.__cfIdentityKey||\"\";const _newId=a.identity_key||\"\";window.__cfIdentityKey=_newId;const _idChanged=!!(_prevId&&_newId&&_prevId!==_newId);const _sessionLost=!!(_wasAuthed&&!window.__cfWasAuthed);if((_idChanged||_sessionLost)&&(window._cfUploading||window.__cfPublishing))window.__cfSessionClearPending=_idChanged?\"id\":\"lost\";else if(_idChanged||_sessionLost||window.__cfSessionClearPending){const _pendingId=window.__cfSessionClearPending===\"id\";window.__cfSessionClearPending=false;stopPolling();currentJob=null;allClips=[];lastClipSig=\"\";window.__cfClipUrlSig=\"\";if(typeof calReset===\"function\")calReset();const _res=$(\"results\");if(_res)_res.innerHTML=\"\";const _rh=$(\"results-head\");if(_rh)_rh.style.display=\"none\";mj.dataset.sig=\"\";setHTML(mj,\"\");droppedFile=null;try{fileInput.value=\"\"}catch(e){}const _pt=$(\"projecttitle\");if(_pt)_pt.value=\"\";const _fn=$(\"filename\");if(_fn)_fn.textContent=\"\";window._fileDurationSec=null;window._fileHeight=0;window._fileInvalid=\"\";window._fileMetaPending=false;if(window.__cfOwnerPanelSync)window.__cfOwnerPanelSync(!!a.owner);if(window.__cfYtRefresh)window.__cfYtRefresh().catch(function(){});st((_idChanged||_pendingId)?\"Account cambiato: ho nascosto progetti, clip e calendario dell'account precedente. Restano salvati nel suo account.\":\"Sessione scaduta: accedi di nuovo con Google (o reinserisci il codice proprietario). Progetti e clip restano salvati nel tuo account.\",\"err\")}const _z=$(\"zip\");if(_z)_z.textContent=(!a.owner&&a.plan===\"free\")?\"🔒 ZIP tutte le clip (Creator)\":\"Tutte in ZIP\";if(typeof billingSync===\"function\")billingSync();\n"
+    "const d=_fr.d;if(!r.ok||!d||!d.account)throw Error((d&&d.error)||\"Account non caricato.\");const a=d.account;const _wasAuthed=window.__cfWasAuthed;window.__cfWasAuthed=!!(a.owner||a.logged_in);window._account=a;const _prevId=window.__cfIdentityKey||\"\";const _newId=a.identity_key||\"\";window.__cfIdentityKey=_newId;const _idChanged=!!(_prevId&&_newId&&_prevId!==_newId);const _sessionLost=!!(_wasAuthed&&!window.__cfWasAuthed);if((_idChanged||_sessionLost)&&(window._cfUploading||window.__cfPublishing))window.__cfSessionClearPending=_idChanged?\"id\":\"lost\";else if(_idChanged||_sessionLost||window.__cfSessionClearPending){const _pendingId=window.__cfSessionClearPending===\"id\";window.__cfSessionClearPending=false;stopPolling();currentJob=null;allClips=[];lastClipSig=\"\";window.__cfClipUrlSig=\"\";if(typeof calReset===\"function\")calReset();const _res=$(\"results\");if(_res)_res.innerHTML=\"\";const _rh=$(\"results-head\");if(_rh)_rh.style.display=\"none\";mj.dataset.sig=\"\";setHTML(mj,\"\");droppedFile=null;try{fileInput.value=\"\"}catch(e){}const _pt=$(\"projecttitle\");if(_pt)_pt.value=\"\";const _fn=$(\"filename\");if(_fn)_fn.textContent=\"\";window._fileDurationSec=null;window._fileHeight=0;window._fileInvalid=\"\";window._fileMetaPending=false;if(window.__cfOwnerPanelSync)window.__cfOwnerPanelSync(!!a.owner);if(window.__cfYtRefresh)window.__cfYtRefresh().catch(function(){});st((_idChanged||_pendingId)?\"Account cambiato: ho nascosto progetti, clip e pubblicazioni dell'account precedente. Restano salvati nel suo account.\":\"Sessione scaduta: accedi di nuovo con Google (o reinserisci il codice proprietario). Progetti e clip restano salvati nel tuo account.\",\"err\")}const _z=$(\"zip\");if(_z)_z.textContent=(!a.owner&&a.plan===\"free\")?\"ZIP tutte le clip (Creator)\":\"Tutte in ZIP\";if(typeof billingSync===\"function\")billingSync();\n"
     "const ab=$(\"authbox\");\n"
     "if(!a.owner&&!a.logged_in){\n"
     " bar.className=\"credits\";\n"
@@ -19511,21 +20450,21 @@ INDEX_HTML = (
     " if(ab&&a.user){setHTML(ab,(a.user.picture?\"<img src='\"+esc(a.user.picture)+\"' alt=''> \":\"\")+\"<span>\"+esc(a.user.name||a.user.email||\"\")+\"</span>\"+(a.owner?\" <span>Proprietario</span> <button class='btn' type='button' id='ownerlogouthead'>Esci proprietario</button>\":\"\")+\" <a class='btn' href='/api/auth/login?switch=1'>Cambia account</a> <button class='btn' type='button' id='authlogout'>Esci</button> <button class='btn' type='button' id='authdelete' title='Elimina account e dati'>Elimina account</button>\");\n"
     "  const oh=$(\"ownerlogouthead\");if(oh)oh.onclick=async()=>{await window.__cfOwnerLogout();loadAccount();loadMyJobs()};\n"
     "  const lo=$(\"authlogout\");if(lo)lo.onclick=async()=>{if(lo.disabled)return;lo.disabled=true;try{const _fr=await window.__cfFetchJson(\"/api/auth/logout\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:\"{}\"},20000);if(!_fr.r.ok)throw new Error((_fr.d&&_fr.d.error)||\"Uscita non riuscita.\");location.reload()}catch(e){alert(\"Uscita non riuscita: \"+e.message)}finally{lo.disabled=false}};\n"
-    "  const del=$(\"authdelete\");if(del)del.onclick=async()=>{if(!confirm(\"Eliminare il tuo account?\\n\\n• Progetti, clip, calendario e dati personali vengono cancellati per sempre.\\n• Il canale YouTube viene scollegato; le clip gia' pubblicate o programmate su YouTube restano sul tuo canale.\\n• Un abbonamento a pagamento viene annullato subito, non a fine periodo, senza rimborso automatico del periodo residuo.\\n• Crediti e clip rimasti si perdono; registrandoti di nuovo non recuperi progetti o crediti e i crediti/clip Free gia' consumati nel mese possono restare conteggiati.\"))return;if(!confirm(\"Sei sicuro? Non si puo' annullare.\"))return;if(del.disabled)return;del.disabled=true;try{const _fr=await window.__cfFetchJson(\"/api/auth/delete-account\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({confirm:true})},90000),r=_fr.r,d=_fr.d||{};if(!r.ok||!d.ok)throw new Error(d.error||\"Eliminazione non riuscita.\");alert(\"Account eliminato.\");location.reload()}catch(e){alert(e.message)}finally{del.disabled=false}};}\n"
+    "  const del=$(\"authdelete\");if(del)del.onclick=async()=>{if(!confirm(\"Eliminare il tuo account?\\n\\n• Progetti, clip, pubblicazioni e dati personali vengono cancellati per sempre.\\n• Il canale YouTube viene scollegato; le clip gia' pubblicate o programmate su YouTube restano sul tuo canale.\\n• Un abbonamento a pagamento viene annullato subito, non a fine periodo, senza rimborso automatico del periodo residuo.\\n• Crediti e clip rimasti si perdono; registrandoti di nuovo non recuperi progetti o crediti e i crediti/clip Free gia' consumati nel mese possono restare conteggiati.\"))return;if(!confirm(\"Sei sicuro? Non si puo' annullare.\"))return;if(del.disabled)return;del.disabled=true;try{const _fr=await window.__cfFetchJson(\"/api/auth/delete-account\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({confirm:true})},90000),r=_fr.r,d=_fr.d||{};if(!r.ok||!d.ok)throw new Error(d.error||\"Eliminazione non riuscita.\");alert(\"Account eliminato.\");location.reload()}catch(e){alert(e.message)}finally{del.disabled=false}};}\n"
     " else if(ab&&a.owner){setHTML(ab,\"<span>Proprietario</span> <a class='btn' href='/api/auth/login?link=1'>Collega Google</a> <button class='btn' type='button' id='ownerlogouthead'>Esci proprietario</button>\");\n"
     "  const oh=$(\"ownerlogouthead\");if(oh)oh.onclick=async()=>{await window.__cfOwnerLogout();loadAccount();loadMyJobs()}}\n"
     " if(a.logged_in||a.owner)loadMyJobs();\n"
     "if(window.__cfOwnerPanelSync)window.__cfOwnerPanelSync(!!a.owner);\n"
     "}\n"
-    "if(a.owner){bar.className=\"credits\";setHTML(bar,\"👑 <b>Proprietario illimitato attivo</b><span>Crediti illimitati, ZIP, calendario completo e priorità attivi.</span> <button class='btn primary' type='button' id='ownerpanelbtn'>Pannello proprietario</button> <button class='btn' type='button' id='ownerlogout'>Esci</button>\");\n"
+    "if(a.owner){bar.className=\"credits\";setHTML(bar,\"<b>Proprietario illimitato attivo</b><span>Crediti illimitati, ZIP, pubblicazioni complete e priorità attivi.</span> <button class='btn primary' type='button' id='ownerpanelbtn'>Pannello proprietario</button> <button class='btn' type='button' id='ownerlogout'>Esci</button>\");\n"
     "const opb=$(\"ownerpanelbtn\");if(opb)opb.onclick=()=>{if(window.__cfOpenOwnerPanel)window.__cfOpenOwnerPanel()};\n"
     "const ol=$(\"ownerlogout\");if(ol)ol.onclick=async()=>{await window.__cfOwnerLogout();loadAccount();loadMyJobs()};\n"
     "const om=$(\"ownermsg\");if(om)om.textContent=\"✓ Proprietario illimitato attivo\"}\n"
     "else if(a.logged_in){const pct=a.credits_total?Math.round(100*a.credits_left/a.credits_total):0;\n"
     "bar.className=\"credits\"+(pct<=20?\" low\":\"\");\n"
-    "setHTML(bar,(a.user?\"<span>\"+(a.user.picture?\"<img src='\"+esc(a.user.picture)+\"' alt='' width='26' height='26' decoding='async' style='width:26px;height:26px;border-radius:50%;vertical-align:middle'> \":\"\")+\"<b>\"+esc(a.user.name||\"\")+\"</b> \"+esc(a.user.email||\"\")+\"</span>\":\"\")+\"<span>🪙 Piano <b>\"+esc(a.plan_name)+\"</b></span><span class='bar2'><i style='width:\"+pct+\"%'></i></span>\"\n"
+    "setHTML(bar,(a.user?\"<span>\"+(a.user.picture?\"<img src='\"+esc(a.user.picture)+\"' alt='' width='26' height='26' decoding='async' style='width:26px;height:26px;border-radius:50%;vertical-align:middle'> \":\"\")+\"<b>\"+esc(a.user.name||\"\")+\"</b> \"+esc(a.user.email||\"\")+\"</span>\":\"\")+\"<span>Piano <b>\"+esc(a.plan_name)+\"</b></span><span class='bar2'><i style='width:\"+pct+\"%'></i></span>\"\n"
     "+\"<span><b>\"+a.credits_left+\"</b> / \"+a.credits_total+\" crediti\"+\" rimasti in questo periodo\"+\" · <b>\"+a.clips_left+\"</b> clip esportabili rimaste</span>\"\n"
-    "+(function(){var _d=function(ts){return ts?new Date(ts*1000).toLocaleDateString(\"it-IT\"):\"\"};var _bar=function(l,u,t){var pc=t?Math.min(100,Math.round(100*u/t)):0;return \"<span>\"+l+\" <b>\"+u+\"</b>/\"+t+\"</span><span class='bar2'><i style='width:\"+pc+\"%'></i></span>\"};var _sub=a.subscription||{};var _h=\"<span><b>Il mio abbonamento</b> · \"+esc(a.plan_name)+(_sub.interval?\" · \"+(_sub.interval===\"year\"?\"Annuale\":\"Mensile\"):\"\")+\"</span>\";_h+=_bar(\"Minuti\",a.minutes_used||0,a.minutes_total||0)+_bar(\"Video\",a.videos_used||0,a.videos_total||0)+_bar(\"Clip esportate\",a.exports_used||0,a.exports_total||0);if(_sub.activated_at)_h+=\"<span>Attivato: \"+_d(_sub.activated_at)+\"</span>\";if(_sub.next_charge_at)_h+=\"<span>Prossimo rinnovo: \"+_d(_sub.next_charge_at)+\"</span>\";if(_sub.quota_reset_at)_h+=\"<span>Quote rinnovate il: \"+_d(_sub.quota_reset_at)+\"</span>\";return _h})()+(a.subscription&&a.subscription.has_customer?\"<button class='btn' type='button' id='billingportal'>Gestisci / cambia / cancella</button>\":\"\")+(a.subscription&&a.subscription.status===\"refunded\"?\"<span><b>Rimborso registrato:</b> il piano a pagamento è interrotto e sei tornato Free. Se l'abbonamento si rinnova e viene pagato, il piano riparte.</span>\":\"\")+(a.subscription&&(a.subscription.status===\"disputed\"||a.subscription.status===\"dispute_lost\")?\"<span><b>Pagamento contestato con la banca:</b> il piano a pagamento è sospeso fino all'esito della contestazione.</span>\":\"\")+(a.subscription&&!a.can_checkout&&[\"incomplete\",\"action_required\",\"unpaid\",\"paused\"].indexOf(a.subscription.status)>=0?\"<span><b>Pagamento non completato:</b> il piano a pagamento non e' attivo. Completa o aggiorna il pagamento da Gestisci abbonamento.</span>\":\"\")\n"
+    "+(function(){var _d=function(ts){return ts?new Date(ts*1000).toLocaleDateString(\"it-IT\"):\"\"};var _bar=function(l,u,t){var pc=t?Math.min(100,Math.round(100*u/t)):0;return \"<span>\"+l+\" <b>\"+u+\"</b> di \"+t+\"<span class='bar2' role='progressbar' aria-label='\"+l+\": \"+u+\" di \"+t+\"' aria-valuemin='0' aria-valuemax='\"+t+\"' aria-valuenow='\"+u+\"'><i style='width:\"+pc+\"%'></i></span></span>\"};var _sub=a.subscription||{};var _h=\"<span><b>Il mio abbonamento</b> · \"+esc(a.plan_name)+(_sub.interval?\" · \"+(_sub.interval===\"year\"?\"Annuale\":\"Mensile\"):\"\")+\"</span>\";_h+=_bar(\"Minuti\",a.minutes_used||0,a.minutes_total||0)+_bar(\"Video\",a.videos_used||0,a.videos_total||0)+_bar(\"Clip esportate\",a.exports_used||0,a.exports_total||0);if(_sub.activated_at)_h+=\"<span>Attivato: \"+_d(_sub.activated_at)+\"</span>\";if(_sub.next_charge_at)_h+=\"<span>Prossimo rinnovo: \"+_d(_sub.next_charge_at)+\"</span>\";if(_sub.quota_reset_at)_h+=\"<span>Quote rinnovate il: \"+_d(_sub.quota_reset_at)+\"</span>\";return _h})()+(a.subscription&&a.subscription.has_customer?\"<button class='btn' type='button' id='billingportal'>Gestisci / cambia / cancella</button>\":\"\")+(a.subscription&&a.subscription.status===\"refunded\"?\"<span><b>Rimborso registrato:</b> il piano a pagamento è interrotto e sei tornato Free. Se l'abbonamento si rinnova e viene pagato, il piano riparte.</span>\":\"\")+(a.subscription&&(a.subscription.status===\"disputed\"||a.subscription.status===\"dispute_lost\")?\"<span><b>Pagamento contestato con la banca:</b> il piano a pagamento è sospeso fino all'esito della contestazione.</span>\":\"\")+(a.subscription&&!a.can_checkout&&[\"incomplete\",\"action_required\",\"unpaid\",\"paused\"].indexOf(a.subscription.status)>=0?\"<span><b>Pagamento non completato:</b> il piano a pagamento non e' attivo. Completa o aggiorna il pagamento da Gestisci abbonamento.</span>\":\"\")\n"
     "+(a.subscription&&a.subscription.status===\"past_due\"?\"<span><b>Pagamento non riuscito:</b> aggiorna la carta da Gestisci abbonamento, il piano resta attivo mentre Paddle riprova.</span>\":\"\")+(a.subscription&&a.subscription.cancel_at_period_end?\"<span>Abbonamento in cancellazione: piano attivo fino a fine periodo pagato\"+(a.subscription.current_period_end?\" (\"+new Date(a.subscription.current_period_end*1000).toLocaleDateString(\"it-IT\")+\")\":\"\")+\".</span>\":\"\")+(pct<=20&&a.plan===\"free\"?\"<a class='btn primary' href='#piani'>Passa a Creator</a>\":\"\"));const bp=$(\"billingportal\");if(bp)bp.onclick=async()=>{if(bp.disabled)return;bp.disabled=true;let _going=false;try{const _fr=await window.__cfFetchJson(\"/api/billing/portal\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:\"{}\"},30000),r=_fr.r,d=_fr.d||{};if(r.ok&&d.url){_going=true;location.href=d.url}else{alert(d.error||\"Portale non disponibile.\");bp.focus()}}catch(e){alert(\"Portale non disponibile. \"+e.message);bp.focus()}finally{if(!_going)bp.disabled=false}}}\n"
     "updateEstimate();if(_focusId&&document.activeElement===document.body){const fe=document.getElementById(_focusId);if(fe)fe.focus()}}catch(e){if(!window._account){const _go=$(\"go\");if(_go){_go.disabled=true;_go.textContent=\"Carico…\"}const _fi=$(\"file\");if(_fi)_fi.disabled=true;drop.setAttribute(\"aria-disabled\",\"true\")}if(bar.dataset.cfHtml!==\"err\"){bar.dataset.cfHtml=\"err\";bar.textContent=\"Crediti non caricati: ricarica la pagina.\";window.__cfAnnounce(\"Crediti non caricati: ricarica la pagina.\",true)}}}\n"
     "function updateEstimate(){const a=window._account;const fc=$(\"filecost\");{const _f=(typeof droppedFile!==\"undefined\"&&droppedFile)||(typeof fileInput!==\"undefined\"&&fileInput.files&&fileInput.files[0]);if(_f&&typeof cfFileProblem===\"function\"){const _p=cfFileProblem(_f);if(_p)window._fileInvalid=_p;else if(/^File (vuoto|troppo grande)|^Questo non sembra/.test(window._fileInvalid||\"\"))window._fileInvalid=\"\"}const _dur0=window._fileDurationSec;if(_f&&a&&!a.owner&&a.logged_in&&_dur0&&_f.size>Math.max(64*1024*1024,_dur0*4*1024*1024)&&!window._fileInvalid){if(fc){fc.style.display=\"\";fc.innerHTML=\"<b>File troppo pesante per la sua durata: massimo circa \"+Math.max(64,Math.floor(_dur0*4))+\" MB per questo video. Comprimilo e riprova.</b>\"}const _go0=$(\"go\");if(_go0&&_go0.textContent.indexOf(\"Lavoro in corso\")!==0){_go0.disabled=true;_go0.textContent=\"File troppo pesante\"}return}}const setFC=h=>{if(fc&&fc.dataset.cfHtml!==h){fc.innerHTML=h;fc.dataset.cfHtml=h}};const dur=window._fileDurationSec;\n"
@@ -19554,8 +20493,8 @@ INDEX_HTML = (
     "// re-render identico via JS: -5,9KB e zero CLS da innerHTML).\n"
     "let waitPlan=\"creator\";\n"
     "window.__cfBillingInterval=\"month\";(function(){var tm=document.getElementById(\"toggle-monthly\"),ta=document.getElementById(\"toggle-annual\");if(!tm||!ta)return;var setI=function(iv){window.__cfBillingInterval=iv;var ann=iv===\"year\";tm.className=\"btn\"+(ann?\"\":\" primary\");ta.className=\"btn\"+(ann?\" primary\":\"\");tm.setAttribute(\"aria-pressed\",ann?\"false\":\"true\");ta.setAttribute(\"aria-pressed\",ann?\"true\":\"false\");tm.disabled=false;ta.disabled=false;if(!ann){var _bm=document.getElementById(\"billingmsg\");if(_bm&&_bm.textContent.indexOf(\"Prezzi annuali non ancora configurati\")===0)_bm.textContent=\"\"}var pc=document.querySelector(\"[data-price-creator]\"),pp=document.querySelector(\"[data-price-pro]\");if(pc)pc.innerHTML=ann?\"€99<small>/anno IVA inclusa · €8,25/mese · risparmi €45</small>\":\"€12<small>/mese IVA inclusa</small>\";if(pp)pp.innerHTML=ann?\"€199<small>/anno IVA inclusa · €16,58/mese · risparmi €89</small>\":\"€24<small>/mese IVA inclusa</small>\"};/* V153: prezzi annuali sempre visibili anche senza price ID Paddle; errore chiaro solo al checkout annuale, mai sul toggle. */tm.onclick=function(){setI(\"month\")};ta.onclick=function(){setI(\"year\")}} )();\n"
-    "window.__cfFreeYtSync=function(){const a=window._account;const el=document.getElementById(\"yt-free\");if(!el)return;const f=(a&&a.free_youtube)||{};el.textContent=(a&&(a.owner||a.plan===\"pro\"))?\"Pubblicazione YouTube: inclusa nel tuo piano.\":((+f.reserved||0)>0?\"Programmazioni gia' create: restano valide. Nuove pubblicazioni automatiche solo Pro.\":\"Calendario Creator e Pro. Collegamento YouTube in Creator e Pro.\");const sec=document.getElementById(\"calendario\");const hasExisting=(typeof calPlan!==\"undefined\"&&calPlan.some(function(e){return e.free_reservation_id||e.youtube_claim||e.youtube_id}));if(sec)sec.style.display=(!a||a.owner||a.plan===\"creator\"||a.plan===\"pro\"||hasExisting)?\"block\":\"none\"};\n"
-    "function billingSync(){const a=window._account;window.__cfFreeYtSync();const msg=$(\"billingmsg\");const un=$(\"upsell-note\");const _um=$(\"upsell\");if(un&&!(_um&&_um.classList.contains(\"open\")&&_um.dataset.kind===\"login\"))window.__cfSetText(un,(a&&a.billing_enabled)?\"Si attiva subito dal sito. Prezzo IVA inclusa, rinnovo mensile o annuale, cancelli quando vuoi.\":\"Pagamenti in arrivo. Entra in lista d'attesa.\");if(window._billingBusy)return;\n"
+    "window.__cfFreeYtSync=function(){const a=window._account;const el=document.getElementById(\"yt-free\");if(!el)return;const f=(a&&a.free_youtube)||{};el.textContent=(a&&(a.owner||a.plan===\"pro\"))?\"Pubblicazione YouTube: inclusa nel tuo piano.\":((+f.reserved||0)>0?\"Programmazioni gia' create: restano valide. Nuove pubblicazioni automatiche solo Pro.\":\"Pubblicazioni Creator e Pro. Collegamento YouTube in Creator e Pro.\");const sec=document.getElementById(\"calendario\");const hasExisting=(typeof calPlan!==\"undefined\"&&calPlan.some(function(e){return e.free_reservation_id||e.youtube_claim||e.youtube_id}));if(sec)sec.style.display=(!a||a.owner||a.plan===\"creator\"||a.plan===\"pro\"||hasExisting)?\"block\":\"none\"};\n"
+    "function billingSync(){const a=window._account;window.__cfFreeYtSync();if(!a){document.querySelectorAll(\"[data-buy]\").forEach(function(b){b.disabled=true;b.textContent=\"Carico i piani…\"});return}const msg=$(\"billingmsg\");const un=$(\"upsell-note\");const _um=$(\"upsell\");if(un&&!(_um&&_um.classList.contains(\"open\")&&_um.dataset.kind===\"login\"))window.__cfSetText(un,(a&&a.billing_enabled)?\"Si attiva subito dal sito. Prezzo IVA inclusa, rinnovo mensile o annuale, cancelli quando vuoi.\":\"I pagamenti non sono ancora attivi: puoi entrare in lista d'attesa.\");if(window._billingBusy)return;\n"
     "document.querySelectorAll(\"[data-buy]\").forEach(b=>{const setBtn=(txt,dis)=>{if(b.textContent!==txt)b.textContent=txt;if(b.disabled!==dis)b.disabled=dis};const plan=b.dataset.buy;\n"
     "const name=plan===\"creator\"?\"Creator\":\"Pro\";\n"
     "if(a&&a.owner){setBtn(\"Proprietario illimitato\",true)}\n"
@@ -19655,7 +20594,7 @@ INDEX_HTML = (
     "catch(e){$(\"ownerkey\").setAttribute(\"aria-invalid\",\"true\");$(\"ownermsg\").textContent=\"✗ Verifica non riuscita: \"+e.message}finally{$(\"ownersave\").disabled=false}};\n"
     "// ZIP: etichetta premium per Free\n"
     "setInterval(()=>{const z=$(\"zip\");if(!z||!window._account)return;\n"
-    "const _zt=(!window._account.owner&&window._account.plan===\"free\")?\"🔒 ZIP tutte le clip (Creator)\":\"Tutte in ZIP\";if(z.textContent!==_zt)z.textContent=_zt;},1200);\n"
+    "const _zt=(!window._account.owner&&window._account.plan===\"free\")?\"ZIP tutte le clip (Creator)\":\"Tutte in ZIP\";if(z.textContent!==_zt)z.textContent=_zt;},1200);\n"
     "// V58: niente seconda loadAccount() ne' timer ZIP: etichetta\n"
     "const zipEl=$(\"zip\");if(zipEl)zipEl.addEventListener(\"click\",e=>{const a=window._account;\n"
     "if(a&&!a.owner&&a.plan===\"free\"){e.preventDefault();showUpsell(\"Lo ZIP con tutte le clip è Creator/Pro. Sul Free scarica le clip una alla volta, oppure passa a Creator.\")}});\n"
@@ -19744,7 +20683,7 @@ INDEX_HTML = (
     "  if(y.needs_reconnect){\n"
     "   title.textContent=y.channel_title||\"Il tuo canale YouTube\";\n"
     "   var _own=window._account&&window._account.owner;\n"
-    "   st.textContent=_own?\"Proprietario: collegamento scaduto. Ricollega il canale con lo stesso account Google: clip e calendario restano.\":\"Collegamento scaduto: ricollega il canale con lo stesso account Google.\";\n"
+    "   st.textContent=_own?\"Proprietario: collegamento scaduto. Ricollega il canale con lo stesso account Google: clip e pubblicazioni restano.\":\"Collegamento scaduto: ricollega il canale con lo stesso account Google.\";\n"
     "   conn.textContent=\"Ricollega canale YouTube\";\n"
     "   avatar.style.display=\"none\";conn.style.display=\"\";disc.style.display=\"\";sw.style.display=\"none\";return _loaded}\n"
     "  if(connected){\n"
@@ -19763,7 +20702,7 @@ INDEX_HTML = (
     " if(window.__cfYtError)st.textContent=window.__cfYtError;\n"
     " else if(window.__cfYtBanner)st.textContent=window.__cfYtBanner;\n"
     " return _loaded}\n"
-    "if(q===\"connected\")ytBanner(\"Canale YouTube collegato \\u2713 Ora puoi programmare le clip dal calendario.\");\n"
+    "if(q===\"connected\")ytBanner(\"Canale YouTube collegato \\u2713 Ora puoi programmare le clip dalla sezione Pubblicazioni.\");\n"
     "if(q===\"error\")ytBanner(\"Collegamento YouTube non riuscito. Riprova dal pulsante qui sopra.\");\n"
     "if(q===\"setup\")ytBanner(\"Collegamento YouTube non ancora disponibile. Puoi comunque creare e scaricare le clip.\");\n"
     "if(q===\"pro\"){ytBanner(\"Collegamento YouTube in Creator e Pro.\");if(window.showUpsell)showUpsell(\"Con Creator colleghi YouTube e pubblichi subito. Con Pro programmi anche data e ora.\")}\n"
@@ -19927,6 +20866,7 @@ INDEX_HTML = (
     "    <button class=\"tab2\" aria-pressed=\"false\" type=\"button\" data-tab=\"events\">Ultimi accessi</button>\n"
     "    <button class=\"tab2\" aria-pressed=\"false\" type=\"button\" data-tab=\"waitlist\">Lista d'attesa</button>\n"
     "  </div>\n"
+    "  <div class=\"row\" style=\"flex-wrap:wrap\"><div><b>Regala piano</b><div class='meta'>Creator o Pro gratis a uno streamer, senza Paddle. Se non e' ancora registrato, parte al primo accesso Google.</div></div><span style='display:flex;gap:8px;flex-wrap:wrap'><input type=\"email\" id=\"op-gift-email\" placeholder=\"email streamer\" aria-label=\"Email streamer\" style=\"padding:10px;border-radius:10px;border:1px solid #d8c9a3\"><select id=\"op-gift-plan\" aria-label=\"Piano da regalare\" style=\"padding:10px;border-radius:10px;border:1px solid #d8c9a3\"><option value=\"creator\">Creator</option><option value=\"pro\">Pro</option></select><input type=\"number\" id=\"op-gift-days\" value=\"365\" min=\"1\" max=\"365\" aria-label=\"Giorni\" style=\"width:80px;padding:10px;border-radius:10px;border:1px solid #d8c9a3\"><button class=\"tab2\" type=\"button\" id=\"op-gift-go\">Regala</button></span><div class='meta' id=\"op-gift-msg\" role=\"status\" aria-live=\"polite\"></div></div>\n"
     "  <input type=\"search\" id=\"op-search\" aria-label=\"Cerca utenti per nome o email\" autocomplete=\"off\" placeholder=\"Cerca nome o email\" style=\"display:none\">\n"
     "  <div id=\"op-msg\" class=\"sr-only\" role=\"status\" aria-live=\"polite\"></div><div id=\"op-list\" aria-label=\"Elenco pannello proprietario\"></div>\n"
     "  <button class=\"more\" id=\"op-more\" type=\"button\" style=\"display:none\">Mostra altri</button>\n"
@@ -19981,6 +20921,7 @@ INDEX_HTML = (
     "panel.querySelectorAll(\".tab2\").forEach(function(b){b.onclick=function(){setTab(b.dataset.tab)}});\n"
     "var deb=null;search.oninput=function(){clearTimeout(deb);deb=setTimeout(function(){offset=0;load(false)},300)};\n"
     "more.onclick=function(){offset+=20;load(true)};\n"
+    "var giftGo=document.getElementById(\"op-gift-go\");if(giftGo)giftGo.onclick=async function(){var em=document.getElementById(\"op-gift-email\").value.trim(),pl=document.getElementById(\"op-gift-plan\").value,dy=parseInt(document.getElementById(\"op-gift-days\").value,10)||365,gm=document.getElementById(\"op-gift-msg\");if(!em){gm.textContent=\"Scrivi prima l'email dello streamer.\";return}giftGo.disabled=true;gm.textContent=\"Regalo il piano…\";try{var _fr=await window.__cfFetchJson(\"/api/owner/gift-plan\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({email:em,plan:pl,days:dy})},20000);if(!_fr.r.ok||!_fr.d||!_fr.d.ok)throw Error((_fr.d&&_fr.d.error)||\"Regalo non riuscito.\");gm.textContent=\"Fatto: \"+pl+\" gratis per \"+dy+\" giorni a \"+em+\".\"}catch(e){gm.textContent=\"Errore: \"+e.message}finally{giftGo.disabled=false}};\n"
     "window.__cfOwnerPanelTimerClear=function(){if(timer){clearInterval(timer);timer=null}};\n"
     "function close(){window.__cfCloseModal(panel);window.__cfOwnerPanelTimerClear()}\n"
     "document.getElementById(\"op-close\").onclick=close;\n"
@@ -20381,6 +21322,10 @@ class Job:
     # versione precedente riceve 409 invece di sovrascrivere in
     # silenzio le modifiche altrui.
     schedule_version: int = 0
+    heartbeat_at: float = 0.0  # 2.0-A watchdog job stale
+    started_at: float = 0.0    # 2.0-A ultimo avvio worker
+    attempts: int = 0          # 2.0-A resume/riprese
+    cancel_requested: bool = False  # 2.0-A cancel cooperativo
 
     def public(self, owner: bool = False) -> dict[str, Any]:
         q = _queue_info(self) if self.status == "queued" else {}
@@ -20603,7 +21548,15 @@ def submit_job(job: "Job", preserve_queue: bool = False) -> bool:
     if not preserve_queue or not job.queued_at:
         job.queued_at = time.time()
         job.bypasses = 0
+    if getattr(job, "cancel_requested", False):
+        # Cancel persistito prima di un restart: mai resurrezione.
+        job.status = "error"
+        job.error = "Lavoro annullato da te."
+        job.message = "Lavoro annullato"
+        save_job(job)
+        return True
     job.status = "queued"
+    job.heartbeat_at = time.time()
     job.message = "In coda. Ti avviso qui appena parte."
     if not save_job(job):
         job.status = "error"
@@ -20614,10 +21567,26 @@ def submit_job(job: "Job", preserve_queue: bool = False) -> bool:
         if job not in _JOB_DEQUE:
             _JOB_DEQUE.append(job)
         pos = len(_JOB_DEQUE)
-        _JOB_COND.notify()
+        _JOB_COND.notify_all()
+    # 2.0-A mai 1di1 fermo a 0%: worker libero = parte subito;
+    # nessun worker vivo = respawn immediato, non al watchdog.
+    try:
+        if _workers_alive() == 0:
+            _spawn_job_worker()
+            with _JOB_COND:
+                _JOB_COND.notify_all()
+    except Exception:
+        pass
     _qi = _queue_info(job)
-    job.message = (f"In coda: posizione {_qi.get('position', pos)}. "
-                   "Puoi chiudere la pagina: ritrovi il lavoro in Progetti precedenti, finché il server gratuito non si riavvia.")
+    if _qi.get("position", pos) == 1 and not _qi.get("active"):
+        job.message = ("Parte subito: sto avviando il lavoro. "
+                       "Puoi chiudere la pagina: ritrovi il "
+                       "lavoro in Progetti precedenti.")
+    else:
+        job.message = (f"In coda: posizione "
+                       f"{_qi.get('position', pos)}. "
+                       "Puoi chiudere la pagina: ritrovi il "
+                       "lavoro in Progetti precedenti.")
     save_job(job)
     return True
 
@@ -20667,15 +21636,29 @@ def _queue_info(job: Job) -> dict[str, Any]:
                         (j.queued_at or j.created_at) <= _picked_at:
                     _byp[j.id] += 1
     position = len(order) if order and order[-1] is job else len(items) + 1
-    avg = (_eta_median(list(_JOB_DURATIONS))
-           if _JOB_DURATIONS else 480.0)
     with JOBS_LOCK:
         active = sum(1 for j in JOBS.values()
                      if j.status in {"downloading", "analyzing", "rendering"})
+    # 2.0-A ETA solo da tempi reali misurati (persistiti tra
+    # restart): senza campioni eta None = "stima in
+    # aggiornamento", mai un numero inventato. Primo in coda
+    # con worker libero: attesa zero, parte subito.
+    if position == 1 and active < max(1, MAX_WORKERS):
+        return {"position": position, "total": len(items),
+                "eta_seconds": 0, "avg_job_seconds": None,
+                "active": active,
+                "workers_alive": _workers_alive()}
+    if not _JOB_DURATIONS:
+        return {"position": position, "total": len(items),
+                "eta_seconds": None, "avg_job_seconds": None,
+                "active": active,
+                "workers_alive": _workers_alive()}
+    avg = _eta_median(list(_JOB_DURATIONS))
     waves = max(0, (position - 1) // max(1, MAX_WORKERS))
     eta = int(waves * avg + (avg / 2 if active else 0))
     return {"position": position, "total": len(items),
-            "eta_seconds": eta, "avg_job_seconds": int(avg)}
+            "eta_seconds": eta, "avg_job_seconds": int(avg),
+            "active": active, "workers_alive": _workers_alive()}
 
 
 # V66 supervisione worker: registro thread vivi + heartbeat.
@@ -20745,8 +21728,28 @@ def _job_worker() -> None:
                     continue
                 _note_priority_pick(job, _remaining_after_pick)
                 started = time.time()
+                job.started_at = started
+                job.heartbeat_at = started
+                job.attempts = max(0, _safe_int(
+                    getattr(job, "attempts", 0))) + 1
                 try:
+                    if getattr(job, "cancel_requested", False):
+                        raise _JobCancelled()
                     process_job(job)
+                except _JobCancelled:
+                    try:
+                        _reconcile_job_ledger(job)
+                        _restore_refund(job)
+                    except Exception:
+                        pass
+                    try:
+                        job.error = ("Lavoro annullato da te. "
+                                     "Crediti e clip non "
+                                     "consegnate rimborsati.")
+                        set_job(job, "error", 100,
+                                "Lavoro annullato")
+                    except Exception:
+                        pass
                 except Exception:
                     # V58: mai job appeso in rendering a vita.
                     if job.status not in {"done", "error"}:
@@ -20763,8 +21766,8 @@ def _job_worker() -> None:
                             pass
                 finally:
                     if job.status == "done":
-                        _JOB_DURATIONS.append(
-                            max(5.0, time.time() - started))
+                        _record_job_duration(
+                            time.time() - started)
             except Exception:
                 # V66: eccezione nella coda/heartbeat/set_job non
                 # uccide il worker; breve pausa anti hot-loop.
@@ -20785,6 +21788,7 @@ def _job_worker() -> None:
 
 for _i in range(max(1, MAX_WORKERS)):
     _spawn_job_worker()
+_start_queue_watchdog()  # 2.0-A watchdog + durate ETA + backup
 # V81 hit rate = (istante, token): il rimborso di un tentativo
 # respinto rimuove SOLO il proprio hit, non l'ultimo arrivato
 # di un'altra richiesta sullo stesso IP/account.
@@ -20795,7 +21799,12 @@ RATE_LOCK = threading.Lock()
 
 def set_job(job: Job, status: str, progress: int, message: str,
             persist: bool = True) -> None:
+    # 2.0-A cancel cooperativo alla prossima milestone.
+    if getattr(job, "cancel_requested", False) and status not in {
+            "done", "error"}:
+        raise _JobCancelled()
     with JOBS_LOCK:
+        job.heartbeat_at = time.time()
         job.status = status
         try:
             job.progress = max(0, min(100, int(progress)))
@@ -20878,7 +21887,12 @@ def save_job(job: Job) -> bool:
                          "upload_id": job.upload_id,
                          "schedule_version": job.schedule_version,
                          "expires_at": job.expires_at,
-                         "retention_plan": _job_retention_plan(job)})
+                         "retention_plan": _job_retention_plan(job),
+                        "heartbeat_at": job.heartbeat_at,
+                        "started_at": job.started_at,
+                        "attempts": job.attempts,
+                        "cancel_requested": bool(
+                            job.cancel_requested)})
             # V58 chaos: backup+fsync. Prima backup=False/fsync=False:
             # kill/power-loss con job.json troncato = job sparito,
             # niente rimborso, clip orfane. Milestone poco frequenti,
@@ -21691,6 +22705,10 @@ def _load_job_from_disk_locked(job_id: str) -> Job | None:
                     r"[a-f0-9-]{36}", data.get("upload_id")) else "",
             schedule_version=max(0, _safe_int(
                 data.get("schedule_version"))),
+            heartbeat_at=_safe_float(data.get("heartbeat_at")),
+            started_at=_safe_float(data.get("started_at")),
+            attempts=max(0, _safe_int(data.get("attempts"))),
+            cancel_requested=bool(data.get("cancel_requested")),
         )
     except Exception:
         return None
@@ -27181,7 +28199,7 @@ def choose_moments(
     # proporzione (5 min -> 4, 26 min -> 13, 48 min -> 25,
     # max 32). Render/sottotitoli per clip ~2,3x: meno clip
     # ma complete, tempo totale job sotto controllo.
-    quality_cap = max(3, min(32, max(
+    quality_cap = max(3, min(30, max(
         math.ceil(min(duration, 600.0) / 75.0),
         int(duration // 115))))
     effective_cap = min(int(max_clips), quality_cap)
@@ -28338,8 +29356,9 @@ def make_ass_karaoke(
     if not groups:
         return False
     # Giunzione a 34% altezza: base testo appena sotto.
-    _pos_y = (round(height * 0.34 + 88 * height / 1920)
+    _pos_y = (round(height * 0.34 + 26 * height / 1920)
               if junction else round(1635 * height / 1920))
+    _anchor = 8 if junction else 2  # CF2_B sotto la giunzione
     _margin_v = height - _pos_y
     lines = [
         "[Script Info]",
@@ -28450,12 +29469,12 @@ def make_ass_karaoke(
                     if j == _i else c for j, c in enumerate(_cleans))
                 lines.append(
                     f"Dialogue: 0,{ass_time(_ev_start)},{ass_time(_ev_end)},Karaoke,,0,0,0,,"
-                    + f"{{\\an2\\pos({width//2},{_pos_y}){fs_tag}}}"
+                    + f"{{\\an{_anchor}\\pos({width//2},{_pos_y}){fs_tag}}}"
                     + _txt)
             continue
         lines.append(
             f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Karaoke,,0,0,0,,"
-            + f"{{\\an2\\pos({width//2},{_pos_y}){fs_tag}}}"
+            + f"{{\\an{_anchor}\\pos({width//2},{_pos_y}){fs_tag}}}"
             + "".join(
                 ("" if i == 0 or (_is_cjk_char(parts[i - 1][1][-1:])
                                   and _is_cjk_char(parts[i][1][:1]))
@@ -30751,7 +31770,10 @@ def output_size(source: Path, allow_4k: bool = False,
         return 720, 1280
     if output_h and int(output_h) <= 1280:
         return 720, 1280
-    if not allow_4k:
+    # CF2_B_CLIPS_INPUT: tetto 1080p promesso (Creator/Pro
+    # sorgente buona). 4K rimosso: encode lento senza beneficio
+    # su Shorts e fuori specifica piani.
+    if True:
         return 1080, 1920
     if OUTPUT_4K == "1":
         return 2160, 3840
@@ -31050,7 +32072,7 @@ def _trim_dead_window(start: float, end: float, peak: float,
     # Run lungo dopo il picco: chiudi sulla reazione.
     for a, b in runs:
         if b - a >= 3.0 and a >= peak + 2.0:
-            end = min(end, a + 0.7)
+            end = min(end, a + 0.15)  # CF2_B niente coda menu
             break
     # Coda morta finale.
     runs = _dead_runs(flags, start, end, bucket)
@@ -32022,7 +33044,7 @@ def _analyze_clip_track(source, start, end, facecam,
         import numpy as np
         dur = float(end) - float(start)
         if not (math.isfinite(dur) and 1.0 <= dur <= 600):
-            return [], [], None
+            return [], [], None, None
         w, h, fps = 256, 144, 2
         n_max = int(dur * fps) + 2
         cmd = ["ffmpeg", "-v", "error", "-nostats",
@@ -32040,7 +33062,7 @@ def _analyze_clip_track(source, start, end, facecam,
         raw = res.stdout[:n_max * frame_bytes]
         n = len(raw) // frame_bytes
         if n < 4:
-            return [], [], None
+            return [], [], None, None
         rgb = np.frombuffer(raw[:n * frame_bytes], dtype=np.uint8)
         rgb = rgb.reshape(n, h, w, 3)
         caption_band = _burned_caption_band_from_frames(rgb)
@@ -32103,9 +33125,39 @@ def _analyze_clip_track(source, start, end, facecam,
                 presence.append((i / fps, corr >= 0.42))
             if sum(1 for _t, ok in presence if ok) >= 0.45 * n:
                 absent = _absent_intervals(presence, min_len=1.0)
-        return samples, absent, caption_band
+        # CF2_B chat: colonne scure e quasi immobili.
+        _chat = None
+        try:
+            _zone = frames[:, int(h * 0.10):int(h * 0.90), :]
+            _col_std = _zone.std(axis=0).mean(axis=0)
+            _col_mean = _zone.mean(axis=(0, 1))
+            _mask = (_col_std < 4.0) & (_col_mean < 55)
+            _runs = []
+            _i = 0
+            while _i < w:
+                if _mask[_i]:
+                    _j = _i
+                    while _j < w and _mask[_j]:
+                        _j += 1
+                    if _runs and _i - _runs[-1][1] * w <= 3:
+                        _runs[-1] = (_runs[-1][0], _j / w)
+                    else:
+                        _runs.append((_i / w, _j / w))
+                    _i = _j
+                else:
+                    _i += 1
+            _cands = [r for r in _runs
+                      if 0.06 <= r[1] - r[0] <= 0.30
+                      and (r[0] < 0.03 or r[1] > 0.97
+                           or abs(r[1] - ox) < 0.05
+                           or abs(r[0] - (ox + ow)) < 0.05)]
+            if _cands:
+                _chat = max(_cands, key=lambda r: r[1] - r[0])
+        except Exception:
+            _chat = None
+        return samples, absent, caption_band, _chat
     except Exception:
-        return [], [], None
+        return [], [], None, None
 
 
 
@@ -32141,6 +33193,263 @@ def _card_overlay_chain(card_x, card_y, hold_intervals):
         f"[withshadow][cardlive]overlay={card_x}:{card_y}[withcard];"
         f"[withcard][cardhold]overlay={card_x}:{card_y}:"
         f"enable='{enable}',setsar=1[base]")
+
+
+
+# === CF2_B_CLIPS_INPUT: import da link (upload resta prioritario) ===
+# Diretto MP4/WebM/MOV: HTTPS con IP pinnato (anti DNS-rebinding),
+# redirect rivalidati, cap byte/tempo, magic bytes. Twitch/Kick/
+# YouTube: yt-dlp se presente sul server, NIENTE cookie/account;
+# se manca o la piattaforma blocca -> errore chiaro, fallback upload.
+_CF2_LINK_HOSTS = {
+    "twitch": {"twitch.tv", "www.twitch.tv", "clips.twitch.tv",
+               "m.twitch.tv"},
+    "kick": {"kick.com", "www.kick.com"},
+    "youtube": {"youtube.com", "www.youtube.com", "m.youtube.com",
+                "youtu.be", "www.youtu.be"},
+}
+_CF2_DIRECT_SUFFIXES = {".mp4", ".webm", ".mov", ".m4v"}
+
+
+class _Cf2ImportError(RuntimeError):
+    def __init__(self, message, code="import_failed"):
+        super().__init__(message)
+        self.code = code
+
+
+def _cf2_classify_url(raw):
+    # -> (kind, url_pulita). kind: direct|twitch|kick|youtube
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 2048:
+        raise _Cf2ImportError("Link non valido: incolla un link completo.",
+                              "bad_url")
+    url = raw.strip()
+    p = urlparse(url)
+    if p.scheme != "https" or not p.hostname or p.username or p.password:
+        raise _Cf2ImportError(
+            "Serve un link HTTPS pubblico, senza password nel link.",
+            "bad_url")
+    host = p.hostname.lower().rstrip(".")
+    for kind, hosts in _CF2_LINK_HOSTS.items():
+        if host in hosts:
+            return kind, url
+    if Path(p.path).suffix.lower() in _CF2_DIRECT_SUFFIXES:
+        return "direct", url
+    raise _Cf2ImportError(
+        "Link non supportato: usa un VOD/clip Twitch o Kick, un file "
+        "MP4/WebM/MOV diretto, oppure carica il file (consigliato).",
+        "unsupported_url")
+
+
+def _cf2_public_ips(host):
+    # Tutti gli IP devono essere pubblici: uno privato = rifiuto.
+    import ipaddress
+    import socket
+    try:
+        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+    except OSError:
+        raise _Cf2ImportError("Non riesco a raggiungere quel link.",
+                              "unreachable")
+    ips = []
+    for info in infos:
+        ip = info[4][0]
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            raise _Cf2ImportError("Link non valido.", "bad_url")
+        if (addr.is_private or addr.is_loopback or addr.is_link_local
+                or addr.is_multicast or addr.is_reserved
+                or addr.is_unspecified):
+            raise _Cf2ImportError(
+                "Quel link punta a un indirizzo non pubblico: "
+                "carica il file invece.", "ssrf_blocked")
+        if ip not in ips:
+            ips.append(ip)
+    if not ips:
+        raise _Cf2ImportError("Non riesco a raggiungere quel link.",
+                              "unreachable")
+    return ips
+
+
+def _cf2_download_direct(url, dest, max_bytes, deadline):
+    # HTTPS pinnato all'IP validato (SNI/Host veri): niente TOCTOU DNS.
+    import http.client
+    import ssl
+    current = url
+    for _hop in range(6):
+        p = urlparse(current)
+        if p.scheme != "https" or not p.hostname or p.username:
+            raise _Cf2ImportError("Redirect non sicuro: carica il file.",
+                                  "ssrf_blocked")
+        host = p.hostname.lower().rstrip(".")
+        port = p.port or 443
+        if port != 443:
+            raise _Cf2ImportError(
+                "Link con porta non standard: carica il file.",
+                "bad_url")
+        ips = _cf2_public_ips(host)
+        path = p.path or "/"
+        if p.query:
+            path += "?" + p.query
+        last_err = None
+        resp = None
+        conn = None
+        for ip in ips[:4]:
+            try:
+                raw = __import__("socket").create_connection(
+                    (ip, 443), timeout=20)
+                ctx = ssl.create_default_context()
+                tls = ctx.wrap_socket(raw, server_hostname=host)
+                conn = http.client.HTTPSConnection(
+                    host, 443, timeout=30, context=ctx)
+                conn.sock = tls
+                conn.request("GET", path, headers={
+                    "Host": host, "User-Agent": "ClipForge/2.0",
+                    "Accept": "video/*,application/octet-stream",
+                    "Accept-Encoding": "identity"})
+                resp = conn.getresponse()
+                break
+            except Exception as exc:  # prova il prossimo IP pubblico
+                last_err = exc
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                conn = None
+        if resp is None:
+            raise _Cf2ImportError(
+                "Download dal link non riuscito: carica il file "
+                "(consigliato).", "unreachable") from last_err
+        try:
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = resp.getheader("Location") or ""
+                if not loc:
+                    raise _Cf2ImportError("Link rotto: carica il file.",
+                                          "unreachable")
+                current = __import__("urllib.parse", fromlist=["x"]).urljoin(
+                    current, loc)
+                continue
+            if resp.status != 200:
+                raise _Cf2ImportError(
+                    f"Il link risponde {resp.status}: carica il file "
+                    "(consigliato).", "unreachable")
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            if ctype and not (ctype.startswith("video/")
+                              or "octet-stream" in ctype):
+                raise _Cf2ImportError(
+                    "Quel link non e' un file video diretto: carica "
+                    "il file (consigliato).", "not_video")
+            declared = resp.getheader("Content-Length")
+            if declared and declared.isdigit() \
+                    and int(declared) > max_bytes:
+                raise _Cf2ImportError(
+                    "Video dal link troppo grande per il tuo piano: "
+                    "carica un file piu' leggero.", "too_large")
+            total = 0
+            head = b""
+            with open(dest, "wb") as fh:
+                while True:
+                    if time.time() > deadline:
+                        raise _Cf2ImportError(
+                            "Download troppo lento: carica il file "
+                            "(consigliato).", "timeout")
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise _Cf2ImportError(
+                            "Video dal link troppo grande per il tuo "
+                            "piano: carica un file piu' leggero.",
+                            "too_large")
+                    if len(head) < 16:
+                        head += chunk[:16 - len(head)]
+                    fh.write(chunk)
+            if total <= 0:
+                raise _Cf2ImportError("File vuoto dal link.",
+                                      "not_video")
+            # Magic bytes: MP4/MOV ftyp, WebM/MKV EBML.
+            if not (head[4:8] == b"ftyp"
+                    or head[:4] == b"\x1a\x45\xdf\xa3"):
+                raise _Cf2ImportError(
+                    "Quel link non contiene un video MP4/WebM vero: "
+                    "carica il file (consigliato).", "not_video")
+            suffix = Path(urlparse(current).path).suffix.lower()
+            if suffix not in _CF2_DIRECT_SUFFIXES:
+                suffix = ".webm" if head[:4] == b"\x1a\x45\xdf\xa3" \
+                    else ".mp4"
+            return total, suffix
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    raise _Cf2ImportError("Troppi redirect dal link: carica il file.",
+                          "unreachable")
+
+
+def _cf2_download_platform(kind, url, dest_dir, max_bytes, deadline):
+    # Twitch/Kick/YouTube via yt-dlp SENZA cookie. Best-effort vero:
+    # YouTube spesso blocca gli IP server; l'errore lo dice e rimanda
+    # all'upload, senza promesse.
+    exe = shutil.which("yt-dlp")
+    if not exe:
+        raise _Cf2ImportError(
+            "Import da link non attivo su questo server: carica il "
+            "file video (consigliato, qualita' migliore).",
+            "import_unavailable")
+    timeout = max(30, int(deadline - time.time()))
+    out_tmpl = str(Path(dest_dir) / "source.%(ext)s")
+    cmd = [exe, "--no-playlist", "--no-warnings", "--no-progress",
+           "--socket-timeout", "20", "--retries", "2",
+           "--max-filesize", str(int(max_bytes)),
+           "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/"
+                 "b[height<=1080][ext=mp4]/b[height<=1080]",
+           "--merge-output-format", "mp4", "-o", out_tmpl, url]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise _Cf2ImportError(
+            "Download dal link troppo lento: carica il file "
+            "(consigliato).", "timeout")
+    files = [f for f in Path(dest_dir).glob("source.*")
+             if f.is_file() and f.suffix.lower() in
+             {".mp4", ".webm", ".mkv", ".mov", ".m4v"}]
+    if res.returncode != 0 or not files:
+        if kind == "youtube":
+            raise _Cf2ImportError(
+                "YouTube non ha lasciato scaricare questo video "
+                "(succede spesso, non e' garantito): carica il file "
+                "video, e' il modo sicuro e con qualita' migliore.",
+                "youtube_blocked")
+        raise _Cf2ImportError(
+            "Non riesco a scaricare da quel link: controlla che sia "
+            "pubblico, oppure carica il file (consigliato).",
+            "unreachable")
+    f = max(files, key=lambda x: x.stat().st_size)
+    size = f.stat().st_size
+    if size <= 0 or size > max_bytes:
+        raise _Cf2ImportError(
+            "Video dal link troppo grande per il tuo piano: carica "
+            "un file piu' leggero.", "too_large")
+    return f, size, f.suffix.lower()
+
+
+def _cf2_fetch_link(url, dest_dir, max_bytes, timeout_s=600):
+    # -> (path, size, suffix, kind). Solleva _Cf2ImportError leggibile.
+    kind, clean = _cf2_classify_url(url)
+    deadline = time.time() + max(30, int(timeout_s))
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if kind == "direct":
+        dest = dest_dir / "source.bin"
+        size, suffix = _cf2_download_direct(
+            clean, dest, max_bytes, deadline)
+        return dest, size, suffix, kind
+    path, size, suffix = _cf2_download_platform(
+        kind, clean, dest_dir, max_bytes, deadline)
+    return path, size, suffix, kind
 
 
 def _split_panels(width: int, height: int) -> tuple[int, int]:
@@ -32192,10 +33501,19 @@ def _top_facecam_crop(face, overlay, src_aspect, panel_aspect,
     ty = fcy - crop_h * 0.50
     if bounds is not None:
         ox, oy, ow, oh = bounds
-        tx = min(max(tx, ox - crop_w * 0.10),
-                 ox + ow - crop_w * 0.90)
-        ty = min(max(ty, oy - crop_h * 0.12),
-                 oy + oh - crop_h * 0.88)
+        if fw * 1.06 <= ow:
+            crop_w = min(crop_w, ow)
+            crop_h = crop_w / ratio
+            if crop_h > oh:
+                crop_h = oh
+                crop_w = crop_h * ratio
+            tx = min(max(fcx - crop_w / 2, ox), ox + ow - crop_w)
+            ty = min(max(fcy - crop_h * 0.50, oy), oy + oh - crop_h)
+        else:
+            tx = min(max(tx, ox - crop_w * 0.10),
+                     ox + ow - crop_w * 0.90)
+            ty = min(max(ty, oy - crop_h * 0.12),
+                     oy + oh - crop_h * 0.88)
     # Volto intero con margine sopra la testa se possibile.
     tx = min(max(tx, fx + fw - crop_w * 0.97), fx - crop_w * 0.03)
     ty = min(max(ty, fy + fh - crop_h * 0.96), fy - crop_h * 0.06)
@@ -32205,7 +33523,7 @@ def _top_facecam_crop(face, overlay, src_aspect, panel_aspect,
 
 
 def _gameplay_crop(src_aspect, panel_aspect, overlay, face,
-                   burned_caption_band=None):
+                   burned_caption_band=None, chat_exclude=None):
     """Crop gameplay pannello inferiore.
 
     Esclude sempre la fascia bassa sorgente (caption bruciate/
@@ -32243,6 +33561,16 @@ def _gameplay_crop(src_aspect, panel_aspect, overlay, face,
             hard_x0 = 0.0
         if fcx > 0.72:
             hard_x1 = 1.0
+    if chat_exclude:
+        try:
+            _cx0, _cx1 = float(chat_exclude[0]), float(chat_exclude[1])
+            # CF2_B: chat attaccata a overlay/bordo = un'unica
+            # zona vietata; chat lontana non allarga il divieto.
+            if _cx1 >= hard_x0 - 0.05 and _cx0 <= hard_x1 + 0.05:
+                hard_x0 = min(hard_x0, _cx0)
+                hard_x1 = max(hard_x1, _cx1)
+        except (TypeError, ValueError, IndexError):
+            pass
     hard_x0 = min(max(hard_x0, 0.0), 1.0)
     hard_x1 = min(max(hard_x1, 0.0), 1.0)
     gx_c = min(max(0.5 - game_w / 2, 0.0), max(0.0, 1.0 - game_w))
@@ -32279,7 +33607,7 @@ def layout_filter(
     color_space: str = "", rotation: float = 0,
     color_range: str = "", game_track=None,
     face_hold_intervals=None, fast_scale: bool = False,
-    burned_caption_band=None,
+    burned_caption_band=None, chat_exclude=None,
 ) -> str:
     top_h = round(height * 0.315)
     bot_h = height - top_h
@@ -32323,7 +33651,8 @@ def layout_filter(
             duo=bool(facecam.get("duo")))
         game_w, game_h, gx, gy, _hard_x0, _hard_x1 = \
             _gameplay_crop(src_aspect, width / bot_h, overlay,
-                           face, burned_caption_band)
+                           face, burned_caption_band,
+                           chat_exclude=chat_exclude)
         _gx_expr = f"{gx:.4f}"
         if game_track:
             _keys = _smooth_game_track(game_track, game_w, gx,
@@ -33641,20 +34970,21 @@ def render_clip(
                   f"afade=t=out:st={_fade_out:.2f}:d=0.25,"
                   "alimiter=limit=0.95:level=false[aout]")
 
-    _game_track, _face_hold = [], []
+    _game_track, _face_hold, _chat_excl = [], [], None
     _burned_band = _caption_band
     if _track_cache is not None:
-        _game_track, _face_hold = _track_cache
+        _game_track, _face_hold = _track_cache[:2]
+        _chat_excl = _track_cache[2] if len(_track_cache) > 2 else None
     elif not _cheap and ((effective_layout == "split" and facecam)
                          or subtitle_words):
         # V166 una passata RGB: tracking, assenze, caption
         # bruciate. Anche layout non-split: i doppi sottotitoli
         # vanno evitati comunque.
-        _game_track, _face_hold, _burned_band = _analyze_clip_track(
+        _game_track, _face_hold, _burned_band, _chat_excl = _analyze_clip_track(
             source, _m_start, _m_end, facecam,
             timeline_offset=_tl_off, deadline=deadline)
         moment["_caption_band"] = _burned_band
-        moment["_track_cache"] = (_game_track, _face_hold)
+        moment["_track_cache"] = (_game_track, _face_hold, _chat_excl)
     if _burned_band:
         moment["burned_captions"] = True
     _filter_cache: dict[tuple, str] = {}
@@ -33689,7 +35019,8 @@ def render_clip(
                 color_range=color_range if _hdr else "",
                 rotation=rotation,
                 fast_scale=bool(_fast_scale),
-                burned_caption_band=_burned_band)
+                burned_caption_band=_burned_band,
+                chat_exclude=_chat_excl)
             _filter_cache[_key] = (
                 _video_chain(_so) + _lay.replace(
                     f"[0:v:{video_index}]", "[vtrim]", 1)
@@ -34113,7 +35444,9 @@ def render_clip(
             with _RENDER_DEGRADE_LOCK:
                 _RENDER_DEGRADE["out_h"] = _prof["out"][1]
                 _RENDER_DEGRADE["until"] = time.time() + 300
-            print(f"[render] timeout {out_w}x{out_h}: degrado a "
+            print(f"[render] EMERGENZA {_prof['out'][0]}x"
+                  f"{_prof['out'][1]} (mai 360): timeout "
+                  f"{out_w}x{out_h}: degrado a "
                   f"{_prof['out'][0]}x{_prof['out'][1]} "
                   f"fps{_prof['fps']} (host lento)", flush=True)
             tmp_path.unlink(missing_ok=True)
@@ -38394,7 +39727,7 @@ def _output_reserve_bytes(duration_seconds: Any, plan: str,
     if duration <= 0:
         expected = min(cap, 8)
     else:
-        quality_cap = max(3, min(32, max(
+        quality_cap = max(3, min(30, max(
             math.ceil(min(duration, 600.0) / 75.0),
             int(duration // 115))))
         expected = max(1, min(cap, quality_cap))
@@ -46116,7 +47449,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:  # noqa: N802
         # HEAD solo sulle pagine statiche; sulle API 405 onesto.
         if urlparse(self.path).path in {
-                "/", "/index.html", "/termini", "/termini/",
+                "/", "/index.html", "/prezzi", "/prezzi/",
+                "/login", "/login/", "/termini", "/termini/",
                 "/privacy", "/privacy/", "/favicon.ico", "/favicon.svg",
                 "/og-image.png", "/robots.txt", "/sitemap.xml",
                 "/health"}:
@@ -46203,7 +47537,7 @@ class Handler(BaseHTTPRequestHandler):
                 _body = ("\n".join(_lines) + "\n").encode()
                 _ctype = "text/plain; charset=utf-8"
             else:
-                _urls = ["/", "/termini", "/privacy"]
+                _urls = ["/", "/prezzi", "/termini", "/privacy"]
                 _items = "".join(
                     f"<url><loc>{_base}{u}</loc></url>" for u in _urls)
                 _body = ('<?xml version="1.0" encoding="UTF-8"?>'
@@ -46243,6 +47577,14 @@ class Handler(BaseHTTPRequestHandler):
                     "<!--CF_CANONICAL-->", _canonical).replace(
                     "<!--CF_SUPPORT-->", _support).encode("utf-8"))
             return
+        if parsed.path in {"/prezzi", "/prezzi/", "/login", "/login/"}:
+            # CF2-DESIGN-C: URL condivisibili stabili.
+            _dest = ("/#piani" if parsed.path.startswith("/prezzi")
+                     else "/api/auth/login")
+            self.send_response(302); self.cors()
+            self.send_header("Location", _dest)
+            self.send_header("Content-Length", "0")
+            self.end_headers(); return
         if parsed.path in {"/termini", "/termini/", "/privacy", "/privacy/"}:
             kind = "termini" if parsed.path.startswith("/termini") else "privacy"
             _origin = public_origin(self.headers.get("Host", "localhost"))
@@ -46888,6 +48230,8 @@ class Handler(BaseHTTPRequestHandler):
             _dl_ip = _normalize_ip_for_trial(self.client_ip())
             if not _slot_pair_acquire("download", _job.identity,
                                       _dl_ip):
+                release_exports(_job.identity, _job.id,
+                                list(_exp.get("new") or []))
                 self.json_response(429, {"ok": False, "code": "busy",
                     "retry_after": 5,
                     "error": "Troppi download in corso: riprova tra poco."},
@@ -46897,6 +48241,8 @@ class Handler(BaseHTTPRequestHandler):
                         current_plan_for_identity(
                             _job.identity, "free"))
             if not _global_slot_acquire("download", _dl_plan):
+                release_exports(_job.identity, _job.id,
+                                list(_exp.get("new") or []))
                 _slot_pair_release("download", _job.identity, _dl_ip)
                 self.json_response(429, {"ok": False, "code": "busy",
                     "retry_after": 5,
@@ -46915,6 +48261,8 @@ class Handler(BaseHTTPRequestHandler):
                 if size > 0xFFFFFFFF:
                     # V67 ZIP32: rifiuto pulito prima degli header,
                     # mai crash a meta' stream. Clip singole ok.
+                    release_exports(_job.identity, _job.id,
+                                    list(_exp.get("new") or []))
                     self.json_response(413, {"ok": False,
                         "code": "zip_too_large",
                         "error": "ZIP oltre 4 GB: scarica le clip una alla volta."})
@@ -46977,6 +48325,14 @@ class Handler(BaseHTTPRequestHandler):
             _is_preview = bool(
                 filename.endswith(".jpg") or self.is_owner()
                 or (_preview_sig and _inline))
+            if (_preview_sig and _inline and not self.is_owner()
+                    and filename.endswith(".mp4")):
+                _pv = _preview_file(match.group(1), path)
+                if _pv is None:
+                    self.json_response(503, {"ok": False,
+                        "error": "Anteprima non pronta: riprova tra poco."})
+                    return
+                path = _pv
             if not _is_preview:
                 _exp = consume_exports(
                     _job.identity, _job.id, [filename])
@@ -47007,6 +48363,9 @@ class Handler(BaseHTTPRequestHandler):
                         if _dl_kind == "poster" else {})
             if not _slot_pair_acquire(_dl_kind, _job.identity,
                                       _dl_ip, **_dl_caps):
+                if not _is_preview:
+                    release_exports(_job.identity, _job.id,
+                                    list(_exp.get("new") or []))
                 self.json_response(429, {"ok": False, "code": "busy",
                     "retry_after": 5,
                     "error": "Troppi download in corso: riprova tra poco."},
@@ -47016,6 +48375,9 @@ class Handler(BaseHTTPRequestHandler):
                         current_plan_for_identity(
                             _job.identity, "free"))
             if not _global_slot_acquire("download", _dl_plan):
+                if not _is_preview:
+                    release_exports(_job.identity, _job.id,
+                                    list(_exp.get("new") or []))
                 _slot_pair_release(_dl_kind, _job.identity, _dl_ip)
                 self.json_response(429, {"ok": False, "code": "busy",
                     "retry_after": 5,
@@ -47130,6 +48492,101 @@ class Handler(BaseHTTPRequestHandler):
         self.json_response(410, {"ok": False, "code": "chunked_only",
             "error": "Caricamento aggiornato: ricarica la pagina e riprova."})
         return
+
+
+    def handle_import_url(self) -> None:
+        # CF2_B_CLIPS_INPUT: POST /api/import-url {url, layout, sublang,
+        # project_title}. Scarica lato server (validato in
+        # _cf2_fetch_link), poi riusa upload-meta + finish esistenti:
+        # stessi gate crediti/disco/piano dell'upload, niente bypass.
+        if not self.owner_key_gate():
+            return
+        if not self.login_gate():
+            return
+        payload = self.read_json()
+        if payload is None:
+            self.json_response(400, {"ok": False,
+                                     "error": "Dati non validi."})
+            return
+        if not self.is_owner():
+            _k = "import:" + self.project_identity()
+            if _rate_bucket(_k, 6, 3600):
+                self.json_response(429, {"ok": False,
+                    "code": "rate_limited",
+                    "error": "Troppi import da link nell'ultima ora: "
+                             "carica il file oppure riprova tra poco."})
+                return
+        layout = payload.get("layout")
+        if layout not in _JOB_LAYOUTS:
+            layout = "split"
+        sub_lang = payload.get("sublang")
+        if not isinstance(sub_lang, str) or len(sub_lang) > 8:
+            sub_lang = "auto"
+        plan_now = self.plan_for()
+        max_bytes = _upload_size_cap(plan_now, None)
+        tmp_dir = Path(tempfile.mkdtemp(prefix="cf2-import-"))
+        try:
+            try:
+                src, size, suffix, _kind = _cf2_fetch_link(
+                    payload.get("url"), tmp_dir, max_bytes)
+            except _Cf2ImportError as exc:
+                self.json_response(422, {"ok": False, "code": exc.code,
+                                         "error": str(exc)})
+                return
+            duration = probe_duration(src)
+            if duration and duration > MAX_DURATION:
+                self.json_response(400, {"ok": False, "code": "too_long",
+                    "error": f"Video troppo lungo: massimo "
+                             f"{int(MAX_DURATION // 60)} minuti."})
+                return
+            if duration and duration < 8:
+                self.json_response(400, {"ok": False, "code": "too_short",
+                    "error": "Video troppo corto: servono almeno "
+                             "8 secondi."})
+                return
+            _sw, _sh = probe_video_size(src)
+            upload_id = str(uuid.uuid4())
+            filename = "video-da-link" + suffix
+            chunks = (size + CHUNK_SIZE - 1) // CHUNK_SIZE
+            hashes = {}
+            with open(src, "rb") as fh:
+                for i in range(chunks):
+                    hashes[str(i)] = hashlib.sha256(
+                        fh.read(CHUNK_SIZE)).hexdigest()
+            meta = {"id": upload_id, "filename": filename,
+                    "suffix": suffix, "size": size, "layout": layout,
+                    "sub_lang": sub_lang, "plan": plan_now,
+                    "identity": self.project_identity(),
+                    "project_title": sanitize_project_title(
+                        payload.get("project_title", ""), filename),
+                    "client_ip": self.client_ip(),
+                    "chunks": chunks,
+                    "received": list(range(chunks)),
+                    "chunk_hashes": hashes,
+                    "created_at": time.time(),
+                    "duration_seconds": duration or None,
+                    "source_height": _sh or 0,
+                    "reserve_bytes": _output_reserve_bytes(
+                        duration, plan_now),
+                    "updated_at": time.time(), "job_id": "",
+                    "completed_at": 0, "busy_credit_seconds": 0,
+                    "last_progress_at": 0, "busy_credit_at": 0,
+                    "client_key": ""}
+            try:
+                _ensure_private_dir(_upload_dir(upload_id))
+                shutil.copyfile(src, _upload_dir(upload_id) / "data.part")
+                _save_upload_meta(meta)
+            except OSError:
+                shutil.rmtree(_upload_dir(upload_id), ignore_errors=True)
+                self.json_response(507, {"ok": False,
+                    "code": "disk_full",
+                    "error": "Spazio insufficiente. Riprova tra poco."})
+                return
+            print(f"[import] {_kind} size={size} -> finish {upload_id}",
+                  flush=True)
+            self.handle_upload_finish(upload_id)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def handle_upload_init(self) -> None:
         """V28/V56: avvia un upload a pezzi. POST /api/uploads/init."""
@@ -48802,6 +50259,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/uploads/init":
             self.handle_upload_init()
             return
+        if parsed.path == "/api/import-url":  # CF2_B_CLIPS_INPUT
+            self.handle_import_url()
+            return
         match = re.fullmatch(r"/api/uploads/([a-f0-9-]{36})/(chunk|finish)", parsed.path)
         if match:
             if match.group(2) == "chunk":
@@ -48928,6 +50388,72 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(200, {"ok": True, "logged_in": False,
                 "message": "Account eliminato."},
                 extra_headers=[("Set-Cookie", clear_cookie_header(AUTH_COOKIE))])
+            return
+
+        # --- 2.0-A owner gift/backup + job cancel/resume ---
+        if parsed.path in {"/api/owner/gift-plan",
+                           "/api/owner/backup-now",
+                           "/api/owner/backup-snapshot",
+                           "/api/owner/restore-snapshot"}:
+            if not self.is_owner():
+                self.json_response(403, {"ok": False,
+                    "code": "owner_required",
+                    "error": "Solo il proprietario puo' fare questo."})
+                return
+            payload = self.read_json(
+                max_bytes=8 * 1024 * 1024
+                if parsed.path == "/api/owner/restore-snapshot"
+                else 64 * 1024)
+            if payload is None:
+                self.json_response(400, {"ok": False,
+                    "code": "invalid_json",
+                    "error": "Dati non validi: niente eseguito."})
+                return
+            if parsed.path == "/api/owner/gift-plan":
+                result = owner_grant_gift(
+                    str(payload.get("email") or ""),
+                    str(payload.get("plan") or ""),
+                    payload.get("days") or 0,
+                    revoke=payload.get("revoke") is True)
+                self.json_response(200 if result.get("ok") else 400,
+                                   result)
+                return
+            if parsed.path == "/api/owner/backup-now":
+                result = backup_now_external()
+                self.json_response(200 if result.get("ok") else 503,
+                                   result)
+                return
+            if parsed.path == "/api/owner/backup-snapshot":
+                self.json_response(200, {"ok": True,
+                    "snapshot": _backup_snapshot()})
+                return
+            if payload.get("confirm") is not True:
+                self.json_response(400, {"ok": False,
+                    "code": "confirm_required",
+                    "error": "Conferma mancante: niente ripristinato."})
+                return
+            result = _restore_snapshot(payload.get("snapshot"))
+            self.json_response(200 if result.get("ok") else 400,
+                               result)
+            return
+        _m_a = re.fullmatch(
+            r"/api/jobs/([a-f0-9-]{36})/(cancel|resume)",
+            parsed.path)
+        if _m_a:
+            with JOBS_LOCK:
+                _job_a = JOBS.get(_m_a.group(1))
+            _job_a = _job_a or load_job_from_disk(_m_a.group(1))
+            if not _job_a:
+                self.json_response(404, {"ok": False,
+                    "error": "Progetto non trovato o gia' scaduto."})
+                return
+            if not self.job_gate(_job_a):
+                return
+            if _m_a.group(2) == "cancel":
+                _code_a, _res_a = cancel_job(_job_a)
+            else:
+                _code_a, _res_a = resume_job(_job_a)
+            self.json_response(_code_a, _res_a)
             return
         if parsed.path == "/api/owner/verify":
             # V39: codice a ogni apertura pagina. Token breve solo in
@@ -50524,6 +52050,45 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.json_response(404, {"ok": False, "error": "Endpoint non trovato."})
 
+
+
+_PREVIEW_LOCKS: dict[str, threading.Lock] = {}
+_PREVIEW_LOCKS_GUARD = threading.Lock()
+
+def _preview_file(job_id: str, path: Path) -> Path | None:
+    """Anteprima 360x640 con watermark, generata una volta e
+    cachata: la preview firmata non consegna piu' il MP4 pieno
+    gratis (bypass limite export). None se ffmpeg fallisce."""
+    out = path.with_name(path.stem + ".preview.mp4")
+    if out.is_file() and out.stat().st_size > 0:
+        return out
+    with _PREVIEW_LOCKS_GUARD:
+        lock = _PREVIEW_LOCKS.setdefault(str(out), threading.Lock())
+    with lock:
+        if out.is_file() and out.stat().st_size > 0:
+            return out
+        tmp = out.with_name(out.name + f".{os.getpid()}.tmp.mp4")
+        vf = ("scale=360:640:force_original_aspect_ratio=decrease,"
+              "pad=360:640:(ow-iw)/2:(oh-ih)/2,"
+              "drawtext=text='ANTEPRIMA':fontsize=28:"
+              "fontcolor=white@0.55:borderw=2:bordercolor=black@0.55:"
+              "x=(w-text_w)/2:y=h-text_h-18")
+        try:
+            r = subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-i", str(path),
+                 "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast",
+                 "-crf", "30", "-c:a", "aac", "-b:a", "64k",
+                 "-movflags", "+faststart", str(tmp)],
+                capture_output=True, timeout=180)
+            if r.returncode != 0 or not tmp.is_file() \
+                    or tmp.stat().st_size == 0:
+                tmp.unlink(missing_ok=True)
+                return None
+            tmp.replace(out)
+            return out
+        except (OSError, subprocess.TimeoutExpired):
+            tmp.unlink(missing_ok=True)
+            return None
 
 class ClipForgeServer(ThreadingHTTPServer):
     daemon_threads = True
