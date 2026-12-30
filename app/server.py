@@ -390,7 +390,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v165-definitiva-notte"
+VERSION = "v166-qualita-inquadratura"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -31044,8 +31044,10 @@ def _trim_dead_window(start: float, end: float, peak: float,
     # Coda morta finale.
     runs = _dead_runs(flags, start, end, bucket)
     if runs and runs[-1][1] >= end - bucket and \
-            end - runs[-1][0] > 1.5 and runs[-1][0] > peak + 2.0:
-        end = runs[-1][0] + 0.7
+            end - runs[-1][0] >= 1.0 and runs[-1][0] > peak + 2.0:
+        # V166 coda menu/mappa anche breve (1-2s): chiudi quasi
+        # subito, niente menu dopo la reazione.
+        end = runs[-1][0] + 0.15
     # Testa morta / run lungo prima del picco.
     runs = _dead_runs(flags, start, end, bucket)
     for a, b in runs:
@@ -31119,14 +31121,358 @@ def _refine_moments_visual(moments: list, flags: dict,
     return alive + dead
 
 
+def _tight_facecam_crop(face: dict[str, Any] | None,
+                        overlay: tuple[float, float, float, float] | None,
+                        src_aspect: float,
+                        duo: bool = False) -> tuple[float, float, float, float] | None:
+    """V166 crop facecam stretto e contenuto.
+
+    Ritorna (crop_w, crop_h, target_x, target_y) in frazioni del
+    sorgente. Se l'overlay e' noto e contiene il volto, il crop
+    resta DENTRO l'overlay (piccolo inset anti-bordo): niente
+    striscia di gameplay/chat a destra come nella clip V165.
+    Senza overlay affidabile restringe attorno al volto senza
+    tagliare testa/mento. Il volto resta intero con margini.
+    """
+    if not face:
+        return None
+    try:
+        fx, fy = float(face["x"]), float(face["y"])
+        fw, fh = float(face["w"]), float(face["h"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (fx, fy, fw, fh)):
+        return None
+    if fw <= 0.01 or fh <= 0.01 or fw > 0.9 or fh > 0.95:
+        return None
+    aspect = src_aspect if src_aspect and math.isfinite(src_aspect) \
+        and 0.3 < src_aspect < 4 else 16 / 9
+    fcx, fcy = fx + fw / 2, fy + fh / 2
+    card_ratio = 1.42  # larghezza/altezza display della card
+
+    def _place(crop_w: float, crop_h: float,
+               bounds: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+        bx, by, bw, bh = bounds
+        crop_w = min(crop_w, bw)
+        crop_h = min(crop_h, bh)
+        # Il volto deve restare intero: allarga solo se serve.
+        crop_w = max(crop_w, min(bw, fw * 1.55))
+        crop_h = max(crop_h, min(bh, fh * 1.55))
+        tx = min(max(fcx - crop_w / 2, bx), bx + bw - crop_w)
+        ty = min(max(fcy - crop_h * 0.46, by), by + bh - crop_h)
+        # Se il clamp ha spostato il crop fuori dal volto, ricentra
+        # sui bordi del volto (mai volto tagliato).
+        tx = min(max(tx, fx + fw - crop_w), fx)
+        ty = min(max(ty, fy + fh - crop_h), fy)
+        tx = min(max(tx, bx), max(bx, bx + bw - crop_w))
+        ty = min(max(ty, by), max(by, by + bh - crop_h))
+        return crop_w, crop_h, tx, ty
+
+    if overlay is not None:
+        ox, oy, ow, oh = (float(v) for v in overlay)
+        if ow > 0.03 and oh > 0.03 and \
+                ox - 0.03 <= fcx <= ox + ow + 0.03 and \
+                oy - 0.03 <= fcy <= oy + oh + 0.03:
+            inset_x, inset_y = ow * 0.012, oh * 0.012
+            inner = (ox + inset_x, oy + inset_y,
+                     ow - 2 * inset_x, oh - 2 * inset_y)
+            if duo:
+                return inner[2], inner[3], inner[0], inner[1]
+            desired_h = max(fh * 1.95, oh * 0.72)
+            desired_h = min(desired_h, inner[3])
+            crop_w = desired_h * card_ratio / aspect
+            if crop_w > inner[2]:
+                crop_w = inner[2]
+                crop_h = crop_w * aspect / card_ratio
+            else:
+                crop_h = desired_h
+            if crop_h < fh * 1.6:
+                crop_h = min(inner[3], fh * 1.8)
+            if crop_w < fw * 1.7:
+                crop_w = min(inner[2], fw * 1.95)
+            # V166 se l'overlay rilevato e' piu' largo della
+            # facecam vera (striscia gameplay/chat inclusa), il
+            # crop resta ancorato al volto: max ~2,05x volto.
+            crop_w = min(crop_w, fw * 2.05)
+            crop_h = min(crop_h, max(fh * 1.65,
+                                     crop_w * aspect / card_ratio))
+            return _place(crop_w, crop_h, inner)
+    crop_h = min(0.46, max(fh * 1.95, 0.16))
+    crop_w = min(fw * 2.3, crop_h * card_ratio / aspect)
+    if crop_w < fw * 1.7:
+        crop_w = fw * 1.7
+    crop_h = max(crop_h, min(0.55, crop_w * aspect / card_ratio))
+    return _place(crop_w, crop_h, (0.0, 0.0, 1.0, 1.0))
+
+
+def _action_center_from_motion(mask: Any) -> float | None:
+    """V166 centro azione robusto da una maschera di movimento.
+
+    Il centroide grezzo viene trascinato dal pan dello sfondo e
+    lascia il personaggio al bordo. Qui: colonna di movimento
+    pesata, finestra scorrevole larga 18% e centro della finestra
+    con piu' energia (cluster), non media di tutto lo schermo.
+    """
+    try:
+        import numpy as np
+        arr = np.asarray(mask, dtype=np.float64)
+        if arr.ndim != 2 or arr.size == 0:
+            return None
+        col = arr.sum(axis=0)
+        total = float(col.sum())
+        if total <= 0:
+            return None
+        width = arr.shape[1]
+        win = max(3, int(round(width * 0.18)))
+        kernel = np.ones(win, dtype=np.float64)
+        energy = np.convolve(col, kernel, mode="same")
+        best = int(np.argmax(energy))
+        lo = max(0, best - win // 2)
+        hi = min(width, lo + win)
+        seg = col[lo:hi]
+        if float(seg.sum()) <= 0:
+            return (best + 0.5) / width
+        xs = np.arange(lo, hi, dtype=np.float64) + 0.5
+        return float((xs * seg).sum() / seg.sum() / width)
+    except Exception:
+        return None
+
+
+def _burned_caption_band_from_frames(frames: Any) -> tuple[float, float] | None:
+    """V166 rileva sottotitoli gia' bruciati nel sorgente.
+
+    Cerca, nella fascia bassa, pixel quasi bianchi con contorno
+    nero adiacente, presenti in molti frame e che CAMBIANO nel
+    tempo (le caption cambiano frase; HUD/minimappa statici no).
+    Ritorna (y0, y1) in frazioni altezza o None. Conservativo:
+    nel dubbio None, mai coprire gameplay a caso.
+    """
+    try:
+        import numpy as np
+        arr = np.asarray(frames)
+        if arr.ndim != 4 or arr.shape[0] < 4 or arr.shape[3] < 3:
+            return None
+        n, h, w = arr.shape[0], arr.shape[1], arr.shape[2]
+        y_lo, y_hi = int(h * 0.62), int(h * 0.99)
+        x_lo, x_hi = int(w * 0.03), int(w * 0.97)
+        roi = arr[:, y_lo:y_hi, x_lo:x_hi, :3].astype(np.int16)
+        mn = roi.min(axis=3)
+        mx = roi.max(axis=3)
+        white = (mn > 185) & ((mx - mn) < 48)
+        black = mx < 62
+        black_nb = black.copy()
+        black_nb[:, 1:, :] |= black[:, :-1, :]
+        black_nb[:, :-1, :] |= black[:, 1:, :]
+        black_nb[:, :, 1:] |= black[:, :, :-1]
+        black_nb[:, :, :-1] |= black[:, :, 1:]
+        text = white & black_nb
+        frac = text.reshape(n, -1).mean(axis=1)
+        row_density = text.mean(axis=2)  # n x righe ROI
+        valid = []
+        for i in range(n):
+            rows = row_density[i]
+            if 0.0015 < frac[i] < 0.09 and \
+                    int((rows > 0.01).sum()) >= 4 and \
+                    float(rows.max(initial=0)) < 0.55:
+                valid.append(i)
+        if len(valid) < max(3, int(round(n * 0.28))):
+            return None
+        changes = []
+        for a, b in zip(valid, valid[1:]):
+            union = int((text[a] | text[b]).sum())
+            if union > 0:
+                changes.append(float((text[a] ^ text[b]).sum()) / union)
+        if not changes or max(changes) < 0.18:
+            return None
+        if float(np.median(changes)) < 0.06 and \
+                sum(1 for c in changes if c > 0.2) < max(1, len(changes) // 4):
+            return None
+        prof = np.percentile(row_density[valid], 70, axis=0)
+        rows_on = np.where(prof > 0.008)[0]
+        if len(rows_on) == 0:
+            return None
+        # Cluster contiguo piu' forte (gap ammesso 3 righe).
+        clusters = []
+        start = prev = int(rows_on[0])
+        for r in rows_on[1:]:
+            r = int(r)
+            if r - prev > 3:
+                clusters.append((start, prev))
+                start = r
+            prev = r
+        clusters.append((start, prev))
+        top, bottom = max(
+            clusters, key=lambda c: float(prof[c[0]:c[1] + 1].sum()))
+        band_y0 = (y_lo + top) / h
+        band_y1 = (y_lo + bottom + 1) / h
+        if band_y1 < 0.72 or not (0.03 <= band_y1 - band_y0 <= 0.26):
+            return None
+        return (max(0.66, band_y0 - 0.025), min(0.995, band_y1 + 0.025))
+    except Exception:
+        return None
+
+
+def _menu_bucket_stats(flat_frac: float, edge_frac: float,
+                       dominant_frac: float, motion: float) -> bool:
+    """V166 bucket menu/mappa: grandi aree piatte, poca texture,
+    poco movimento. La mappa/menu dopo la reazione e' coda morta
+    anche se lo streamer continua a parlare sopra."""
+    return bool(
+        # Transizione gameplay->menu: motion alto ma frame gia'
+        # piatto/dominante = menu dal primo bucket.
+        (flat_frac >= 0.75 and dominant_frac >= 0.42
+         and edge_frac <= 0.055)
+        or (flat_frac >= 0.62 and edge_frac <= 0.075 and motion <= 4.0)
+        or (dominant_frac >= 0.45 and edge_frac <= 0.10
+            and motion <= 5.0)
+        or (flat_frac >= 0.52 and dominant_frac >= 0.34
+            and motion <= 2.5))
+
+
+def _transcription_window(start: float, end: float,
+                          duration: float) -> tuple[float, float]:
+    """V166 trascrivi 5s oltre i bordi: servono per agganciare
+    inizio/fine frase veri senza tagliare a meta' parola."""
+    lo = max(0.0, float(start) - 5.0)
+    hi = float(end) + 5.0
+    if duration and math.isfinite(duration) and duration > 0:
+        hi = min(float(duration), hi)
+    return lo, max(lo + 0.1, hi)
+
+
+def _refine_moment_boundaries(start: float, end: float, peak: float,
+                              words: list[tuple[float, float, str]],
+                              duration: float = 0.0) -> tuple[float, float]:
+    """V166 inizio a inizio frase, fine a fine reazione/frase.
+
+    Usa le parole trascritte anche fuori finestra (+-5s). Non
+    allunga mai oltre 45s ne' accorcia sotto 28s se la finestra
+    originale era valida; il picco resta dentro con margine.
+    """
+    start, end, peak = float(start), float(end), float(peak)
+    clean = sorted(
+        (float(a), float(b), str(t)) for a, b, t in (words or [])
+        if str(t).strip() and float(b) >= float(a))
+    if not clean or end <= start:
+        return start, end
+    # Confini frase: inizio lista, dopo punteggiatura, pausa >=0.65s.
+    sentence_starts = [0]
+    for i in range(1, len(clean)):
+        if clean[i - 1][2].rstrip().endswith((".", "!", "?", "…")) \
+                or clean[i][0] - clean[i - 1][1] >= 0.65:
+            sentence_starts.append(i)
+
+    def sentence_start_idx(idx: int) -> int:
+        cand = [i for i in sentence_starts if i <= idx]
+        return cand[-1] if cand else 0
+
+    def sentence_end_time(idx: int) -> float:
+        later = [i for i in sentence_starts if i > idx]
+        last = (later[0] - 1) if later else len(clean) - 1
+        return clean[last][1]
+
+    max_len, min_len = 45.0, 28.0
+    # --- Inizio ---
+    first_inside = next(
+        (i for i, w in enumerate(clean) if w[1] > start + 0.05), None)
+    if first_inside is not None:
+        w = clean[first_inside]
+        cuts_word = w[0] < start < w[1]
+        s_idx = sentence_start_idx(first_inside)
+        sentence_begin = clean[s_idx][0]
+        mid_sentence = s_idx < first_inside or cuts_word
+        if mid_sentence and start - sentence_begin <= 5.0:
+            new_start = max(0.0, sentence_begin - 0.12)
+            if end - new_start <= max_len:
+                start = new_start
+            else:
+                # Sposta anche la fine indietro a fine frase se
+                # resta una clip valida col picco dentro.
+                new_end = min(end, new_start + max_len)
+                if new_end - new_start >= min_len and \
+                        peak <= new_end - 3.0:
+                    start, end = new_start, new_end
+                else:
+                    # Altrimenti salta alla frase successiva.
+                    later = [i for i in sentence_starts
+                             if clean[i][0] > start + 0.2
+                             and clean[i][0] - start <= 4.0
+                             and peak - clean[i][0] >= 4.0]
+                    if later and end - clean[later[0]][0] >= min_len:
+                        start = max(0.0, clean[later[0]][0] - 0.12)
+        elif not mid_sentence and w[0] - start > 1.0:
+            # Silenzio lungo prima della prima parola: parti
+            # vicino alla voce e recupera tempo in coda.
+            shift = w[0] - 0.25 - start
+            if shift > 0:
+                start += shift
+                cap = duration if duration and duration > 0 else end + shift
+                end = min(end + shift, cap, start + max_len)
+    # --- Fine ---
+    last_inside = None
+    for i, w in enumerate(clean):
+        if w[0] < end - 0.05:
+            last_inside = i
+    if last_inside is not None:
+        w = clean[last_inside]
+        sent_end = sentence_end_time(last_inside)
+        if sent_end > end + 0.15 and sent_end - end <= 5.0:
+            new_end = sent_end + 0.35
+            if new_end - start <= max_len:
+                end = new_end
+            elif new_end - max_len < peak - 4.0:
+                start = max(start, new_end - max_len)
+                end = new_end
+        elif end - w[1] > 1.6 and w[1] + 0.4 - start >= min_len \
+                and peak <= w[1] - 2.0:
+            # Coda muta lunga dopo l'ultima parola: chiudi sulla
+            # reazione, non sul menu silenzioso.
+            end = w[1] + 0.4
+    if duration and duration > 0:
+        end = min(end, duration)
+    start = max(0.0, start)
+    if end - start > max_len:
+        end = start + max_len
+    if end <= start:
+        return float(start), float(start) + 1.0
+    return round(start, 3), round(end, 3)
+
+
+def _render_progress_abort(elapsed: float, out_time: float,
+                           speed: float, clip_len: float,
+                           timeout: float) -> bool:
+    """V166 degrado risoluzione solo se davvero condannato.
+
+    V165 abortiva a 35s con proiezione >1.15x timeout: la clip
+    di Jack e' uscita 'stra poco' ma a 540. Ora: niente abort
+    precoce salvo proiezione catastrofica, poi soglie graduali.
+    """
+    if elapsed < 35 or out_time < 2.0 or speed <= 0:
+        return False
+    remaining = max(0.0, clip_len - out_time)
+    projected = elapsed + remaining / max(speed, 0.01)
+    if elapsed < 50:
+        return projected > timeout * 3.0
+    if elapsed < 75:
+        return projected > timeout * 1.6
+    if elapsed < 110:
+        return projected > timeout * 1.2
+    return projected > timeout
+
+
+
 def _visual_dead_flags(source, moments: list, rms: list,
                        video_index: int = 0,
                        timeline_offset: float = 0.0,
                        budget_s: float = 150.0) -> dict:
-    """Flag morti per bucket 0,5s solo attorno ai momenti candidati
-    (finestre fuse, decode 128x72 grigio a 2fps in streaming,
-    centro frame). Budget tempo duro: oltre, i bucket restanti
-    sono ignoti=vivi. Qualsiasi errore: {} (pipeline V156)."""
+    """Flag morti per bucket 0,5s attorno ai momenti candidati.
+
+    V166: decode RGB 128x72 a 2fps; oltre a nero/statico
+    (_dead_bucket, con esenzione voce) classifica menu/mappa
+    (aree piatte, poca texture, poco movimento al centro):
+    la coda mappa/menu armi dopo la reazione e' morta anche
+    se lo streamer parla sopra. Budget duro, errori = {}.
+    """
     try:
         import numpy as np
     except Exception:
@@ -31152,7 +31498,7 @@ def _visual_dead_flags(source, moments: list, rms: list,
     rms_med = percentile([v for v in (rms or []) if v > 0], 50) \
         if rms else 0.0
     w, h, fps = 128, 72, 2
-    frame_bytes = w * h
+    frame_bytes = w * h * 3
     flags: dict = {}
     deadline = time.time() + max(10.0, float(budget_s))
     for a, b in merged:
@@ -31165,8 +31511,8 @@ def _visual_dead_flags(source, moments: list, rms: list,
                "-ss", str(max(0.0, a + float(timeline_offset or 0))),
                "-i", str(source), "-t", str(dur),
                "-map", f"0:v:{int(video_index)}",
-               "-vf", f"fps={fps},scale={w}:{h}:flags=bilinear,format=gray",
-               "-f", "rawvideo", "-"]
+               "-vf", f"fps={fps},scale={w}:{h}:flags=bilinear",
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
         proc = None
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
@@ -31180,19 +31526,35 @@ def _visual_dead_flags(source, moments: list, rms: list,
                 raw = proc.stdout.read(frame_bytes)
                 if not raw or len(raw) < frame_bytes:
                     break
-                fr = np.frombuffer(raw, dtype=np.uint8).reshape(h, w)
+                fr = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3)
                 # Centro frame: fuori facecam/chat agli angoli.
                 c = fr[10:62, 19:109].astype(np.float32)
-                black_frac = float((c < 16).mean())
+                gray = c.mean(axis=2)
+                black_frac = float((gray < 16).mean())
                 if prev is None:
                     motion = 9.0
                 else:
-                    motion = float(np.abs(c - prev).mean())
-                prev = c
+                    motion = float(np.abs(gray - prev).mean())
+                prev = gray
+                grad = np.zeros_like(gray)
+                grad[:, 1:] = np.maximum(
+                    grad[:, 1:], np.abs(np.diff(gray, axis=1)))
+                grad[1:, :] = np.maximum(
+                    grad[1:, :], np.abs(np.diff(gray, axis=0)))
+                flat_frac = float((grad < 8).mean())
+                edge_frac = float((grad > 28).mean())
+                packed = ((c[:, :, 0].astype(np.int32) // 32) * 64
+                          + (c[:, :, 1].astype(np.int32) // 32) * 8
+                          + (c[:, :, 2].astype(np.int32) // 32))
+                dominant = float(np.bincount(
+                    packed.ravel(), minlength=512).max()) / packed.size
                 t = a + idx / fps
                 bi = int(t * 2)
                 rv = rms[bi] if rms and 0 <= bi < len(rms) else 0.0
-                flags[bi] = _dead_bucket(black_frac, motion, rv, rms_med)
+                flags[bi] = bool(
+                    _dead_bucket(black_frac, motion, rv, rms_med)
+                    or _menu_bucket_stats(flat_frac, edge_frac,
+                                          dominant, motion))
                 idx += 1
                 if idx > dur * fps + 4:
                     proc.kill()
@@ -31467,8 +31829,10 @@ def _webcam_enhance_chain(label: str, native_w: float,
         # unsharp. Via deblock/hqdn3d/eq/CAS/doppio lanczos:
         # su crop 360p non creano dettaglio, costano CPU a
         # ogni frame. Card stessa % schermo (output 720).
+        # V166 lanczos sulla sola card: bordi volto piu' puliti
+        # del bicubic, costo contenuto (card piccola).
         return (f"[{label}]scale={card_w}:{card_h}"
-                ":flags=bicubic,unsharp=3:3:0.18:3:3:0.0")
+                ":flags=lanczos,unsharp=3:3:0.22:3:3:0.0")
     if fullcam and upscale <= 1.8:
         return (f"[{label}]hqdn3d=0.7:0.7:1.0:1.0,"
                 f"scale={card_w}:{card_h}:flags=lanczos+accurate_rnd,"
@@ -31551,7 +31915,18 @@ def _smooth_game_track(samples, game_w, gx_default,
                 gx = min(cands, key=lambda c: abs(c - gx))
                 gx = min(max(gx, 0.0), hi)
         return gx
+    # V166: parte dal primo campione confidente, non dal centro
+    # schermo: niente personaggio al bordo nei primi secondi.
     cur = clamp_gx(gx_default)
+    for _sample in samples or []:
+        try:
+            _c, _conf = float(_sample[1]), float(_sample[2])
+            _cut = bool(_sample[3]) if len(_sample) > 3 else False
+        except (TypeError, ValueError, IndexError):
+            continue
+        if _conf >= 0.35 and not _cut and math.isfinite(_c):
+            cur = clamp_gx(min(max(_c, 0.0), 1.0) - gw / 2)
+            break
     out = []
     prev_t = None
     for sample in samples or []:
@@ -31572,8 +31947,8 @@ def _smooth_game_track(samples, game_w, gx_default,
             target = clamp_gx(min(max(center, 0.0), 1.0) - gw / 2)
             if abs(target - cur) < 0.018:
                 target = cur  # zona morta anti-tremolio
-            step = (target - cur) * 0.65  # smoothing forte
-            max_step = 0.09 * dt
+            step = (target - cur) * 0.75  # V166 segue meglio l'azione
+            max_step = 0.16 * dt
             step = min(max(step, -max_step), max_step)
             cur = clamp_gx(cur + step)
         # incerto: hold ultima posizione valida
@@ -31626,37 +32001,41 @@ def _track_expr(keyframes, default):
 
 def _analyze_clip_track(source, start, end, facecam,
                         timeline_offset=0.0, deadline=None):
-    """(campioni_movimento, intervalli_assenza_streamer) o ([],[]).
-    Frame grigi 320x180 a 2fps via pipe ffmpeg: decode leggero,
-    niente file temporanei, timeout e cap frame."""
+    """(campioni_movimento, assenze_streamer, fascia_caption).
+
+    V166: frame RGB 256x144 a 2fps in una passata: centro
+    azione = cluster di movimento pesato sulla zona del
+    personaggio (HUD alto e caption basse escluse), presenza
+    overlay per correlazione, rilevamento sottotitoli gia'
+    bruciati nel sorgente. Errori: ([], [], None).
+    """
     try:
         import numpy as np
         dur = float(end) - float(start)
         if not (math.isfinite(dur) and 1.0 <= dur <= 600):
-            return [], []
-        # V165 analisi leggera: 1fps 256x144 (prima 2fps 320x180).
-        # Centroide movimento e presenza overlay restano leggibili;
-        # decode+numpy per clip scendono di circa 4x su host debole.
-        w, h, fps = 256, 144, 1
+            return [], [], None
+        w, h, fps = 256, 144, 2
         n_max = int(dur * fps) + 2
         cmd = ["ffmpeg", "-v", "error", "-nostats",
                "-protocol_whitelist", "file,crypto,data",
                "-format_whitelist", _FF_FORMATS,
                "-ss", str(max(0.0, float(start) + float(timeline_offset or 0))),
                "-i", str(source), "-t", str(dur),
-               "-vf", f"fps={fps},scale={w}:{h}:flags=bilinear,format=gray",
-               "-f", "rawvideo", "-"]
-        timeout = 8.0  # V165 analisi track: cap 8s prima del render
+               "-vf", f"fps={fps},scale={w}:{h}:flags=bilinear",
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+        timeout = 12.0
         if deadline is not None:
-            timeout = max(3.0, min(8.0, deadline - time.time()))
+            timeout = max(3.0, min(12.0, deadline - time.time()))
         res = subprocess.run(cmd, capture_output=True, timeout=timeout)
-        raw = res.stdout[:n_max * w * h]
-        n = len(raw) // (w * h)
+        frame_bytes = w * h * 3
+        raw = res.stdout[:n_max * frame_bytes]
+        n = len(raw) // frame_bytes
         if n < 4:
-            return [], []
-        frames = np.frombuffer(raw[:n * w * h], dtype=np.uint8)
-        frames = frames.reshape(n, h, w).astype(np.float32)
-        # Zona overlay da escludere dal movimento e da sorvegliare.
+            return [], [], None
+        rgb = np.frombuffer(raw[:n * frame_bytes], dtype=np.uint8)
+        rgb = rgb.reshape(n, h, w, 3)
+        caption_band = _burned_caption_band_from_frames(rgb)
+        frames = rgb.mean(axis=3).astype(np.float32)
         ov = (facecam or {}).get("overlay") or {}
         face = (facecam or {}).get("face") or facecam or {}
         try:
@@ -31670,8 +32049,12 @@ def _analyze_clip_track(source, start, end, facecam,
         x1 = int(min(max(ox + ow + 0.02, 0.0), 1.0) * w)
         y0 = int(min(max(oy - 0.02, 0.0), 1.0) * h)
         y1 = int(min(max(oy + oh + 0.02, 0.0), 1.0) * h)
+        row_weight = np.zeros(h, dtype=np.float64)
+        for yy in range(h):
+            frac_y = yy / h
+            if 0.14 <= frac_y <= 0.90:
+                row_weight[yy] = math.exp(-((frac_y - 0.56) / 0.30) ** 2)
         samples = []
-        cols = np.arange(w, dtype=np.float32)
         for i in range(1, n):
             diff = np.abs(frames[i] - frames[i - 1])
             mean_diff = float(diff.mean())
@@ -31679,23 +32062,21 @@ def _analyze_clip_track(source, start, end, facecam,
             mask = np.clip(diff - 22.0, 0.0, None)
             if x1 > x0 and y1 > y0:
                 mask[y0:y1, x0:x1] = 0.0
-            mask[int(h * 0.90):, :] = 0.0  # sottotitoli gioco/HUD basso
-            col = mask.sum(axis=0)
-            total = float(col.sum())
+            mask = mask * row_weight[:, None]
+            total = float(mask.sum())
             center, conf = 0.5, 0.0
             if total > 0:
-                center = float((col * cols).sum() / total) / w
+                found = _action_center_from_motion(mask)
+                if found is not None:
+                    center = found
+                col = mask.sum(axis=0)
                 near = float(col[max(0, int((center - 0.16) * w)):
                                  min(w, int((center + 0.16) * w))].sum())
                 mass = total / (w * h * 7.0)
                 conf = min(1.0, mass) * (near / total)
                 if mass < 0.002:
-                    conf = 0.0  # quasi fermo: non inseguire rumore
+                    conf = 0.0
             samples.append((i / fps, center, round(conf, 3), cut))
-        # Presenza streamer: correlazione zona overlay col frame
-        # di riferimento (quello con piu' dettaglio statico nella
-        # zona). Overlay assente = zona diventa gameplay, la
-        # correlazione crolla anche se il volto e' di profilo.
         absent = []
         if x1 - x0 >= 24 and y1 - y0 >= 18:
             zone = frames[:, y0:y1, x0:x1]
@@ -31711,13 +32092,12 @@ def _analyze_clip_track(source, start, end, facecam,
                 z_n = float(np.sqrt((z_c ** 2).sum())) or 1.0
                 corr = float((z_c * ref_c).sum() / (z_n * ref_n))
                 presence.append((i / fps, corr >= 0.42))
-            # Riferimento valido solo se la maggioranza lo conferma:
-            # altrimenti la zona non e' un overlay stabile, niente hold.
             if sum(1 for _t, ok in presence if ok) >= 0.45 * n:
                 absent = _absent_intervals(presence, min_len=1.0)
-        return samples, absent
+        return samples, absent, caption_band
     except Exception:
-        return [], []
+        return [], [], None
+
 
 
 
@@ -31763,6 +32143,7 @@ def layout_filter(
     color_space: str = "", rotation: float = 0,
     color_range: str = "", game_track=None,
     face_hold_intervals=None, fast_scale: bool = False,
+    burned_caption_band=None,
 ) -> str:
     top_h = round(height * 0.315)
     bot_h = height - top_h
@@ -31780,7 +32161,10 @@ def layout_filter(
     # 10,4s bicubic+unsharp, SSIM 0,994 sul sintetico peggiore;
     # su crop nativo 640x360 il dettaglio vero e' gia' poco).
     # La card streamer resta bicubic+micro-unsharp (catena sua).
-    sc = (":flags=bilinear" if fast_scale else
+    # V166 sorgente bassa a 720: bicubic (bilinear V165 impastava
+    # i bordi gia' morbidi); sotto 720 resta bilinear veloce.
+    sc = (":flags=bicubic" if fast_scale and height >= 1280 else
+          ":flags=bilinear" if fast_scale else
           ":flags=lanczos+accurate_rnd+full_chroma_inp")
     if layout == "split" and facecam and source_w and source_h \
             and source_w < source_h:
@@ -31911,6 +32295,17 @@ def layout_filter(
                      - crop_h * 0.82)
             tx = min(max(tx, 0.0), 1.0 - crop_w)
             ty = min(max(ty, 0.0), 1.0 - crop_h)
+        # V166 crop stretto e contenuto: niente striscia di
+        # gameplay/chat ai lati della card (clip V165), volto
+        # intero con margini, dentro l'overlay se noto.
+        _tight = _tight_facecam_crop(
+            face,
+            (float(overlay["x"]), float(overlay["y"]),
+             float(overlay["w"]), float(overlay["h"]))
+            if has_overlay else None,
+            src_aspect, duo=bool(facecam.get("duo")))
+        if _tight is not None:
+            crop_w, crop_h, tx, ty = _tight
         # V135 (clip reale Jack): il cap 1,55x produceva un
         # francobollo circa 178px in una fascia vuota. Card
         # professionale adattiva: circa 67-80% larghezza,
@@ -32252,6 +32647,24 @@ def layout_filter(
     sharp = "null"
     if subtitle_path:
         escaped = _escape_subtitle_path(subtitle_path)
+        if burned_caption_band:
+            # V166 caption gia' bruciate nel sorgente: la fascia
+            # bassa viene sfocata/scurita dietro i sottotitoli
+            # ClipForge. Mai doppia riga confusa (clip V165).
+            try:
+                _band_y0 = float(burned_caption_band[0])
+            except (TypeError, ValueError, IndexError):
+                _band_y0 = 0.84
+            _cover_frac = min(0.86, max(0.70, _band_y0 - 0.05))
+            _cover_y = int(height * _cover_frac)
+            _cover_h = max(2, height - _cover_y)
+            # Barra scura drawbox: copertura vera a costo quasi
+            # zero (split+boxblur misurati +13s su clip 44s).
+            return (
+                f"{base};[base]drawbox=x=0:y={_cover_y}:w={width}:"
+                f"h={_cover_h}:color=black@0.97:t=fill,"
+                f"setsar=1[capbase];[capbase]{sharp},"
+                f"subtitles={escaped}[vout]")
         return f"{base};[base]{sharp},subtitles={escaped}[vout]"
     return f"{base};[base]{sharp}[vout]"
 
@@ -32879,12 +33292,12 @@ def _degrade_profile(out_h: int, clip_len: float) -> dict | None:
                 "maxrate": "4M", "bufsize": "8M", "audio_br": "96k",
                 "timeout": int(max(100, min(220, clip_len * 4.5)))}
     if out_h >= 960:
-        return {"out": (540, 960), "fps": 24, "crf": "21",
-                "maxrate": "3.5M", "bufsize": "7M", "audio_br": "96k",
+        return {"out": (540, 960), "fps": 24, "crf": "20",
+                "maxrate": "4M", "bufsize": "8M", "audio_br": "96k",
                 "timeout": int(max(100, min(220, clip_len * 4.5)))}
     if out_h >= 640:
-        return {"out": (360, 640), "fps": 20, "crf": "22",
-                "maxrate": "2M", "bufsize": "4M", "audio_br": "64k",
+        return {"out": (360, 640), "fps": 20, "crf": "21",
+                "maxrate": "2.5M", "bufsize": "5M", "audio_br": "64k",
                 "timeout": int(max(140, min(300, clip_len * 6)))}
     return None
 
@@ -32926,7 +33339,9 @@ def _render_degraded(prof, source, moment, subtitle_words, layout,
         _force_crf=prof["crf"], _force_maxrate=prof["maxrate"],
         _force_bufsize=prof["bufsize"],
         _force_audio_br=prof["audio_br"], _cheap=True,
-        _timeout_cap=prof["timeout"], _ladder=ladder + 1)
+        _timeout_cap=prof["timeout"], _ladder=ladder + 1,
+        _caption_band=moment.get("_caption_band"),
+        _track_cache=moment.get("_track_cache"))
 
 
 def render_clip(
@@ -32954,6 +33369,7 @@ def render_clip(
     _force_crf: str = "", _force_maxrate: str = "",
     _force_bufsize: str = "", _force_audio_br: str = "",
     _cheap: bool = False, _timeout_cap: int = 0, _ladder: int = 0,
+    _caption_band=None, _track_cache=None,
 ) -> tuple[bool, str]:
     # V73 momento/facecam malformati: mai clip 0,1s "valida"
     # da NaN, mai crash/leak .ass da facecam senza coordinate.
@@ -33368,10 +33784,21 @@ def render_clip(
                   "alimiter=limit=0.95:level=false[aout]")
 
     _game_track, _face_hold = [], []
-    if effective_layout == "split" and facecam and not _cheap:
-        _game_track, _face_hold = _analyze_clip_track(
+    _burned_band = _caption_band
+    if _track_cache is not None:
+        _game_track, _face_hold = _track_cache
+    elif not _cheap and ((effective_layout == "split" and facecam)
+                         or subtitle_words):
+        # V166 una passata RGB: tracking, assenze, caption
+        # bruciate. Anche layout non-split: i doppi sottotitoli
+        # vanno evitati comunque.
+        _game_track, _face_hold, _burned_band = _analyze_clip_track(
             source, _m_start, _m_end, facecam,
             timeline_offset=_tl_off, deadline=deadline)
+        moment["_caption_band"] = _burned_band
+        moment["_track_cache"] = (_game_track, _face_hold)
+    if _burned_band:
+        moment["burned_captions"] = True
     _filter_cache: dict[tuple, str] = {}
 
     def _filter_for(_subs: bool, _hdr: bool,
@@ -33403,7 +33830,8 @@ def render_clip(
                 color_space=color_space if _hdr else "",
                 color_range=color_range if _hdr else "",
                 rotation=rotation,
-                fast_scale=bool(_fast_scale))
+                fast_scale=bool(_fast_scale),
+                burned_caption_band=_burned_band)
             _filter_cache[_key] = (
                 _video_chain(_so) + _lay.replace(
                     f"[0:v:{video_index}]", "[vtrim]", 1)
@@ -33466,9 +33894,12 @@ def render_clip(
         # contro CRF20/6M, file 13,0 contro 15,2MB, tempo uguale
         # o minore. Meno disco da scrivere e da rileggere nel
         # faststart su host debole.
-        crf, _preset = "22", "ultrafast"
-        _x264 = "rc-lookahead=0:bframes=1:ref=1:aq-mode=0"
-        _maxrate, _bufsize = ("4M", "8M") if out_h <= 1280 else ("12M", "24M")
+        # V166 qualita' prima: CRF20/ultrafast/VBV 6M a 720
+        # V165 CRF22/ultrafast/4M aggiungeva una seconda
+        # compressione visibile su sorgente gia' debole.
+        crf, _preset = "20", "ultrafast"
+        _x264 = "rc-lookahead=0:bframes=1:ref=1:aq-mode=1"
+        _maxrate, _bufsize = ("6M", "12M") if out_h <= 1280 else ("12M", "24M")
     elif _src_short < 1080:
         crf, _preset = "17", "superfast"
         _x264 = "rc-lookahead=5:bframes=3:ref=2:aq-mode=2"
@@ -33524,8 +33955,12 @@ def render_clip(
     _seek_idx = command.index("-ss") + 1
     # V164 thread veri per profilo: bassa 1, buona RENDER_THREADS;
     # filter/filter_complex sempre 1 (contesa misurata).
-    _enc_threads = 1 if (_src_short < 720 or _force_out) \
-        else RENDER_THREADS
+    # V166 a 720 pieno 2 thread encoder (Railway 2vCPU): il
+    # singolo thread V165 allungava il render e faceva scattare
+    # il degrado a 540. Degradato resta 1 thread.
+    _enc_threads = (2 if RENDER_THREADS >= 2 and out_h >= 1280
+                    and not _force_out else 1) \
+        if _src_short < 720 else RENDER_THREADS
     for _i, _tok in enumerate(command):
         if _tok in ("-filter_threads", "-filter_complex_threads") \
                 and _i + 1 < len(command):
@@ -33567,7 +34002,11 @@ def render_clip(
         _cmd = list(_cmd_base)
         _cmd[_f_idx] = _filter_for(has_subs, _hdr_used, _so,
                                    _copyts, _fast_scale)
-        _mem = _memory_mb or (1536 if _src_short < 720
+        # V166 VA 2048 anche sorgente bassa a 2 thread: e'
+        # memoria virtuale, non RAM; 1536 faceva morire
+        # libx264/filtergraph (Cannot allocate memory).
+        _mem = _memory_mb or ((3072 if RENDER_THREADS >= 2
+                               else 2048) if _src_short < 720
                               else RENDER_MEMORY_MB)
         _tout = _timeout_s or _ffmpeg_timeout(_clip_len, deadline)
         if _timeout_s is None and _src_short < 720:
@@ -33575,8 +34014,9 @@ def render_clip(
             # oltre, il profilo degrada (540/360) invece di
             # aspettare. L'abort da progresso sotto taglia prima
             # ancora se la proiezione e' gia' condannata.
-            _tout = min(_tout, int(max(100, min(200,
-                                                _clip_len * 4))))
+            # V166 5x clip (120..240s): piu' chance al 720 vero.
+            _tout = min(_tout, int(max(120, min(240,
+                                                _clip_len * 5))))
         if _timeout_cap:
             _tout = min(_tout, int(_timeout_cap))
         if deadline is not None:
@@ -33585,20 +34025,13 @@ def render_clip(
 
         def _progress_check(elapsed, out_time, speed,
                             _tout=_tout):
-            # Proiezione vera ffmpeg: se a 35s+ il totale stimato
-            # supera il timeout del 15% (o a 70s+ lo supera), la
-            # clip a questo profilo e' condannata: abort subito
-            # e degrada, invece di bruciare tutto il timeout.
-            if elapsed < 35:
-                return False
-            if out_time < 0.5:
-                return elapsed >= 60
-            if speed <= 0 or out_time < 3:
-                return elapsed >= 70 and out_time < 3
-            projected = elapsed + max(
-                0.0, _clip_len - out_time) / speed
-            return (projected > _tout * 1.15
-                    or (elapsed >= 70 and projected > _tout))
+            # V166 degrado solo se davvero condannato (vedi
+            # _render_progress_abort): la clip V165 di Jack e'
+            # uscita in fretta ma a 540 per abort precoce.
+            if elapsed >= 90 and out_time < 2.0:
+                return True  # bloccato davvero
+            return _render_progress_abort(
+                elapsed, out_time, speed, _clip_len, _tout)
 
         _res = run(_cmd, timeout=_tout, memory_mb=_mem,
                    progress_check=_progress_check)
@@ -33805,7 +34238,7 @@ def render_clip(
                     _cmd_safe, _abs_start, True, _seek_gap,
                     _fast_scale=(_src_short < 720
                                  or bool(_force_out)),
-                    _memory_mb=1536,
+                    _memory_mb=3072,
                     _timeout_s=_safe_timeout)
                 _valid, _pm = _output_valid(result)
                 if _valid:
@@ -33823,7 +34256,7 @@ def render_clip(
                       or time.time() < deadline - 45):
             with _RENDER_DEGRADE_LOCK:
                 _RENDER_DEGRADE["out_h"] = _prof["out"][1]
-                _RENDER_DEGRADE["until"] = time.time() + 1200
+                _RENDER_DEGRADE["until"] = time.time() + 300
             print(f"[render] timeout {out_w}x{out_h}: degrado a "
                   f"{_prof['out'][0]}x{_prof['out'][1]} "
                   f"fps{_prof['fps']} (host lento)", flush=True)
@@ -33852,10 +34285,13 @@ def render_clip(
     # V165 sticky: successo degradato = host lento confermato per
     # 20 min; successo a profilo pieno = host ok, sticky azzerato.
     with _RENDER_DEGRADE_LOCK:
-        if _force_out:
+        if _force_out and time.time() - _render_t0 > 75:
+            # Degradato lento = host davvero debole: sticky 5min.
             _RENDER_DEGRADE["out_h"] = out_h
-            _RENDER_DEGRADE["until"] = time.time() + 1200
-        elif _ladder == 0:
+            _RENDER_DEGRADE["until"] = time.time() + 300
+        elif _ladder == 0 or _force_out:
+            # V166 degradato veloce = host ok: la prossima clip
+            # riprova il profilo pieno (720), niente 540 a catena.
             _RENDER_DEGRADE["out_h"] = 0
             _RENDER_DEGRADE["until"] = 0.0
     print(f"[render] clip pronta {out_w}x{out_h} in "
@@ -36090,7 +36526,8 @@ def process_job(job: Job) -> None:
         for _c in (_ckpt.get("clips") or []):
             if isinstance(_c, dict) and _c.get("filename") and (
                     workdir / str(_c["filename"])).is_file():
-                _done_by_moment[_moment_key(_c)] = _c
+                _done_by_moment[str(_c.get("moment_key")
+                                    or _moment_key(_c))] = _c
         set_job(job, "analyzing", 30, "File ricevuto: analizzo il video")
         # Piano vero ORA (upgrade/downgrade durante upload/coda).
         if job.plan != "owner":
@@ -36897,10 +37334,13 @@ def process_job(job: Job) -> None:
                                         or media.get("fps") or 0.0))
                         if not _renderable_cache[_ai][0]:
                             continue
+                        _tw_lo, _tw_hi = _transcription_window(
+                            float(_cand["start"]),
+                            float(_cand["end"]), duration)
                         _items.append({
                             "key": _ck,
-                            "start": float(_cand["start"]),
-                            "end": float(_cand["end"]),
+                            "start": _tw_lo,
+                            "end": _tw_hi,
                             "lang": job.sub_lang,
                             "seek_gap": bool(
                                 _renderable_cache[_ai][1])})
@@ -36971,8 +37411,10 @@ def process_job(job: Job) -> None:
                         lang_now = job.sub_lang_used
                     clip_words, detected_lang, karaoke_error = \
                         transcribe_clip_words(
-                            source, float(moment["start"]),
-                            float(moment["end"]), lang_now,
+                            source, *_transcription_window(
+                                float(moment["start"]),
+                                float(moment["end"]), duration),
+                            lang_now,
                             audio_index=audio_index,
                             timeline_offset=float(
                                 media.get("timeline_offset") or 0.0),
@@ -37001,8 +37443,10 @@ def process_job(job: Job) -> None:
                                 and float(moment["end"])
                                 - float(moment["start"]) > 10)):
                         w2, l2, e2 = transcribe_clip_words(
-                            source, float(moment["start"]),
-                            float(moment["end"]), "auto",
+                            source, *_transcription_window(
+                                float(moment["start"]),
+                                float(moment["end"]), duration),
+                            "auto",
                             audio_index=audio_index,
                             timeline_offset=float(
                                 media.get("timeline_offset") or 0.0),
@@ -37034,6 +37478,22 @@ def process_job(job: Job) -> None:
                 if detected_lang and job.sub_lang_used is None:
                     with JOBS_LOCK:
                         job.sub_lang_used = detected_lang
+            # V166 inizio/fine frase veri dalle parole fuori
+            # finestra; chiave originale stabile per ripresa.
+            _orig_mkey = _moment_key(moment)
+            if clip_words:
+                _ns, _ne = _refine_moment_boundaries(
+                    float(moment["start"]), float(moment["end"]),
+                    float(moment.get("peak_time")
+                          or moment["start"]),
+                    clip_words, duration)
+                if (_ns, _ne) != (float(moment["start"]),
+                                  float(moment["end"])):
+                    print(f"[clip] confini frase "
+                          f"{moment['start']:.1f}-{moment['end']:.1f}"
+                          f" -> {_ns:.1f}-{_ne:.1f}", flush=True)
+                    moment["start"], moment["end"] = _ns, _ne
+                    moment["duration"] = round(_ne - _ns, 2)
             # V161 heartbeat render: messaggio/percentuale vivi
             # ogni 15s durante la clip (prima fermo a 65% per
             # minuti, Jack 25/12). ETA da clip finite + batch.
@@ -37193,7 +37653,9 @@ def process_job(job: Job) -> None:
             hashtags = _title_pack["hashtags"]
             clips.append(
                 {
-                    **moment,
+                    **{k: v for k, v in moment.items()
+                       if not k.startswith("_")},
+                    "moment_key": _orig_mkey,
                     "title": title,
                     "hashtags": hashtags,
                     "title_options": _title_pack["title_options"],
