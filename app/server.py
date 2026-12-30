@@ -335,8 +335,13 @@ def _cgroup_memory_mb() -> int:
 MEM_LIMIT_MB = _env_int("CLIPFORGE_MEM_LIMIT_MB", 0, 0, 1048576) \
     or _cgroup_memory_mb()
 _LOW_ENV = os.getenv("CLIPFORGE_LOW_MEM", "auto").strip().lower()
+# V165: host da 1GB (Railway) = LOW_MEM vero. Prima soglia 768MB:
+# su 1024MB Whisper base restava RESIDENTE nel processo durante i
+# render (modello + ffmpeg + cache in 1GB = pressione memoria e
+# reclaim continui su host gia' debole). In LOW_MEM Whisper gira
+# nel figlio batch che esce prima dei render: RAM resa per intero.
 LOW_MEM = (_LOW_ENV == "1" or (_LOW_ENV == "auto" and (
-    FAST_CPU or (0 < MEM_LIMIT_MB <= 768))))
+    FAST_CPU or (0 < MEM_LIMIT_MB <= 1280))))
 # V161: su host 2vCPU veri il render usa 2 thread anche in
 # LOW_MEM (prima 1 thread: clip 1080x1920 lentissima, Jack
 # 25/12 65% dopo 19:48). RAM contenuta da lookahead basso
@@ -385,7 +390,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v164-seek-veloce"
+VERSION = "v165-definitiva-notte"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -23445,7 +23450,12 @@ def _memory_limited(command: list[str], memory_mb: int) -> list[str]:
 
 
 def run(command: list[str], timeout: int = 3600,
-        memory_mb: int = 0) -> subprocess.CompletedProcess[str]:
+        memory_mb: int = 0,
+        progress_check=None) -> subprocess.CompletedProcess[str]:
+    # V165 progress_check(elapsed_s, out_time_s, speed_x) -> True
+    # = abort anticipato (rc 124): il render chiama con la proiezione
+    # vera di ffmpeg (-progress), cosi' una clip condannata dal
+    # timeout non brucia minuti prima di degradare il profilo.
     # V58 chaos: sessione/process-group proprio. subprocess.run su
     # timeout uccideva solo il figlio diretto: i nipoti (ffmpeg
     # lanciati da wrapper) restavano a consumare CPU/disco.
@@ -23468,8 +23478,13 @@ def run(command: list[str], timeout: int = 3600,
         return subprocess.CompletedProcess(command, 127, stdout=str(exc))
     _tail = bytearray()
     _tail_lock = threading.Lock()
+    _progress_abort = threading.Event()
+    _started = time.time()
 
     def _reader() -> None:
+        _buf = b""
+        _out_time = 0.0
+        _speed = 0.0
         try:
             assert proc.stdout is not None
             while True:
@@ -23480,6 +23495,33 @@ def run(command: list[str], timeout: int = 3600,
                     _tail.extend(chunk)
                     if len(_tail) > 400000:
                         del _tail[:len(_tail) - 200000]
+                if progress_check is not None \
+                        and not _progress_abort.is_set():
+                    _buf += chunk
+                    if len(_buf) > 262144:
+                        _buf = _buf[-65536:]
+                    while b"\n" in _buf:
+                        _line, _buf = _buf.split(b"\n", 1)
+                        _line = _line.strip()
+                        try:
+                            if _line.startswith(b"out_time_us="):
+                                _out_time = int(
+                                    _line.split(b"=", 1)[1]) / 1e6
+                            elif _line.startswith(b"speed="):
+                                _speed = float(_line.split(
+                                    b"=", 1)[1].rstrip(b"x"))
+                            elif _line == b"progress=continue":
+                                if progress_check(
+                                        time.time() - _started,
+                                        _out_time, _speed):
+                                    _progress_abort.set()
+                                    try:
+                                        os.killpg(proc.pid, 9)
+                                    except OSError:
+                                        proc.kill()
+                                    break
+                        except (ValueError, IndexError):
+                            pass
         except (OSError, ValueError):
             pass
 
@@ -23507,6 +23549,11 @@ def run(command: list[str], timeout: int = 3600,
             command, 124, stdout=_tail_text() + "\nTimeout comando.")
     # Nipote che tiene aperta la pipe: non aspettarlo per sempre.
     _reader_thread.join(timeout=5)
+    if _progress_abort.is_set():
+        return subprocess.CompletedProcess(
+            command, 124,
+            stdout=_tail_text() + "\nTimeout comando "
+            "(progresso troppo lento, profilo degradato).")
     return subprocess.CompletedProcess(
         command, proc.returncode, stdout=_tail_text())
 
@@ -30682,8 +30729,8 @@ def output_size(source: Path, allow_4k: bool = False,
     # costava 2,25x pixel encode/filtri senza dettaglio vero
     # (Jack 25/12: clip 1 ferma 1695s su Railway).
     _sw, _sh = source_size or (0, 0)
-    _MEASURE_CAP.cap_s = 8.0 if (_sw and _sh
-                                 and min(_sw, _sh) < 720) else 30.0
+    # V165 niente effetto collaterale sul cap misure qui: lo
+    # imposta render_clip (6s sorgente bassa, 30s altrimenti).
     if not (_sw and _sh):
         try:
             _sw, _sh = probe_video_size(source)
@@ -31242,7 +31289,8 @@ def _render_fallback_ok(returncode: int, output: str) -> bool:
     di filtro veri: mai su timeout 124 (secondo encode da
     altri ~480s sullo stesso momento condannato) ne' su disco
     pieno ENOSPC (riprovare riempie e basta)."""
-    if returncode == 0 or returncode == 124:
+    # V165 rc -25 = SIGXFSZ (disco/quota piena): mai riprovare.
+    if returncode in (0, 124, -25):
         return False
     low = str(output or "").lower()
     return not any(_m in low for _m in (
@@ -31586,7 +31634,10 @@ def _analyze_clip_track(source, start, end, facecam,
         dur = float(end) - float(start)
         if not (math.isfinite(dur) and 1.0 <= dur <= 600):
             return [], []
-        w, h, fps = 320, 180, 2
+        # V165 analisi leggera: 1fps 256x144 (prima 2fps 320x180).
+        # Centroide movimento e presenza overlay restano leggibili;
+        # decode+numpy per clip scendono di circa 4x su host debole.
+        w, h, fps = 256, 144, 1
         n_max = int(dur * fps) + 2
         cmd = ["ffmpeg", "-v", "error", "-nostats",
                "-protocol_whitelist", "file,crypto,data",
@@ -31595,9 +31646,9 @@ def _analyze_clip_track(source, start, end, facecam,
                "-i", str(source), "-t", str(dur),
                "-vf", f"fps={fps},scale={w}:{h}:flags=bilinear,format=gray",
                "-f", "rawvideo", "-"]
-        timeout = 20.0  # V164 analisi track: mai 60s prima del render
+        timeout = 8.0  # V165 analisi track: cap 8s prima del render
         if deadline is not None:
-            timeout = max(5.0, min(20.0, deadline - time.time()))
+            timeout = max(3.0, min(8.0, deadline - time.time()))
         res = subprocess.run(cmd, capture_output=True, timeout=timeout)
         raw = res.stdout[:n_max * w * h]
         n = len(raw) // (w * h)
@@ -31725,7 +31776,11 @@ def layout_filter(
     # V161 sorgente bassa: bicubic (lanczos+accurate+full_chroma
     # su upscale 640x360->1080x1920 costava CPU senza dettaglio
     # vero da preservare). Sorgente buona: lanczos invariato.
-    sc = (":flags=bicubic" if fast_scale else
+    # V165 sorgente bassa: bilinear (misurato 1 core: 9,4s contro
+    # 10,4s bicubic+unsharp, SSIM 0,994 sul sintetico peggiore;
+    # su crop nativo 640x360 il dettaglio vero e' gia' poco).
+    # La card streamer resta bicubic+micro-unsharp (catena sua).
+    sc = (":flags=bilinear" if fast_scale else
           ":flags=lanczos+accurate_rnd+full_chroma_inp")
     if layout == "split" and facecam and source_w and source_h \
             and source_w < source_h:
@@ -32635,6 +32690,17 @@ def _measure_clip_audio(source: Path, audio_index: int,
     # misura bucket e' disponibile. I campioni servono anche
     # alla correlazione anti-fase sotto.
     _raw16 = b""
+    # V165 sorgente bassa: niente seconda passata raw16 (gain
+    # robusto/anti-fase). Resta astats (gain + dual-mono): una
+    # passata audio invece di tre per clip su host debole.
+    if getattr(_MEASURE_CAP, "cheap", False):
+        pan = ""
+        if len(chans) == 2:
+            (p0, r0), (p1, r1) = chans[0], chans[1]
+            if abs(r0 - r1) > 18 and min(r0, r1) < -50:
+                side = 0 if r0 > r1 else 1
+                pan = f"pan=stereo|c0=c{side}|c1=c{side},"
+        return round(gain, 3), pan
     try:
         _dec16 = _run_bytes(
             ["ffmpeg", "-v", "error", "-nostats",
@@ -32768,8 +32834,9 @@ def _render_error_detail(result: Any) -> dict[str, Any]:
     low = out.lower()
     if rc == 124:
         cat, msg = "timeout", "tempo massimo di creazione superato"
-    elif any(_m in low for _m in ("no space left", "enospc",
-                                  "disk quota", "quota exceeded")):
+    elif rc == -25 or any(_m in low for _m in (
+            "no space left", "enospc", "disk quota",
+            "quota exceeded", "file too large")):
         cat, msg = "disco", "spazio disco insufficiente sul server"
     elif "error while opening encoder" in low or rc in (187, -9, 137):
         cat, msg = ("encoder",
@@ -32783,10 +32850,83 @@ def _render_error_detail(result: Any) -> dict[str, Any]:
         cat, msg = "output", "video creato ma non valido"
     else:
         cat, msg = "ffmpeg", "errore di creazione video"
+    _prog_keys = ("frame=", "fps=", "stream_", "bitrate=",
+                  "total_size=", "out_time", "dup_frames=",
+                  "drop_frames=", "speed=", "progress=")
     _lines = [ln.strip()[-240:] for ln in out.splitlines()
-              if ln.strip()][-4:]
+              if ln.strip()
+              and not ln.strip().startswith(_prog_keys)][-4:]
     return {"returncode": rc, "category": cat, "message": msg,
             "ffmpeg_tail": _lines}
+
+
+# V165 scala di degrado render: se l'host e' troppo lento per il
+# profilo pieno (timeout o progresso ffmpeg che proietta oltre il
+# timeout), la STESSA clip riprova piu' leggera invece di perdersi:
+# 1080->720->540->360, fps e bitrate giu', sottotitoli e card
+# streamer sempre presenti. Il livello raggiunto resta attivo
+# 20 minuti (sticky): le clip dopo partono gia' leggere, senza
+# ripagare il timeout a ogni clip. Etichetta risoluzione onesta
+# in moment["resolution"]/["render_profile"].
+_RENDER_DEGRADE = {"out_h": 0, "until": 0.0}
+_RENDER_DEGRADE_LOCK = threading.Lock()
+
+
+def _degrade_profile(out_h: int, clip_len: float) -> dict | None:
+    """Profilo leggero per altezza target, o None se gia' minimo."""
+    if out_h >= 1280:
+        return {"out": (720, 1280), "fps": 24, "crf": "20",
+                "maxrate": "4M", "bufsize": "8M", "audio_br": "96k",
+                "timeout": int(max(100, min(220, clip_len * 4.5)))}
+    if out_h >= 960:
+        return {"out": (540, 960), "fps": 24, "crf": "21",
+                "maxrate": "3.5M", "bufsize": "7M", "audio_br": "96k",
+                "timeout": int(max(100, min(220, clip_len * 4.5)))}
+    if out_h >= 640:
+        return {"out": (360, 640), "fps": 20, "crf": "22",
+                "maxrate": "2M", "bufsize": "4M", "audio_br": "64k",
+                "timeout": int(max(140, min(300, clip_len * 6)))}
+    return None
+
+
+def _degrade_next(out_h: int, clip_len: float) -> dict | None:
+    """Profilo successivo sotto l'altezza corrente."""
+    if out_h > 1280:
+        return _degrade_profile(1280, clip_len)
+    if out_h > 960:
+        return _degrade_profile(960, clip_len)
+    if out_h > 640:
+        return _degrade_profile(640, clip_len)
+    return None
+
+
+def _render_degraded(prof, source, moment, subtitle_words, layout,
+                     out_path, workdir, facecam, has_audio, allow_4k,
+                     output_h, source_size, audio_index, source_sar,
+                     video_index, field_order, audio_indexes,
+                     source_fps, timeline_offset, color_transfer,
+                     color_primaries, color_space, color_range,
+                     audio_offsets, orientation_transform, rotation,
+                     deadline, packet_pts_offset, seek_gap, ladder):
+    return render_clip(
+        source, moment, subtitle_words, layout, out_path, workdir,
+        facecam, has_audio=has_audio, allow_4k=allow_4k,
+        output_h=output_h, source_size=source_size,
+        audio_index=audio_index, source_sar=source_sar,
+        video_index=video_index, field_order=field_order,
+        audio_indexes=audio_indexes, source_fps=source_fps,
+        timeline_offset=timeline_offset,
+        color_transfer=color_transfer,
+        color_primaries=color_primaries, color_space=color_space,
+        color_range=color_range, audio_offsets=audio_offsets,
+        orientation_transform=orientation_transform,
+        rotation=rotation, deadline=deadline,
+        packet_pts_offset=packet_pts_offset, seek_gap=seek_gap,
+        _force_out=prof["out"], _force_fps=prof["fps"],
+        _force_crf=prof["crf"], _force_maxrate=prof["maxrate"],
+        _force_bufsize=prof["bufsize"],
+        _force_audio_br=prof["audio_br"], _cheap=True,
+        _timeout_cap=prof["timeout"], _ladder=ladder + 1)
 
 
 def render_clip(
@@ -32810,6 +32950,10 @@ def render_clip(
     orientation_transform: bool | None = None,
     rotation: float = 0, deadline: float | None = None,
     packet_pts_offset: float = 0.0, seek_gap: bool = False,
+    _force_out: tuple[int, int] | None = None, _force_fps: int = 0,
+    _force_crf: str = "", _force_maxrate: str = "",
+    _force_bufsize: str = "", _force_audio_br: str = "",
+    _cheap: bool = False, _timeout_cap: int = 0, _ladder: int = 0,
 ) -> tuple[bool, str]:
     # V73 momento/facecam malformati: mai clip 0,1s "valida"
     # da NaN, mai crash/leak .ass da facecam senza coordinate.
@@ -32858,17 +33002,51 @@ def render_clip(
     _sw, _sh = source_size or (0, 0)
     if layout == "split" and _sw and _sh and _sw < _sh:
         effective_layout = "blur"  # verticale: niente split distruttivo
+    _render_t0 = time.time()
     tmp_path = out_path.with_name(out_path.name + ".part")
     ass_path = _safe_ass_path()  # V72 mai sotto DATA_DIR
     src_size = source_size or probe_video_size(source)
-    out_w, out_h = output_size(source, allow_4k=allow_4k,
-                               source_size=src_size,
-                               source_sar=source_sar,
-                               rotation=rotation,
-                               output_h=output_h)
+    _low_src = bool(src_size and min(src_size) > 0
+                    and min(src_size) < 720)
+    _MEASURE_CAP.cap_s = 6.0 if (_low_src or _cheap) else 30.0
+    _MEASURE_CAP.cheap = bool(_low_src or _cheap)
+    if _force_out:
+        out_w, out_h = int(_force_out[0]), int(_force_out[1])
+    else:
+        out_w, out_h = output_size(source, allow_4k=allow_4k,
+                                   source_size=src_size,
+                                   source_sar=source_sar,
+                                   rotation=rotation,
+                                   output_h=output_h)
+    if _ladder == 0 and not _force_out:
+        # Host gia' dimostrato lento di recente: parti leggero.
+        with _RENDER_DEGRADE_LOCK:
+            _sticky_h = int(_RENDER_DEGRADE.get("out_h") or 0)
+            _sticky_until = float(_RENDER_DEGRADE.get("until") or 0)
+        if _sticky_h and _sticky_h < out_h \
+                and time.time() < _sticky_until:
+            _prof = _degrade_profile(_sticky_h, _m_end - _m_start)
+            if _prof:
+                print(f"[render] host lento noto: parto da "
+                      f"{_prof['out'][0]}x{_prof['out'][1]}",
+                      flush=True)
+                return _render_degraded(
+                    _prof, source, moment, subtitle_words, layout,
+                    out_path, workdir, facecam, has_audio, allow_4k,
+                    output_h, source_size, audio_index, source_sar,
+                    video_index, field_order, audio_indexes,
+                    source_fps, timeline_offset, color_transfer,
+                    color_primaries, color_space, color_range,
+                    audio_offsets, orientation_transform, rotation,
+                    deadline, packet_pts_offset, seek_gap, _ladder)
     moment["width"], moment["height"] = out_w, out_h
     moment["resolution"] = ("4K" if out_h >= 3840 else
-                            "720p" if out_h <= 1280 else "1080p")
+                            "1080p" if out_h >= 1920 else
+                            "720p" if out_h >= 1280 else
+                            "540p" if out_h >= 960 else "360p")
+    moment["render_profile"] = (
+        f"{out_w}x{out_h}"
+        + ("-host-lento" if _force_out else ""))
     try:
         has_subs = make_ass_karaoke(
             subtitle_words, moment["start"], moment["end"],
@@ -32948,6 +33126,8 @@ def render_clip(
         # encode senza dettaglio vero in piu' su Shorts).
         if src_size and min(src_size) < 720:
             _target_fps = min(_target_fps, 30)
+    if _force_fps:
+        _target_fps = min(_target_fps, int(_force_fps))
     # V74 GRAVE cambio risoluzione/formato a meta' clip:
     # setpts=PTS-STARTPTS si RIBASA a ogni reinizializzazione
     # del filtergraph (nuova risoluzione = nuovo STARTPTS):
@@ -32999,13 +33179,19 @@ def render_clip(
             _measure_off = 0.0
         if not math.isfinite(_measure_off):
             _measure_off = 0.0
-        _gain, _pan = _measure_clip_audio(
-            source, _measure_index,
-            float(moment["start"]) + _tl_off, _clip_len,
-            pan_shift_s=max(0.0, min(
-                _clip_len,
-                _measure_off - float(moment["start"]))),
-            deadline=deadline)
+        if _cheap:
+            # V165 profilo leggero: gain fisso storico, compressore
+            # e limiter in catena proteggono i picchi. Niente
+            # passate di misura su host gia' dimostrato lento.
+            _gain, _pan = 1.5, ""
+        else:
+            _gain, _pan = _measure_clip_audio(
+                source, _measure_index,
+                float(moment["start"]) + _tl_off, _clip_len,
+                pan_shift_s=max(0.0, min(
+                    _clip_len,
+                    _measure_off - float(moment["start"]))),
+                deadline=deadline)
         _post_gain = 1.0
         _weights: list[float] = []
         _track_params: list[tuple] = []
@@ -33013,7 +33199,8 @@ def render_clip(
             _weight = 1.0 if _ai == audio_index or len(_indexes) == 1 \
                 else 0.65
             _chain_pan = _pan if _ai == _measure_index else ""
-            if len(_indexes) > 1 and _ai == _measure_index:
+            if len(_indexes) > 1 and _ai == _measure_index \
+                    and not (_cheap or _low_src):
                 # V81 cap RELATIVO solo tetto al BOOST, mai
                 # attenuazione sotto il gain desiderato verso
                 # -18dB: V80 con voce forte e gioco quieto il cap
@@ -33058,6 +33245,8 @@ def render_clip(
                         min(_cap_mixed, _desired_relative))), 4)
                 else:
                     _weight = round(min(5.62, _weight * _gain), 4)
+            elif len(_indexes) > 1 and _ai == _measure_index:
+                _weight = round(min(5.62, _weight * _gain), 4)
             _weights.append(_weight)
             # V65 apad whole_dur: traccia corta/finita prima
             # della clip = silenzio fino a fine clip.
@@ -33102,7 +33291,13 @@ def render_clip(
             # il retry seek-diretto la ricostruisce da 0.
             _track_params.append(
                 (_ai, _weight, _chain_pan, _delay, _delay_s))
-        if len(_indexes) > 1:
+        if _cheap:
+            _post_gain = 1.5
+        elif _low_src:
+            # V165 bassa: niente misura post-mix (terza passata).
+            # Il gain pre misurato resta, limiter a valle.
+            _post_gain = _gain
+        elif len(_indexes) > 1:
             _post_gain = _measure_mix_post_gain(
                 source, _indexes, _weights, _measure_index, _pan,
                 float(moment["start"]) + _tl_off, _clip_len,
@@ -33173,7 +33368,7 @@ def render_clip(
                   "alimiter=limit=0.95:level=false[aout]")
 
     _game_track, _face_hold = [], []
-    if effective_layout == "split" and facecam:
+    if effective_layout == "split" and facecam and not _cheap:
         _game_track, _face_hold = _analyze_clip_track(
             source, _m_start, _m_end, facecam,
             timeline_offset=_tl_off, deadline=deadline)
@@ -33190,9 +33385,9 @@ def render_clip(
         if _so is None:
             _so = _seek_out
         if _fast_scale is None:
-            _fast_scale = (min(src_size) < 720
-                           if src_size and min(src_size) > 0
-                           else False)
+            _fast_scale = bool(_force_out) or (
+                min(src_size) < 720
+                if src_size and min(src_size) > 0 else False)
         _key = (_subs, _hdr, round(float(_so), 3), _copyts,
                 bool(_fast_scale))
         if _key not in _filter_cache:
@@ -33223,6 +33418,9 @@ def render_clip(
     command = [
         "ffmpeg",
         "-y", "-v", "error", "-nostats",
+        # V165 progresso vero per abort anticipato se la
+        # proiezione supera il timeout (vedi run/progress_check).
+        "-progress", "pipe:2", "-stats_period", "5",
         "-protocol_whitelist", "file,crypto,data", "-format_whitelist", _FF_FORMATS,
         "-max_pixels", "8847360",
         # V111 cap thread decode/filter (prima solo encoder):
@@ -33264,9 +33462,13 @@ def render_clip(
         # output_size), ultrafast CRF20, tetto 6M: da 0,6Mbps
         # sorgente 6M conserva tutto il dettaglio vero senza
         # file da decine di MB. Benchmark in NOTA-V163.
-        crf, _preset = "20", "ultrafast"
+        # V165 CRF22/maxrate 4M: benchmark 1 core SSIM 0,998
+        # contro CRF20/6M, file 13,0 contro 15,2MB, tempo uguale
+        # o minore. Meno disco da scrivere e da rileggere nel
+        # faststart su host debole.
+        crf, _preset = "22", "ultrafast"
         _x264 = "rc-lookahead=0:bframes=1:ref=1:aq-mode=0"
-        _maxrate, _bufsize = ("6M", "12M") if out_h <= 1280 else ("12M", "24M")
+        _maxrate, _bufsize = ("4M", "8M") if out_h <= 1280 else ("12M", "24M")
     elif _src_short < 1080:
         crf, _preset = "17", "superfast"
         _x264 = "rc-lookahead=5:bframes=3:ref=2:aq-mode=2"
@@ -33278,6 +33480,11 @@ def render_clip(
         _maxrate, _bufsize = (("50M", "100M") if out_h >= 3840 else
                               ("14M", "28M") if out_h <= 1280 else
                               ("24M", "48M"))
+    if _force_out:
+        crf, _preset = _force_crf or "21", "ultrafast"
+        _x264 = "rc-lookahead=0:bframes=1:ref=1:aq-mode=0"
+        _maxrate = _force_maxrate or "3.5M"
+        _bufsize = _force_bufsize or "7M"
     command += [
         "-c:v",
         "libx264",
@@ -33300,7 +33507,8 @@ def render_clip(
         "-c:a",
         "aac", "-ac", "2", "-ar", "48000",
         "-b:a",
-        "128k" if (FAST_CPU or _src_short < 720) else "192k",
+        _force_audio_br or (
+            "128k" if (FAST_CPU or _src_short < 720) else "192k"),
         # V58 metadata sorgente MAI nelle clip: titolo/commenti/
         # posizione GPS del file caricato non devono finire nel
         # file scaricato ne' su YouTube (privacy + injection).
@@ -33316,7 +33524,8 @@ def render_clip(
     _seek_idx = command.index("-ss") + 1
     # V164 thread veri per profilo: bassa 1, buona RENDER_THREADS;
     # filter/filter_complex sempre 1 (contesa misurata).
-    _enc_threads = 1 if _src_short < 720 else RENDER_THREADS
+    _enc_threads = 1 if (_src_short < 720 or _force_out) \
+        else RENDER_THREADS
     for _i, _tok in enumerate(command):
         if _tok in ("-filter_threads", "-filter_complex_threads") \
                 and _i + 1 < len(command):
@@ -33362,13 +33571,37 @@ def render_clip(
                               else RENDER_MEMORY_MB)
         _tout = _timeout_s or _ffmpeg_timeout(_clip_len, deadline)
         if _timeout_s is None and _src_short < 720:
-            # V163: timeout primario basso 6x clip (150..360s).
-            # Prima catena 304+304+760s = 1695s percepiti.
-            _tout = min(_tout, int(max(150, min(360,
-                                                _clip_len * 6))))
-        # V64 timeout adattivo 20x clip 300..1800s; V72 cappato
-        # alla deadline residua del job.
-        _res = run(_cmd, timeout=_tout, memory_mb=_mem)
+            # V165 timeout primario bassa 4x clip (100..200s):
+            # oltre, il profilo degrada (540/360) invece di
+            # aspettare. L'abort da progresso sotto taglia prima
+            # ancora se la proiezione e' gia' condannata.
+            _tout = min(_tout, int(max(100, min(200,
+                                                _clip_len * 4))))
+        if _timeout_cap:
+            _tout = min(_tout, int(_timeout_cap))
+        if deadline is not None:
+            _tout = max(1, min(_tout,
+                               int(deadline - time.time())))
+
+        def _progress_check(elapsed, out_time, speed,
+                            _tout=_tout):
+            # Proiezione vera ffmpeg: se a 35s+ il totale stimato
+            # supera il timeout del 15% (o a 70s+ lo supera), la
+            # clip a questo profilo e' condannata: abort subito
+            # e degrada, invece di bruciare tutto il timeout.
+            if elapsed < 35:
+                return False
+            if out_time < 0.5:
+                return elapsed >= 60
+            if speed <= 0 or out_time < 3:
+                return elapsed >= 70 and out_time < 3
+            projected = elapsed + max(
+                0.0, _clip_len - out_time) / speed
+            return (projected > _tout * 1.15
+                    or (elapsed >= 70 and projected > _tout))
+
+        _res = run(_cmd, timeout=_tout, memory_mb=_mem,
+                   progress_check=_progress_check)
         # V161 timeout clip: UNA riprova leggera (ultrafast
         # CRF20, lookahead 0) invece di perdere la clip o
         # aspettare altri minuti. Mai su disco pieno/deadline.
@@ -33384,8 +33617,9 @@ def render_clip(
                                 ("-bufsize", "20M")):
                 if _flag in _cmd_light:
                     _cmd_light[_cmd_light.index(_flag) + 1] = _val
-            _res = run(_cmd_light, timeout=_tout,
-                       memory_mb=_mem)
+            _res = run(_cmd_light, timeout=min(_tout, 300),
+                       memory_mb=_mem,
+                       progress_check=_progress_check)
         # V67 fallback senza sottotitoli + V74 fallback senza
         # catena HDR: un guasto di filtro (burn-in ASS o
         # zscale/tonemap su metadati colore strani) non deve
@@ -33407,7 +33641,8 @@ def render_clip(
                     _subs_try, _hdr_try, _so, _copyts,
                     _fast_scale)
                 _result_try = run(
-                    _cmd_try, timeout=_tout, memory_mb=_mem)
+                    _cmd_try, timeout=_tout, memory_mb=_mem,
+                    progress_check=_progress_check)
                 if _result_try.returncode == 0:
                     _res = _result_try
                     if has_subs and not _subs_try:
@@ -33459,7 +33694,7 @@ def render_clip(
                        or "").lower()
             _retry_ok = (
                 result is not None
-                and result.returncode != 124
+                and result.returncode not in (124, -25)
                 and not any(_m in _low for _m in (
                     "no space left", "enospc", "disk quota",
                     "quota exceeded", "file too large",
@@ -33495,10 +33730,11 @@ def render_clip(
             # (il sicuro e' piu' lento, non deve rubare il job).
             _low2 = str(getattr(result, "stdout", "")
                         or "").lower()
-            _enospc = any(_m in _low2 for _m in (
-                "no space left", "enospc", "disk quota",
-                "quota exceeded", "file too large",
-                "read-only file system"))
+            _enospc = (getattr(result, "returncode", 0) == -25
+                       or any(_m in _low2 for _m in (
+                           "no space left", "enospc", "disk quota",
+                           "quota exceeded", "file too large",
+                           "read-only file system")))
             _safe_timeout = int(max(300, min(
                 1800, _clip_len * 20)))
             if _src_short < 720:
@@ -33567,7 +33803,8 @@ def render_clip(
                         moment.pop(_fk, None)
                 result = _run_attempts(
                     _cmd_safe, _abs_start, True, _seek_gap,
-                    _fast_scale=(_src_short < 720),
+                    _fast_scale=(_src_short < 720
+                                 or bool(_force_out)),
                     _memory_mb=1536,
                     _timeout_s=_safe_timeout)
                 _valid, _pm = _output_valid(result)
@@ -33576,6 +33813,30 @@ def render_clip(
     finally:
         # .ass serviva solo al burn-in: via subito (disco + privacy).
         ass_path.unlink(missing_ok=True)
+    if not _valid and result is not None \
+            and result.returncode == 124:
+        # V165 timeout a questo profilo: stessa clip piu' leggera.
+        # Mai su disco pieno (rc124 non e' ENOSPC) e mai oltre la
+        # deadline del job: restano almeno 45s veri.
+        _prof = _degrade_next(out_h, _clip_len)
+        if _prof and (deadline is None
+                      or time.time() < deadline - 45):
+            with _RENDER_DEGRADE_LOCK:
+                _RENDER_DEGRADE["out_h"] = _prof["out"][1]
+                _RENDER_DEGRADE["until"] = time.time() + 1200
+            print(f"[render] timeout {out_w}x{out_h}: degrado a "
+                  f"{_prof['out'][0]}x{_prof['out'][1]} "
+                  f"fps{_prof['fps']} (host lento)", flush=True)
+            tmp_path.unlink(missing_ok=True)
+            return _render_degraded(
+                _prof, source, moment, subtitle_words, layout,
+                out_path, workdir, facecam, has_audio, allow_4k,
+                output_h, source_size, audio_index, source_sar,
+                video_index, field_order, audio_indexes,
+                source_fps, timeline_offset, color_transfer,
+                color_primaries, color_space, color_range,
+                audio_offsets, orientation_transform, rotation,
+                deadline, packet_pts_offset, seek_gap, _ladder)
     if not _valid:
         tmp_path.unlink(missing_ok=True)
         _detail = _render_error_detail(result)
@@ -33588,6 +33849,18 @@ def render_clip(
             "Creazione clip non riuscita per questo momento "
             f"({_detail['message']}, codice "
             f"{_detail['returncode']}).")
+    # V165 sticky: successo degradato = host lento confermato per
+    # 20 min; successo a profilo pieno = host ok, sticky azzerato.
+    with _RENDER_DEGRADE_LOCK:
+        if _force_out:
+            _RENDER_DEGRADE["out_h"] = out_h
+            _RENDER_DEGRADE["until"] = time.time() + 1200
+        elif _ladder == 0:
+            _RENDER_DEGRADE["out_h"] = 0
+            _RENDER_DEGRADE["until"] = 0.0
+    print(f"[render] clip pronta {out_w}x{out_h} in "
+          f"{time.time() - _render_t0:.0f}s "
+          f"(profilo {moment.get('render_profile')})", flush=True)
     os.replace(tmp_path, out_path)  # clip visibile solo quando completa
     return has_subs, effective_layout
 
@@ -36775,7 +37048,10 @@ def process_job(job: Job) -> None:
                     _elapsed = time.time() - _hb_t0
                     _expected = (sum(_clip_durations)
                                  / len(_clip_durations)
-                                 if _clip_durations else 75.0)
+                                 if _clip_durations else
+                                 120.0 if (source_size and min(
+                                     source_size) < 720)
+                                 else 75.0)
                     _frac = _elapsed / max(1.0, _elapsed + _expected)
                     _eta_note = _update_eta(_done, _elapsed)
                     set_job(
@@ -36999,7 +37275,11 @@ def process_job(job: Job) -> None:
                     "version": VERSION,
                 }
             print(f"[job {job.id}] clip {index} fallita: {clip_exc}", flush=True)
-            if _consecutive_failures >= 5:
+            # V165: con clip gia' consegnate non fermarsi a 5
+            # fallimenti di fila: salta e continua coi backfill
+            # (consegna parziale + rimborso proporzionale). Lo
+            # stop resta a zero clip: guasto sistemico.
+            if _consecutive_failures >= 5 and not clips:
                 print(f"[job {job.id}] stop render: 5 fallimenti "
                       f"consecutivi, {len(clips)}/{target_clips} clip",
                       flush=True)
