@@ -361,6 +361,15 @@ RENDER_THREADS = (2 if ((CPU_BUDGET_SOURCE == "cgroup"
 # non alloca 2GB, lascia solo spazio a thread/stack/mmap.
 RENDER_MEMORY_MB = (2048 if RENDER_THREADS >= 2
                     else 1024 if LOW_MEM else 3072)
+# 2.1: Railway Trial dichiara 2vCPU/1GB ma dal vivo eroga CPU
+# frazionata (clip1 450s+ il 30/12). Host piccolo/lento = profilo
+# veloce di default per TUTTI i piani: 720p ultrafast 24fps.
+# 1080p torna solo su host davvero capace o override esplicito.
+_CONSTRAINED_ENV = os.getenv("CLIPFORGE_CONSTRAINED_HOST", "auto").strip().lower()
+CONSTRAINED_HOST = (_CONSTRAINED_ENV == "1" or (
+    _CONSTRAINED_ENV == "auto" and (
+        FAST_CPU or LOW_MEM or (0 < MEM_LIMIT_MB <= 1536)
+        or CPU_BUDGET <= 2.5)))
 
 
 def _malloc_trim() -> None:
@@ -390,7 +399,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "clipforge-2.0"  # CF2_COORDINATOR
+VERSION = "clipforge-2.1-veloce"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -6825,7 +6834,7 @@ _PLAN_RANK_A = {"free": 0, "creator": 1, "pro": 2, "owner": 3}
 _EMAIL_RE_A = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,}$")
 
 
-class _JobCancelled(Exception):
+class _JobCancelled(BaseException):
     """Cancel cooperativo: sollevata da set_job alla milestone
     successiva alla richiesta, gestita dal worker con rimborso."""
 
@@ -18614,13 +18623,13 @@ qualita' 720p, niente watermark, progetti 7 giorni. ZIP,
 collegamento YouTube, titoli AI, descrizioni AI, multi-canale e
 storico pubblicazioni non inclusi.</li>
 <li><b>Creator</b> €12 al mese o €99 all'anno IVA inclusa: 300 minuti,
-30 video e 45 clip esportabili al mese, fino a 1080p se la sorgente lo consente, ZIP,
+30 video e 45 clip esportabili al mese, fino a 1080p se sorgente e server lo consentono, ZIP,
 priorita', progetti 30 giorni, collegamento di 1 canale YouTube,
 pubblicazione manuale immediata, 3 proposte titolo AI per clip ed
 esiti delle pubblicazioni immediate (lo storico completo è incluso solo in Pro). Programmazione automatica,
 descrizioni/hashtag/keyword AI e multi-canale non inclusi.</li>
 <li><b>Pro</b> €24 al mese o €199 all'anno IVA inclusa: 900 minuti,
-60 video e 120 clip esportabili al mese, fino a 1080p se la sorgente lo consente, ZIP,
+60 video e 120 clip esportabili al mese, fino a 1080p se sorgente e server lo consentono, ZIP,
 priorita' massima, progetti 90 giorni, pubblicazione YouTube
 immediata e programmazione automatica data e ora, fino a 5 canali
 YouTube collegati, 3 proposte titolo AI per clip,
@@ -19805,7 +19814,7 @@ INDEX_HTML = (
     "<details><summary>Ri-scaricare una clip conta di nuovo?</summary><p>No. Una clip già esportata si ri-scarica gratis. Lo ZIP conta solo le clip nuove.</p></details>"
     "<details><summary>Annuale: le quote arrivano tutte subito?</summary><p>No: minuti, video e clip si rinnovano ogni mese dalla data di attivazione, anche con l'annuale.</p></details>"
     "<details><summary>Se cancello, perdo subito il piano?</summary><p>No: resta attivo fino a fine periodo pagato, poi torni Free. I progetti non si perdono subito.</p></details>"
-    "<details><summary>Creator o Pro per YouTube?</summary><p>Creator collega 1 canale YouTube, pubblica subito, riceve 3 proposte titolo AI per clip e vede gli esiti delle pubblicazioni immediate. Pro programma data e ora, collega fino a 5 canali, ha descrizioni/hashtag/keyword AI e lo storico completo delle pubblicazioni.</p></details><details><summary>Il 1080p è garantito su ogni video?</summary><p>Creator e Pro esportano fino a 1080p quando la sorgente lo consente; il Free esporta a 720p. La nitidezza finale dipende anche dal file caricato: un video sorgente a bassa risoluzione resta più morbido.</p></details></div>\n"
+    "<details><summary>Creator o Pro per YouTube?</summary><p>Creator collega 1 canale YouTube, pubblica subito, riceve 3 proposte titolo AI per clip e vede gli esiti delle pubblicazioni immediate. Pro programma data e ora, collega fino a 5 canali, ha descrizioni/hashtag/keyword AI e lo storico completo delle pubblicazioni.</p></details><details><summary>Il 1080p è garantito su ogni video?</summary><p>Creator e Pro esportano fino a 1080p quando sorgente e server lo consentono; su server lento ClipForge usa 720p per consegnare in minuti invece che in ore. Il Free esporta a 720p. La nitidezza finale dipende anche dal file caricato: un video sorgente a bassa risoluzione resta più morbido.</p></details></div>\n"
     "</section>\n"
     "\n"
     "\n"
@@ -19828,8 +19837,8 @@ INDEX_HTML = (
     "<div class=\"modal\" id=\"upsell\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"upsell-title\">\n"
     " <div class=\"box\"><h2 id=\"upsell-title\">Non fermarti qui</h2>\n"
     " <p id=\"upsell-text\"></p>\n"
-        " <p><b>Creator €12/mese IVA inclusa</b>: 300 minuti, 30 video e 45 clip esportabili al mese, fino a 1080p se la sorgente lo consente, ZIP, titoli AI, pubblicazione YouTube immediata.<br>\n"
-    " <b>Pro €24/mese IVA inclusa</b>: 900 minuti, 60 video e 120 clip esportabili al mese, fino a 1080p se la sorgente lo consente, ZIP, programmazione YouTube data e ora, multi-canale, descrizioni AI e storico pubblicazioni.</p>\n"
+        " <p><b>Creator €12/mese IVA inclusa</b>: 300 minuti, 30 video e 45 clip esportabili al mese, fino a 1080p se sorgente e server lo consentono, ZIP, titoli AI, pubblicazione YouTube immediata.<br>\n"
+    " <b>Pro €24/mese IVA inclusa</b>: 900 minuti, 60 video e 120 clip esportabili al mese, fino a 1080p se sorgente e server lo consentono, ZIP, programmazione YouTube data e ora, multi-canale, descrizioni AI e storico pubblicazioni.</p>\n"
     " <p class=\"meta\" id=\"upsell-note\">Carico lo stato dei pagamenti…</p>\n"
     " <div class=\"cal-actions\"><a class=\"btn primary\" href=\"#piani\" id=\"upsell-go\">Vedi i piani</a>\n"
     " <button class=\"btn\" type=\"button\" id=\"upsell-close\">Chiudi</button></div></div>\n"
@@ -19921,7 +19930,7 @@ INDEX_HTML = (
     "function setStudioInputs(dis){const a=window._account;if(!dis&&(!a||(!a.owner&&!a.logged_in)))dis=true;[\"file\",\"projecttitle\",\"layout\",\"sublang\"].forEach(id=>{const e=$(id);if(e)e.disabled=dis});const d=$(\"drop\");if(d){d.setAttribute(\"aria-disabled\",dis?\"true\":\"false\");d.style.opacity=dis?\".65\":\"\"}}\n"
     "window.setStudioInputs=setStudioInputs;\n"
     "window.addEventListener(\"beforeunload\",e=>{if(window._cfUploading||window.__cfCalDirty||window.__cfPublishing||window.__cfPublishStarting){e.preventDefault();e.returnValue=\"\"}});\n"
-    "function finishBtn(){window._cfUploading=false;setStudioInputs(false);const a=window._account;if(!a||(!a.owner&&!a.logged_in)){$(\"go\").disabled=true;$(\"go\").textContent=a?\"Accedi con Google per iniziare\":\"Carico…\";if((!a||window.__cfSessionClearPending)&&typeof window.loadAccount===\"function\")window.loadAccount();return}$(\"go\").disabled=false;$(\"go\").textContent=\"Crea le clip\";if(typeof window.loadAccount===\"function\")window.loadAccount();else if(typeof updateEstimate===\"function\")updateEstimate()}\n"
+    "function finishBtn(){const _cb=$(\"cancelupload\");if(_cb&&!window._cfUploading)_cb.style.display=\"none\";window._cfUploading=false;setStudioInputs(false);const a=window._account;if(!a||(!a.owner&&!a.logged_in)){$(\"go\").disabled=true;$(\"go\").textContent=a?\"Accedi con Google per iniziare\":\"Carico…\";if((!a||window.__cfSessionClearPending)&&typeof window.loadAccount===\"function\")window.loadAccount();return}$(\"go\").disabled=false;$(\"go\").textContent=\"Crea le clip\";if(typeof window.loadAccount===\"function\")window.loadAccount();else if(typeof updateEstimate===\"function\")updateEstimate()}\n"
     "async function poll(id,gen){if(id!==currentJob||gen!==pollGen)return;if(window.__cfPollBusyGen===gen)return;window.__cfPollBusyGen=gen;const alive=()=>id===currentJob&&gen===pollGen;try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+id,{cache:\"no-store\"},15000),r=_fr.r,d=_fr.d||{};\n"
     "if(!alive())return;\n"
     "if(r.status===404){pollFails++;if(pollFails<10){st(\"Server in riavvio o aggiornamento: ricontrollo il progetto… (\"+pollFails+\"/10)\");return}stopPolling();finishBtn();\n"
@@ -19938,7 +19947,7 @@ INDEX_HTML = (
     "if(j.status===\"error\"){stopPolling();finishBtn();st(\"Errore: \"+(j.error||j.message),\"err\");return}\n"
     "st(\"\"+j.message+\" · \"+j.progress+\"% · tempo trascorso \"+fmt(el)+(j.eta_seconds?((j.eta_low_seconds&&j.eta_high_seconds&&j.eta_high_seconds-j.eta_low_seconds>=180)?(\" · circa \"+Math.max(1,Math.round(j.eta_low_seconds/60))+\"–\"+Math.max(2,Math.round(j.eta_high_seconds/60))+\" min rimasti\"):(\" · circa \"+fmt(j.eta_seconds)+\" rimasti\")):\" · stima tempo in aggiornamento\")+\"\\nPuoi lasciare la pagina aperta: le clip pronte compaiono qui sotto e puoi scaricarle subito.\")}\n"
     "catch(e){if(!alive())return;pollFails++;if(pollFails>=40){stopPolling();finishBtn();st(\"Connessione persa da troppo tempo. Ricarica la pagina e controlla Progetti precedenti: se il server si è riavviato, il lavoro potrebbe essere andato perso e va ricaricato il video.\",\"err\");return}st(\"Connessione momentaneamente persa. Riprovo automaticamente… (\"+pollFails+\"/40)\")}finally{if(window.__cfPollBusyGen===gen)window.__cfPollBusyGen=0}}\n"
-    "function startPolling(id,createdAt){stopPolling();const gen=pollGen;currentJob=id;started=createdAt||Date.now();pollFails=0;\n"
+    "function startPolling(id,createdAt){stopPolling();const gen=pollGen;currentJob=id;started=createdAt||Date.now();pollFails=0;const cb=$(\"cancelupload\");if(cb){cb.style.display=\"\";cb.disabled=false;cb.textContent=\"Annulla lavoro\";cb.onclick=async()=>{if(!confirm(\"Annullare il lavoro? Le clip già pronte restano, il resto viene rimborsato.\"))return;cb.disabled=true;cb.textContent=\"Annullo…\";try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+id+\"/cancel\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:\"{}\"},15000);st((_fr.d&&_fr.d.message)||\"Annullamento richiesto.\")}catch(e){cb.disabled=false;cb.textContent=\"Annulla lavoro\";st(\"Annullamento non riuscito: riprova.\",\"err\")}}}\n"
     "timer=setInterval(()=>poll(id,gen),3000);poll(id,gen)}\n"
     "// V117 wakeLock schermo durante upload+finish: schermo spento sospendeva fetch/XHR. Rilasciato a fine/errore/annullo, riacquisito al ritorno visibile.\n"
     "// V118 wakeLock serializzato: richieste concorrenti (visibilitychange a raffica) creavano sentinel multipli, _wl teneva solo l'ultimo e gli altri restavano attivi a upload finito (schermo sempre acceso). Pending+again, precedente rilasciato, evento release azzera _wl (riacquisto al ritorno visibile).\n"
@@ -31766,6 +31775,8 @@ def output_size(source: Path, allow_4k: bool = False,
             _sw, _sh = probe_video_size(source)
         except Exception:
             _sw, _sh = 0, 0
+    if CONSTRAINED_HOST:
+        return 720, 1280
     if _sw and _sh and min(_sw, _sh) < 720:
         return 720, 1280
     if output_h and int(output_h) <= 1280:
@@ -32481,15 +32492,18 @@ def _render_progress_abort(elapsed: float, out_time: float,
     720 ha tempo vero (timeout 8x clip) e l'abort scatta solo
     con proiezione catastrofica; pavimento 540, mai 360.
     """
-    if elapsed < 75 or out_time < 2.0 or speed <= 0:
+    # 2.1: non aspettare 450s per scoprire l'ovvio. Se la
+    # proiezione reale supera ~3 min, degrada subito (720->540).
+    if elapsed >= 45 and out_time < 1.0:
+        return True
+    if elapsed < 30 or out_time < 1.0 or speed <= 0:
         return False
     remaining = max(0.0, clip_len - out_time)
     projected = elapsed + remaining / max(speed, 0.01)
-    if elapsed < 120:
-        return projected > timeout * 2.5
-    if elapsed < 180:
-        return projected > timeout * 1.6
-    return projected > timeout * 1.15
+    cap = float(timeout) if CONSTRAINED_HOST else float(timeout)
+    if elapsed < 60:
+        return projected > max(cap, 360.0 if cap >= 280 else 210.0)
+    return projected > cap
 
 
 def _visual_dead_flags(source, moments: list, rms: list,
@@ -32669,7 +32683,7 @@ def _ffmpeg_timeout(clip_len: float,
     sforare la fase render di altri minuti."""
     # V161 timeout per clip: 8x durata, 180..600s (prima 20x
     # fino a 1800s: una clip appesa teneva il job fermo).
-    base = int(max(180, min(600, float(clip_len) * 8)))
+    base = int(max(100, min(240, float(clip_len) * 5))) if CONSTRAINED_HOST else int(max(180, min(600, float(clip_len) * 8)))
     if deadline is None:
         return base
     remaining = float(deadline) - (time.time() if now is None
@@ -33045,7 +33059,7 @@ def _analyze_clip_track(source, start, end, facecam,
         dur = float(end) - float(start)
         if not (math.isfinite(dur) and 1.0 <= dur <= 600):
             return [], [], None, None
-        w, h, fps = 256, 144, 2
+        w, h, fps = (160, 90, 1) if CONSTRAINED_HOST else (256, 144, 2)
         n_max = int(dur * fps) + 2
         cmd = ["ffmpeg", "-v", "error", "-nostats",
                "-protocol_whitelist", "file,crypto,data",
@@ -33054,7 +33068,7 @@ def _analyze_clip_track(source, start, end, facecam,
                "-i", str(source), "-t", str(dur),
                "-vf", f"fps={fps},scale={w}:{h}:flags=bilinear",
                "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-        timeout = 12.0
+        timeout = 6.0 if CONSTRAINED_HOST else 12.0
         if deadline is not None:
             timeout = max(3.0, min(12.0, deadline - time.time()))
         res = subprocess.run(cmd, capture_output=True, timeout=timeout)
@@ -33671,7 +33685,8 @@ def layout_filter(
         _top_chain = (f"scale={width}:{top_h}"
                       ":force_original_aspect_ratio=increase"
                       f"{_top_scale},crop={width}:{top_h}"
-                      ",unsharp=3:3:0.18:3:3:0.0")
+                      + ("" if fast_scale else
+                         ",unsharp=3:3:0.18:3:3:0.0"))
         base = (
             f"[0:v:{video_index}]split=2[top][bottom];"
             f"[bottom]crop=w=iw*{game_w:.4f}:h=ih*{game_h:.4f}"
@@ -33783,6 +33798,11 @@ def layout_filter(
     # quest'ordine, un solo label (prima SAR+bwdif si incastravano
     # con replace fragili).
     _pre: list[str] = []
+    if fast_scale and source_w and source_w > max(960, int(width * 1.78)):
+        # 2.1 host lento: riduci subito la sorgente 1080+ a
+        # max 1280 wide prima di split/crop/scale. Output 720:
+        # dettaglio sufficiente, decode/filtri molto piu' leggeri.
+        _pre.append(f"scale=w='min(iw,{max(960, int(width * 1.78))})':h=-2:flags=bilinear")
     if str(field_order).lower() in {"tt", "bb", "tb", "bt"}:
         _pre.append("bwdif=mode=send_frame")
     if abs(_sar - 1.0) > 0.01:
@@ -34466,20 +34486,20 @@ _RENDER_DEGRADE_LOCK = threading.Lock()
 def _profile_for_height(out_h: int, clip_len: float) -> dict | None:
     """Profilo esatto per altezza. V167 pavimento 540: mai 360."""
     if out_h >= 1920:
-        return {"out": (1080, 1920), "fps": 30, "crf": "18",
-                "maxrate": "12M", "bufsize": "24M",
+        return {"out": (1080, 1920), "fps": 24, "crf": "19",
+                "maxrate": "10M", "bufsize": "20M",
                 "audio_br": "128k",
-                "timeout": int(max(180, min(420, clip_len * 8)))}
+                "timeout": int(max(120, min(240, clip_len * 5)))}
     if out_h >= 1280:
-        return {"out": (720, 1280), "fps": 30, "crf": "20",
-                "maxrate": "6M", "bufsize": "12M",
-                "audio_br": "128k",
-                "timeout": int(max(180, min(420, clip_len * 8)))}
-    if out_h >= 960:
-        return {"out": (540, 960), "fps": 24, "crf": "20",
-                "maxrate": "4M", "bufsize": "8M",
+        return {"out": (720, 1280), "fps": 24, "crf": "20",
+                "maxrate": "5M", "bufsize": "10M",
                 "audio_br": "96k",
-                "timeout": int(max(180, min(420, clip_len * 8)))}
+                "timeout": int(max(100, min(180, clip_len * 4)))}
+    if out_h >= 960:
+        return {"out": (540, 960), "fps": 24, "crf": "21",
+                "maxrate": "3M", "bufsize": "6M",
+                "audio_br": "96k",
+                "timeout": int(max(180, min(300, clip_len * 7)))}
     return None
 
 
@@ -34555,7 +34575,7 @@ def render_clip(
     _force_crf: str = "", _force_maxrate: str = "",
     _force_bufsize: str = "", _force_audio_br: str = "",
     _cheap: bool = False, _timeout_cap: int = 0, _ladder: int = 0,
-    _caption_band=None, _track_cache=None,
+    _caption_band=None, _track_cache=None, _cancel_check=None,
 ) -> tuple[bool, str]:
     # V73 momento/facecam malformati: mai clip 0,1s "valida"
     # da NaN, mai crash/leak .ass da facecam senza coordinate.
@@ -34729,6 +34749,8 @@ def render_clip(
         # encode senza dettaglio vero in piu' su Shorts).
         if src_size and min(src_size) < 720:
             _target_fps = min(_target_fps, 30)
+    if CONSTRAINED_HOST and _target_fps > 24:
+        _target_fps = 24
     if _force_fps:
         _target_fps = min(_target_fps, int(_force_fps))
     # V74 GRAVE cambio risoluzione/formato a meta' clip:
@@ -34782,7 +34804,7 @@ def render_clip(
             _measure_off = 0.0
         if not math.isfinite(_measure_off):
             _measure_off = 0.0
-        if _cheap:
+        if _cheap or CONSTRAINED_HOST:
             # V165 profilo leggero: gain fisso storico, compressore
             # e limiter in catena proteggono i picchi. Niente
             # passate di misura su host gia' dimostrato lento.
@@ -34803,7 +34825,7 @@ def render_clip(
                 else 0.65
             _chain_pan = _pan if _ai == _measure_index else ""
             if len(_indexes) > 1 and _ai == _measure_index \
-                    and not (_cheap or _low_src):
+                    and not (_cheap or _low_src or CONSTRAINED_HOST):
                 # V81 cap RELATIVO solo tetto al BOOST, mai
                 # attenuazione sotto il gain desiderato verso
                 # -18dB: V80 con voce forte e gioco quieto il cap
@@ -35000,7 +35022,7 @@ def render_clip(
         if _so is None:
             _so = _seek_out
         if _fast_scale is None:
-            _fast_scale = bool(_force_out) or (
+            _fast_scale = bool(_force_out) or CONSTRAINED_HOST or (
                 min(src_size) < 720
                 if src_size and min(src_size) > 0 else False)
         _key = (_subs, _hdr, round(float(_so), 3), _copyts,
@@ -35099,6 +35121,10 @@ def render_clip(
         _maxrate, _bufsize = (("50M", "100M") if out_h >= 3840 else
                               ("14M", "28M") if out_h <= 1280 else
                               ("24M", "48M"))
+    if CONSTRAINED_HOST and not _force_out:
+        crf, _preset = "20", "ultrafast"
+        _x264 = "rc-lookahead=0:bframes=1:ref=1:aq-mode=0"
+        _maxrate, _bufsize = "5M", "10M"
     if _force_out:
         crf, _preset = _force_crf or "21", "ultrafast"
         _x264 = "rc-lookahead=0:bframes=1:ref=1:aq-mode=0"
@@ -35127,6 +35153,7 @@ def render_clip(
         "aac", "-ac", "2", "-ar", "48000",
         "-b:a",
         _force_audio_br or (
+            "96k" if CONSTRAINED_HOST else
             "128k" if (FAST_CPU or _src_short < 720) else "192k"),
         # V58 metadata sorgente MAI nelle clip: titolo/commenti/
         # posizione GPS del file caricato non devono finire nel
@@ -35203,15 +35230,17 @@ def render_clip(
             # aspettare. L'abort da progresso sotto taglia prima
             # ancora se la proiezione e' gia' condannata.
             # V166 5x clip (120..240s): piu' chance al 720 vero.
-            _tout = int(max(180, min(420, _clip_len * 8)))  # V167 tempo vero al 720
+            _tout = int(max(100, min(180, _clip_len * 4)))  # 2.1 cap 180s
         if _timeout_cap:
-            _tout = min(_tout, int(_timeout_cap))
+            _tout = int(_timeout_cap)  # profilo degradato: timeout suo (540 fino a 300s)
         if deadline is not None:
             _tout = max(1, min(_tout,
                                int(deadline - time.time())))
 
         def _progress_check(elapsed, out_time, speed,
                             _tout=_tout):
+            if _cancel_check is not None and _cancel_check():
+                return True
             # V166 degrado solo se davvero condannato (vedi
             # _render_progress_abort): la clip V165 di Jack e'
             # uscita in fretta ma a 540 per abort precoce.
@@ -35222,10 +35251,12 @@ def render_clip(
 
         _res = run(_cmd, timeout=_tout, memory_mb=_mem,
                    progress_check=_progress_check)
+        if _cancel_check is not None and _cancel_check():
+            raise _JobCancelled()
         # V161 timeout clip: UNA riprova leggera (ultrafast
         # CRF20, lookahead 0) invece di perdere la clip o
         # aspettare altri minuti. Mai su disco pieno/deadline.
-        if _res.returncode == 124 and _preset != "ultrafast" and (
+        if _res.returncode == 124 and not CONSTRAINED_HOST and _preset != "ultrafast" and (
                 deadline is None or time.time() < deadline - 30):
             print("[render] timeout clip, riprova leggera", flush=True)
             _cmd_light = list(_cmd)
@@ -35367,10 +35398,8 @@ def render_clip(
                     int(deadline - time.time())))
             _safe_ok = (
                 not _enospc and _safe_timeout >= 60
-                and (result is None
-                     or result.returncode != 124
-                     or (_safe_timeout >= 300
-                         and _src_short >= 720)))  # V164 no sicuro post-timeout bassa
+                and result is not None
+                and result.returncode not in (0, 124))  # 2.1 mai secondo encode dopo timeout/output invalido
             if _safe_ok:
                 print("[render] percorso veloce fallito "
                       f"({_render_error_detail(result)['category']}"
@@ -35443,7 +35472,7 @@ def render_clip(
                       or time.time() < deadline - 45):
             with _RENDER_DEGRADE_LOCK:
                 _RENDER_DEGRADE["out_h"] = _prof["out"][1]
-                _RENDER_DEGRADE["until"] = time.time() + 300
+                _RENDER_DEGRADE["until"] = time.time() + 1200
             print(f"[render] EMERGENZA {_prof['out'][0]}x"
                   f"{_prof['out'][1]} (mai 360): timeout "
                   f"{out_w}x{out_h}: degrado a "
@@ -35477,7 +35506,7 @@ def render_clip(
         if _force_out and time.time() - _render_t0 > 75:
             # Degradato lento = host davvero debole: sticky 5min.
             _RENDER_DEGRADE["out_h"] = out_h
-            _RENDER_DEGRADE["until"] = time.time() + 300
+            _RENDER_DEGRADE["until"] = time.time() + 1200
         elif _ladder == 0 or _force_out:
             # V166 degradato veloce = host ok: la prossima clip
             # riprova il profilo pieno (720), niente 540 a catena.
@@ -38112,7 +38141,7 @@ def process_job(job: Job) -> None:
                 video_index=video_index,
                 timeline_offset=float(
                     media.get("timeline_offset") or 0.0),
-                budget_s=90.0 if LOW_MEM else 150.0)
+                budget_s=30.0 if CONSTRAINED_HOST else 90.0 if LOW_MEM else 150.0)
             if _flags:
                 all_moments = (_refine_moments_visual(
                     all_moments[:_cand_n], _flags, duration)
@@ -38228,7 +38257,7 @@ def process_job(job: Job) -> None:
                     # tentativi render (momenti + backfill cappati).
                     # Qualsiasi guasto = box globale per ogni clip.
                     _seg_candidates = (list(moments) + list(backfill))[
-                        :_render_attempt_cap(len(moments))]
+                        :8 if CONSTRAINED_HOST else _render_attempt_cap(len(moments))]
                     if source_size and source_size[0] < source_size[1]:
                         # Verticale: split impossibile, scan inutile.
                         segment_facecams = [facecam] * len(_seg_candidates)
@@ -38321,14 +38350,18 @@ def process_job(job: Job) -> None:
                 # V163 ETA onesta anche prima della prima clip:
                 # se la clip corrente sta gia' durando 1695s,
                 # la stima per clip non puo' restare 75s.
-                _per = max(75.0, float(current_elapsed or 0.0))
+                _per = min(180.0, max(75.0, float(current_elapsed or 0.0))) if CONSTRAINED_HOST else max(75.0, float(current_elapsed or 0.0))
                 _rough = (max(0.0, _per - float(
                     current_elapsed or 0.0))
                     + max(0, remaining - 1) * _per + pending)
+                _rough = min(_rough, max(0.0, _render_deadline - _now))
                 job.eta_seconds = _rough
                 job.eta_low_seconds = _rough * 0.6
                 job.eta_high_seconds = _rough * 1.6
                 job.eta_updated_at = _now
+                if _rough > 3600:
+                    return (" · server lento: profilo veloce attivo, "
+                            "le clip pronte si scaricano subito")
                 return (f" · circa {max(1, round(_rough * 0.6 / 60))}"
                         f"–{max(2, round(_rough * 1.6 / 60))} "
                         "min alle altre")
@@ -38339,6 +38372,10 @@ def process_job(job: Job) -> None:
                     _est = {"eta": _est["eta"] + _extra,
                             "low": _est["low"] + _extra * 0.8,
                             "high": _est["high"] + _extra * 1.2}
+            _cap_eta = max(0.0, _render_deadline - _now)
+            _est = {"eta": min(_est["eta"], _cap_eta),
+                    "low": min(_est["low"], _cap_eta),
+                    "high": min(_est["high"], _cap_eta)}
             job.eta_seconds = _est["eta"]
             job.eta_low_seconds = _est["low"]
             job.eta_high_seconds = _est["high"]
@@ -38360,6 +38397,8 @@ def process_job(job: Job) -> None:
               print(f"[job {job.id}] deadline render raggiunta: "
                     f"{len(clips)}/{target_clips} clip", flush=True)
               break
+          if job.cancel_requested:
+              raise _JobCancelled()
           attempt += 1
           index = len(clips) + 1
           _clip_started = time.time()  # V153 campione ETA
@@ -38496,7 +38535,7 @@ def process_job(job: Job) -> None:
                     # dei render, RAM resa). Trascrive le clip che
                     # servono per arrivare al target, non tutto il
                     # backfill: se servira', un secondo batch.
-                    _need = min(4, max(1, target_clips - len(clips)))  # V160 gruppi: clip pronte prima
+                    _need = (1 if not clips else min(4, max(1, target_clips - len(clips))))  # 2.1 prima clip subito
                     _items = []
                     for _off in range(_need):
                         _ai = attempt + _off
@@ -38690,6 +38729,8 @@ def process_job(job: Job) -> None:
             _hb_t0 = time.time()
             def _heartbeat(_idx=index, _done=len(clips)):
                 while not _hb_stop.wait(15):
+                    if job.cancel_requested:
+                        continue
                     # V163 secondi = solo render clip corrente
                     # (da _hb_t0, dopo sottotitoli); percentuale
                     # si muove dentro la clip con curva
@@ -38731,7 +38772,7 @@ def process_job(job: Job) -> None:
                 orientation_transform=bool(
                     media.get("orientation_transform")),
                 rotation=float(media.get("rotation") or 0),
-                deadline=_render_deadline,
+                deadline=_render_deadline, _cancel_check=lambda: bool(job.cancel_requested),
                 packet_pts_offset=float(
                     media.get("packet_pts_offset") or 0.0),
                 seek_gap=_seek_gap,
@@ -38806,7 +38847,7 @@ def process_job(job: Job) -> None:
                                 "orientation_transform")),
                             rotation=float(
                                 media.get("rotation") or 0),
-                            deadline=_render_deadline,
+                            deadline=_render_deadline, _cancel_check=lambda: bool(job.cancel_requested),
                             packet_pts_offset=float(
                                 media.get("packet_pts_offset")
                                 or 0.0),
@@ -38890,6 +38931,10 @@ def process_job(job: Job) -> None:
             if 3.0 <= _clean_clip <= 1800.0:
                 _clip_durations.append(_clean_clip)
                 del _clip_durations[:-12]
+            if _clean_clip > 180:
+                with _RENDER_DEGRADE_LOCK:
+                    _RENDER_DEGRADE["out_h"] = 960
+                    _RENDER_DEGRADE["until"] = time.time() + 1200
             eta_note = _update_eta(index)
             set_job(
                 job,
