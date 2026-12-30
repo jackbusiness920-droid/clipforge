@@ -390,7 +390,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "v166-qualita-inquadratura"
+VERSION = "v167-streamer-sopra-gameplay-sotto"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -28223,7 +28223,7 @@ def _join_word_texts(texts: list[str]) -> str:
 
 def group_words(
     words: list[tuple[float, float, str]], clip_start: float, clip_end: float,
-    width: int = 1080,
+    width: int = 1080, font_px: float = 0.0,
 ) -> list[list[tuple[float, float, str]]]:
     """Gruppi brevi per hook/ritenzione: max 4 parole, una riga.
 
@@ -28232,7 +28232,7 @@ def group_words(
     di essere fisso. Una parola singola lunghissima resta da sola e
     il font si riduce in make_ass_karaoke."""
     selected = sanitize_words(words, clip_start, clip_end)
-    base_fs = max(20.0, 78.0 * width / 1080.0)
+    base_fs = max(20.0, font_px or 78.0 * width / 1080.0)
     max_px = 940.0 * width / 1080.0
     # V65 token lunghissimo (200 char, URL/hashtag): spezzato in
     # pezzi sequenziali che stanno a font leggibile (~35px su
@@ -28304,10 +28304,17 @@ def group_words(
 
 def make_ass_karaoke(
     words: list[tuple[float, float, str]], clip_start: float, clip_end: float, out: Path,
-    width: int = 1080, height: int = 1920,
+    width: int = 1080, height: int = 1920, junction: bool = False,
 ) -> bool:
-    """ASS karaoke: la parola pronunciata si evidenzia in giallo (tag \\k)."""
-    groups = group_words(words, clip_start, clip_end, width=width)
+    """ASS karaoke: parola pronunciata gialla (tag \\k).
+
+    V167 layout split: sottotitoli grandi sulla giunzione
+    streamer/gameplay (come il riferimento di Jack), non in
+    fondo. Altri layout: posizione bassa storica.
+    """
+    _fs = round((92 if junction else 78) * width / 1080)
+    groups = group_words(words, clip_start, clip_end, width=width,
+                         font_px=float(_fs))
     if not groups:
         return False
     # V65 gruppi con stesso start (parole simultanee): NON fusi,
@@ -28330,6 +28337,10 @@ def make_ass_karaoke(
     groups = _kept
     if not groups:
         return False
+    # Giunzione a 34% altezza: base testo appena sotto.
+    _pos_y = (round(height * 0.34 + 88 * height / 1920)
+              if junction else round(1635 * height / 1920))
+    _margin_v = height - _pos_y
     lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -28342,7 +28353,7 @@ def make_ass_karaoke(
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         # Primary = colore evidenziato (giallo), Secondary = parola non ancora detta (bianco)
-        f"Style: Karaoke,Arial,{round(78*width/1080)},&H0000D7FF,&H00F5EFE0,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,{max(4,round(7*width/1080))},2,2,60,60,{round(285*height/1920)},1",
+        f"Style: Karaoke,Arial,{_fs},&H0000D7FF,&H00F5EFE0,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,{max(4,round(8*width/1080))},2,2,40,40,{_margin_v},1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -28396,7 +28407,7 @@ def make_ass_karaoke(
             text_parts.append(f"{{\\k{centis}}}{clean}")
         # Parola singola lunghissima: font ridotto invece di testo
         # tagliato ai lati (WrapStyle 2 = niente a-capo).
-        base_fs = round(78 * width / 1080)
+        base_fs = _fs
         _line = _join_word_texts([w[2] for w in group])
         _est = _est_text_width_px(_line, base_fs)
         _max_px = 940.0 * width / 1080.0
@@ -28439,12 +28450,12 @@ def make_ass_karaoke(
                     if j == _i else c for j, c in enumerate(_cleans))
                 lines.append(
                     f"Dialogue: 0,{ass_time(_ev_start)},{ass_time(_ev_end)},Karaoke,,0,0,0,,"
-                    + f"{{\\an2\\pos({width//2},{round(1635*height/1920)}){fs_tag}}}"
+                    + f"{{\\an2\\pos({width//2},{_pos_y}){fs_tag}}}"
                     + _txt)
             continue
         lines.append(
             f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Karaoke,,0,0,0,,"
-            + f"{{\\an2\\pos({width//2},{round(1635*height/1920)}){fs_tag}}}"
+            + f"{{\\an2\\pos({width//2},{_pos_y}){fs_tag}}}"
             + "".join(
                 ("" if i == 0 or (_is_cjk_char(parts[i - 1][1][-1:])
                                   and _is_cjk_char(parts[i][1][:1]))
@@ -31271,18 +31282,18 @@ def _burned_caption_band_from_frames(frames: Any) -> tuple[float, float] | None:
         valid = []
         for i in range(n):
             rows = row_density[i]
-            if 0.0015 < frac[i] < 0.09 and \
-                    int((rows > 0.01).sum()) >= 4 and \
+            if 0.0006 < frac[i] < 0.09 and \
+                    int((rows > 0.004).sum()) >= 3 and \
                     float(rows.max(initial=0)) < 0.55:
                 valid.append(i)
-        if len(valid) < max(3, int(round(n * 0.28))):
+        if len(valid) < max(3, int(round(n * 0.18))):
             return None
         changes = []
         for a, b in zip(valid, valid[1:]):
             union = int((text[a] | text[b]).sum())
             if union > 0:
                 changes.append(float((text[a] ^ text[b]).sum()) / union)
-        if not changes or max(changes) < 0.18:
+        if not changes or max(changes) < 0.12:
             return None
         if float(np.median(changes)) < 0.06 and \
                 sum(1 for c in changes if c > 0.2) < max(1, len(changes) // 4):
@@ -31441,24 +31452,22 @@ def _refine_moment_boundaries(start: float, end: float, peak: float,
 def _render_progress_abort(elapsed: float, out_time: float,
                            speed: float, clip_len: float,
                            timeout: float) -> bool:
-    """V166 degrado risoluzione solo se davvero condannato.
+    """V167 degrado solo in emergenza vera.
 
-    V165 abortiva a 35s con proiezione >1.15x timeout: la clip
-    di Jack e' uscita 'stra poco' ma a 540. Ora: niente abort
-    precoce salvo proiezione catastrofica, poi soglie graduali.
+    V166 e' scesa a 360x640 dal vivo: abort/timeout a 720 ->
+    540, poi sticky che degradava ANCORA (540->360). Ora il
+    720 ha tempo vero (timeout 8x clip) e l'abort scatta solo
+    con proiezione catastrofica; pavimento 540, mai 360.
     """
-    if elapsed < 35 or out_time < 2.0 or speed <= 0:
+    if elapsed < 75 or out_time < 2.0 or speed <= 0:
         return False
     remaining = max(0.0, clip_len - out_time)
     projected = elapsed + remaining / max(speed, 0.01)
-    if elapsed < 50:
-        return projected > timeout * 3.0
-    if elapsed < 75:
+    if elapsed < 120:
+        return projected > timeout * 2.5
+    if elapsed < 180:
         return projected > timeout * 1.6
-    if elapsed < 110:
-        return projected > timeout * 1.2
-    return projected > timeout
-
+    return projected > timeout * 1.15
 
 
 def _visual_dead_flags(source, moments: list, rms: list,
@@ -32134,6 +32143,133 @@ def _card_overlay_chain(card_x, card_y, hold_intervals):
         f"enable='{enable}',setsar=1[base]")
 
 
+def _split_panels(width: int, height: int) -> tuple[int, int]:
+    """V167 pannelli: streamer 34% sopra, gameplay 66% sotto."""
+    top_h = int(round(height * 0.34))
+    top_h -= top_h % 2
+    return top_h, height - top_h
+
+
+def _top_facecam_crop(face, overlay, src_aspect, panel_aspect,
+                      duo=False):
+    """Crop facecam per pannello superiore a tutta larghezza.
+
+    Ritorna (crop_w, crop_h, tx, ty) frazioni sorgente, aspect
+    display = panel_aspect. Volto centrato e intero, testa/
+    spalle; dentro l'overlay quando possibile, overflow minimo
+    solo se l'overlay e' troppo basso per contenere il volto.
+    """
+    fx, fy = float(face["x"]), float(face["y"])
+    fw, fh = max(0.01, float(face["w"])), max(0.01, float(face["h"]))
+    fcx, fcy = fx + fw / 2, fy + fh / 2
+    ratio = panel_aspect / src_aspect  # crop_w = crop_h * ratio
+    desired_h = fh * (2.3 if duo else 2.05)
+    desired_h = max(desired_h, 0.20)
+    if duo:
+        desired_h = max(desired_h, fw * 1.30 / ratio)
+    crop_h = min(0.62, desired_h)
+    bounds = None
+    if overlay and float(overlay.get("w") or 0) > 0.03 \
+            and float(overlay.get("h") or 0) > 0.03:
+        ox, oy = float(overlay["x"]), float(overlay["y"])
+        ow, oh = float(overlay["w"]), float(overlay["h"])
+        if ox - 0.04 <= fcx <= ox + ow + 0.04 and \
+                oy - 0.04 <= fcy <= oy + oh + 0.04:
+            bounds = (ox, oy, ow, oh)
+            contained_h = min(oh * 1.04, ow * 1.08 / ratio)
+            crop_h = min(crop_h, contained_h)
+            # Volto non schiacciato: overflow contenuto.
+            crop_h = max(crop_h, min(fh * 1.50, oh * 1.28))
+            crop_h = min(crop_h, 0.72)
+    crop_w = crop_h * ratio
+    if crop_w > 1.0:
+        crop_w = 1.0
+        crop_h = crop_w / ratio
+    if crop_h > 1.0:
+        crop_h = 1.0
+        crop_w = crop_h * ratio
+    tx = fcx - crop_w / 2
+    ty = fcy - crop_h * 0.50
+    if bounds is not None:
+        ox, oy, ow, oh = bounds
+        tx = min(max(tx, ox - crop_w * 0.10),
+                 ox + ow - crop_w * 0.90)
+        ty = min(max(ty, oy - crop_h * 0.12),
+                 oy + oh - crop_h * 0.88)
+    # Volto intero con margine sopra la testa se possibile.
+    tx = min(max(tx, fx + fw - crop_w * 0.97), fx - crop_w * 0.03)
+    ty = min(max(ty, fy + fh - crop_h * 0.96), fy - crop_h * 0.06)
+    tx = min(max(tx, 0.0), max(0.0, 1.0 - crop_w))
+    ty = min(max(ty, 0.0), max(0.0, 1.0 - crop_h))
+    return crop_w, crop_h, tx, ty
+
+
+def _gameplay_crop(src_aspect, panel_aspect, overlay, face,
+                   burned_caption_band=None):
+    """Crop gameplay pannello inferiore.
+
+    Esclude sempre la fascia bassa sorgente (caption bruciate/
+    HUD: ultimi 14%, o sopra la banda rilevata) e l'overlay
+    facecam in orizzontale. Ritorna
+    (game_w, game_h, gx, gy, hard_x0, hard_x1).
+    """
+    bottom_limit = 0.86
+    if burned_caption_band:
+        try:
+            band_y0 = float(burned_caption_band[0])
+            bottom_limit = min(bottom_limit,
+                               max(0.60, band_y0 - 0.015))
+        except (TypeError, ValueError, IndexError):
+            pass
+    game_h = bottom_limit
+    game_w = game_h * panel_aspect / src_aspect
+    if game_w > 1.0:
+        game_w = 1.0
+        game_h = min(bottom_limit, game_w * src_aspect / panel_aspect)
+    gy = min(max(0.5 - game_h / 2, 0.0),
+             max(0.0, bottom_limit - game_h))
+    fx = float(face["x"]); fw = max(0.01, float(face["w"]))
+    fcx = fx + fw / 2
+    hard_x0, hard_x1 = fx - 0.02, fx + fw + 0.02
+    if overlay and float(overlay.get("w") or 0) > 0.03:
+        ox = float(overlay["x"]); ow = float(overlay["w"])
+        hard_x0 = min(hard_x0, ox - 0.01)
+        hard_x1 = max(hard_x1, ox + ow + 0.01)
+    else:
+        half = max(0.16, fw * 0.95)
+        hard_x0 = min(hard_x0, fcx - half)
+        hard_x1 = max(hard_x1, fcx + half)
+        if fcx < 0.28:
+            hard_x0 = 0.0
+        if fcx > 0.72:
+            hard_x1 = 1.0
+    hard_x0 = min(max(hard_x0, 0.0), 1.0)
+    hard_x1 = min(max(hard_x1, 0.0), 1.0)
+    gx_c = min(max(0.5 - game_w / 2, 0.0), max(0.0, 1.0 - game_w))
+    if gx_c + game_w <= hard_x0 or gx_c >= hard_x1:
+        gx = gx_c
+    else:
+        cands = [c for c in (hard_x0 - game_w, hard_x1)
+                 if -1e-9 <= c <= 1.0 - game_w + 1e-9]
+        if cands:
+            gx = min(cands, key=lambda c: abs(c - gx_c))
+        else:
+            # Overlay enorme/centrale: stanza laterale piu' larga,
+            # game_h ricalcolato per non deformare.
+            left_room, right_room = hard_x0, 1.0 - hard_x1
+            if right_room >= left_room:
+                game_w = max(0.18, right_room); gx = hard_x1
+            else:
+                game_w = max(0.18, left_room); gx = 0.0
+            game_h = min(bottom_limit,
+                         game_w * src_aspect / panel_aspect)
+            gy = min(max(0.5 - game_h / 2, 0.0),
+                     max(0.0, bottom_limit - game_h))
+    gx = min(max(gx, 0.0), max(0.0, 1.0 - game_w))
+    return game_w, game_h, gx, gy, hard_x0, hard_x1
+
+
+
 def layout_filter(
     layout: str, subtitle_path: Path | None, facecam: dict[str, Any] | None = None,
     width: int = 1080, height: int = 1920,
@@ -32172,372 +32308,88 @@ def layout_filter(
         # intero su sfondo sfocato (sotto, ramo blur).
         layout = "blur"
     if layout == "split" and facecam:
-        # V52 (clip reale Jack): V51 trovava la facecam ma ritagliava
-        # quasi solo il volto (crop 13,7% della larghezza sorgente):
-        # testa tagliata in alto e upscale ~4x pixelato. Ora il
-        # pannello sopra e' un'inquadratura larga testa/spalle/
-        # ambiente: crop alto circa 2,5 volte il volto (o tutto
-        # l'overlay se noto), volto intorno al 25% della larghezza
-        # pannello e centro volto al 60% dell'altezza, con margine
-        # sopra la testa. Zoom minimo necessario a riempire il
-        # pannello: una facecam sorgente piccola non diventa HD
-        # vero, ma non viene piu' ingrandita oltre il necessario.
+        # V167 LAYOUT DI JACK (riferimento 30/12): streamer a
+        # TUTTA LARGHEZZA sopra (~34%), gameplay a tutta
+        # larghezza sotto (~66%), sottotitoli sulla giunzione.
+        # Niente card piccola in alto a destra (bocciata V166:
+        # streamer piccolo/assente, gameplay fuori centro).
+        # Filtro semplice: 2 crop + 2 scale + vstack.
         src_aspect = (source_w / source_h) if source_w and source_h else 16 / 9
         face = facecam.get("face") or facecam
-        fcx = min(max(float(face["x"]) + float(face["w"]) / 2, 0.0), 1.0)
-        fcy = min(max(float(face["y"]) + float(face["h"]) / 2, 0.0), 1.0)
-        face_w = max(0.02, float(face["w"]))
-        face_h = max(0.02, float(face["h"]))
-        top_aspect = 1.42  # V143 crop testa/spalle stretto: meno stanza, volto grande
         overlay = facecam.get("overlay") or {}
-        has_overlay = bool(overlay.get("w") and overlay.get("h"))
-        crop_h = max(face_h * 2.05, 0.16)
-        if has_overlay:
-            # Overlay intero come base, senza superare di molto la
-            # sua altezza: sotto ci sarebbe gameplay, non ambiente.
-            crop_h = max(crop_h, float(overlay["h"]) * 0.72)
-            crop_h = min(crop_h, float(overlay["h"]) * 0.80)  # V157: sotto chat/Tip gioco
-        crop_h = min(0.36, crop_h)
-        crop_w = crop_h * top_aspect / src_aspect
-        # Audit duo: face e' l'unione dei due volti, il moltiplicatore
-        # da volto singolo (3,4x) allargava il crop nel gameplay.
-        _face_mult = 1.7 if facecam.get("duo") else 2.6  # V157 meno chat laterale
-        if crop_w < face_w * _face_mult:
-            crop_w = min(1.0, face_w * _face_mult)
-            crop_h = min(1.0, crop_w * src_aspect / top_aspect)
-        crop_w = min(0.55, crop_w)  # V55 crop cap
-        crop_h = min(0.55, crop_h)
-        # V89 volto grande (cam ravvicinata, face_h>0,55): il cap
-        # 0,55 tagliava la fronte (fino al 19% del volto). Il crop
-        # si allarga quanto basta a contenere testa/spalle con
-        # margine, stesso aspect pannello; i pixel nativi sono
-        # gia' abbondanti, niente upscale extra. Volto normale:
-        # nessuna variazione.
-        if face_h > crop_h * 0.92 or face_w > crop_w * 0.80:
-            _ratio = top_aspect / src_aspect
-            crop_h = min(0.95, max(crop_h, face_h / 0.85,
-                                   face_w / 0.62 / _ratio))
-            crop_w = min(0.95, crop_h * _ratio)
-            crop_h = min(0.95, crop_w / _ratio)
-        tx = fcx - crop_w / 2
-        ty = fcy - crop_h * 0.60
-        # Margine sopra la testa e mento/spalle dentro il pannello.
-        ty = min(ty, float(face["y"]) - crop_h * 0.16)
-        ty = max(ty, float(face["y"]) + face_h - crop_h * 0.92)
-        if has_overlay:
-            ox, oy = float(overlay["x"]), float(overlay["y"])
-            ow, oh = float(overlay["w"]), float(overlay["h"])
-            # Consenti al massimo ~18% di crop fuori dall'overlay:
-            # l'overlay rilevato puo' essere piu' stretto di quello
-            # vero, ma oltre si entra nel gameplay.
-            tx = min(max(tx, ox - crop_w * 0.18),
-                     ox + ow - crop_w * 0.82)
-            ty = min(max(ty, oy - crop_h * 0.18),
-                     oy + oh - crop_h * 0.82)
-        tx = min(max(tx, 0.0), 1.0 - crop_w)
-        ty = min(max(ty, 0.0), 1.0 - crop_h)
-        if has_overlay and not facecam.get("duo") and \
-                float(overlay["w"]) <= 0.30 and \
-                float(overlay["h"]) <= 0.35 and \
-                0.75 <= float(overlay["w"]) * src_aspect / \
-                max(1e-6, float(overlay["h"])) <= 2.2 and \
-                face_w >= 0.18 * float(overlay["w"]) and \
-                float(overlay["x"]) <= fcx <= \
-                float(overlay["x"]) + float(overlay["w"]) and \
-                float(overlay["y"]) <= fcy <= \
-                float(overlay["y"]) + float(overlay["h"]):
-            # V135 overlay piccolo affidabile: crop stretto
-            # testa/spalle DENTRO l'overlay, non tutta la
-            # stanza. Il rettangolo intero lasciava il volto
-            # minuscolo; qui il volto occupa circa 1/3 della
-            # card e la reazione si legge, senza uscire
-            # dall'overlay (niente gameplay nel pannello).
-            _ow = float(overlay["w"]); _oh = float(overlay["h"])
-            crop_h = min(_oh * 0.80, max(face_h * 1.95, _oh * 0.70))  # V157 niente chat/Tip
-            crop_w = min(_ow * 0.94, crop_h * top_aspect / src_aspect)
-            crop_w = max(crop_w, min(_ow * 0.94, face_w * 2.05))
-            crop_h = min(_oh, max(
-                crop_h, crop_w * src_aspect / top_aspect))
-            tx = min(max(fcx - crop_w / 2, float(overlay["x"])),
-                     float(overlay["x"]) + _ow - crop_w)
-            ty = min(max(fcy - crop_h * 0.56,
-                         float(overlay["y"])),
-                     float(overlay["y"]) + _oh - crop_h)
-            ty = min(ty, max(float(overlay["y"]),
-                             float(face["y"]) - crop_h * 0.13))
-            ty = max(ty, min(float(overlay["y"]) + _oh - crop_h,
-                             float(face["y"]) + face_h
-                             - crop_h * 0.94))
-        if facecam.get("duo") and has_overlay:
-            # V101 audit: il moltiplicatore duo espandeva il crop
-            # oltre l'overlay (striscia di gameplay duplicata nel
-            # pannello streamer). Duo = overlay esatto, card piu'
-            # piccola e nitida sulla sfocatura (qualita'>grandezza).
-            crop_w = min(1.0, float(overlay["w"]))
-            crop_h = min(1.0, float(overlay["h"]))
-            tx = min(max(float(overlay["x"]), 0.0), 1.0 - crop_w)
-            ty = min(max(float(overlay["y"]), 0.0), 1.0 - crop_h)
-        if has_overlay and float(overlay["x"]) <= fcx <= \
-                float(overlay["x"]) + float(overlay["w"]) and \
-                float(overlay["y"]) <= fcy <= \
-                float(overlay["y"]) + float(overlay["h"]):
-            # V149 crop card contenuto nell'overlay (+18% max):
-            # volto largo non sfonda nel gameplay duplicato.
-            crop_w = min(crop_w, float(overlay["w"]) * 1.05)
-            crop_h = min(crop_h, float(overlay["h"]) * 1.05)
-            tx = min(max(tx, float(overlay["x"])
-                         - crop_w * 0.18),
-                     float(overlay["x"]) + float(overlay["w"])
-                     - crop_w * 0.82)
-            ty = min(max(ty, float(overlay["y"])
-                         - crop_h * 0.18),
-                     float(overlay["y"]) + float(overlay["h"])
-                     - crop_h * 0.82)
-            tx = min(max(tx, 0.0), 1.0 - crop_w)
-            ty = min(max(ty, 0.0), 1.0 - crop_h)
-        # V166 crop stretto e contenuto: niente striscia di
-        # gameplay/chat ai lati della card (clip V165), volto
-        # intero con margini, dentro l'overlay se noto.
-        _tight = _tight_facecam_crop(
-            face,
-            (float(overlay["x"]), float(overlay["y"]),
-             float(overlay["w"]), float(overlay["h"]))
-            if has_overlay else None,
-            src_aspect, duo=bool(facecam.get("duo")))
-        if _tight is not None:
-            crop_w, crop_h, tx, ty = _tight
-        # V135 (clip reale Jack): il cap 1,55x produceva un
-        # francobollo circa 178px in una fascia vuota. Card
-        # professionale adattiva: circa 67-80% larghezza,
-        # pannello 29-34%, upscale documentato dalla
-        # geometria e compensato da denoise/sharpen sotto.
+        top_h, bot_h = _split_panels(width, height)
+        crop_w, crop_h, tx, ty = _top_facecam_crop(
+            face, overlay, src_aspect, width / top_h,
+            duo=bool(facecam.get("duo")))
+        game_w, game_h, gx, gy, _hard_x0, _hard_x1 = \
+            _gameplay_crop(src_aspect, width / bot_h, overlay,
+                           face, burned_caption_band)
+        _gx_expr = f"{gx:.4f}"
+        if game_track:
+            _keys = _smooth_game_track(game_track, game_w, gx,
+                                       _hard_x0, _hard_x1)
+            if _keys:
+                _gx_expr = _track_expr(_keys, gx)
         _sar = source_sar if source_sar and math.isfinite(
             source_sar) and 0.2 < source_sar < 5 else 1.0
         native_w = max(1.0, (source_w or 1920) / _sar * crop_w)
         native_h = max(1.0, (source_h or 1080) * crop_h)
-        _display_native_w = native_w * _sar
-        # V143: streamer overlay grande in alto a destra
-        # (qualita' pulita V138), gameplay a tutto schermo.
-        card_w, card_h, _card_upscale = \
-            _streamer_overlay_geometry(
-                native_w, native_h, _display_native_w,
-                width, height, duo=bool(facecam.get("duo")))
-        top_band_h = 0
-        bot_h = height
-        # Gameplay sotto: escludi facecam/overlay con margine ampio.
-        # V51 partiva subito dopo il volto rilevato (x=0,18 nella
-        # clip Jack) mentre l'overlay vero arrivava a x=0,255:
-        # restava una striscia di overlay/minimappa a sinistra.
-        # L'overlay rilevato puo' sottostimare quello vero, quindi
-        # il margine interno e' generoso.
-        bot_aspect = width / bot_h
-        game_w = min(1.0, bot_aspect / src_aspect)  # altezza piena
-        game_h = 1.0
-        if src_aspect > 1.2:
-            # V143 gameplay a tutto schermo: crop verticale
-            # vero (9:16), niente allargamento che includa
-            # chat/HUD o l'overlay facecam originale.
-            game_h = min(1.0, game_w * src_aspect / bot_aspect)
-        if game_w >= 0.98:  # sorgente già verticale: usa altezza parziale
-            game_w = 1.0
-            game_h = min(1.0, src_aspect / bot_aspect)
-        face_x0 = max(0.0, float(face["x"]) - 0.03)
-        face_x1 = min(1.0, float(face["x"]) + face_w + 0.03)
-        if has_overlay:
-            ox, ow = float(overlay["x"]), float(overlay["w"])
-            margin = max(0.04, ow * 0.18)
-            if ox + ow / 2 < 0.5:
-                face_x0 = min(face_x0, max(0.0, ox - 0.02))
-                face_x1 = max(face_x1, min(1.0, ox + ow + margin))
-            else:
-                face_x0 = min(face_x0, max(0.0, ox - margin))
-                face_x1 = max(face_x1, min(1.0, ox + ow + 0.02))
-        else:
-            # V73 facecam senza overlay noto (angolo, alto/basso
-            # o lato-centro): l'overlay vero si estende ben
-            # oltre il volto rilevato. Esclusione stimata
-            # +-max(0,17, face_w*0,95): prima alto-centro il
-            # crop gameplay includeva una striscia di overlay
-            # duplicata sotto lo streamer.
-            _est_half = max(0.17, face_w * 0.95)
-            face_x0 = min(face_x0, fcx - _est_half)
-            face_x1 = max(face_x1, fcx + _est_half)
-            if fcx < 0.28:
-                face_x0 = 0.0
-            if fcx > 0.72:
-                face_x1 = 1.0
-        face_x0 = min(max(face_x0, 0.0), 1.0)
-        face_x1 = min(max(face_x1, 0.0), 1.0)
-        left_room = face_x0
-        right_room = 1.0 - face_x1
-        _force_blur = False
-        # V153 gameplay CENTRATO: prima gx ancorato a filo
-        # esclusione facecam (centro sorgente a 34% o 66%
-        # output, fuori asse segnalato da Jack). Ora centro
-        # vero se il crop non tocca overlay/volto (vincolo
-        # duro = overlay+0,01, margine consumato solo quanto
-        # serve); altrimenti lato piu' vicino al centro.
-        if has_overlay:
-            _hard_x0 = min(float(face["x"]),
-                           float(overlay["x"]) - 0.01)
-            _hard_x1 = max(float(face["x"]) + face_w,
-                           float(overlay["x"])
-                           + float(overlay["w"]) + 0.01)
-        else:
-            _hard_x0, _hard_x1 = face_x0, face_x1
-        _gx_c = min(max(0.5 - game_w / 2, 0.0), 1.0 - game_w)
-        _gx_cands = [c for c in (_hard_x0 - game_w, _hard_x1)
-                     if -1e-9 <= c <= 1.0 - game_w + 1e-9]
-        if _gx_c + game_w <= _hard_x0 or _gx_c >= _hard_x1:
-            gx = _gx_c
-        elif _gx_cands:
-            gx = min(_gx_cands,
-                     key=lambda c: abs(c - _gx_c))
-            gx = min(max(gx, 0.0), 1.0 - game_w)
-        elif right_room >= left_room and right_room > 0.28:
-            game_w = right_room
-            gx = face_x1
-        elif left_room > 0.28:
-            game_w = left_room
-            gx = 0.0
-        else:
-            # V72 facecam grande alto-centro: prima gx forzato a
-            # un lato col game_w pieno intersecava volto/overlay
-            # (streamer duplicato anche sotto). Ora crop gameplay
-            # solo nella stanza laterale piu' larga; stanza
-            # <0,22 = niente split onesto, blur intero.
-            _room = max(left_room, right_room)
-            if _room < 0.22:
-                _force_blur = True
-                gx = 0.0
-            elif right_room >= left_room:
-                game_w = right_room
-                gx = face_x1
-            else:
-                game_w = left_room
-                gx = 0.0
-        # V95 audit: stanza laterale piu' stretta di game_w (overlay
-        # centrale): senza ricalcolare game_h il crop gameplay
-        # aveva aspect 0,714 contro pannello 0,865 e scale+crop
-        # tagliava un altro ~17% verticale (HUD/sopra-sotto persi).
-        # V96 audit: ricalcolo per OGNI aspect, non solo >1,2: su
-        # sorgente quadrata/6:5 con overlay centrale la stanza
-        # stretta (game_w 0,32, game_h fermo a 1,0) dava crop
-        # aspect 0,32 contro pannello 0,865 e scale+crop tagliava
-        # il 63% verticale del gameplay. Senza stanza stretta il
-        # ricalcolo e' identita' (game_w=bot/src -> game_h=1).
-        game_h = min(1.0, game_w * src_aspect / bot_aspect)
-        gx = min(max(gx, 0.0), 1.0 - game_w)
-        # Audit V99 overlay largo (0,45): gx dopo overlay+margine
-        # (0,531) tagliava fuori il centro schermo (0,5, dove sta
-        # il personaggio). Se l'overlay non copre il centro, il
-        # crop gameplay si sposta quel tanto che basta a includerlo
-        # (al massimo ~0,04 di striscia overlay, meglio del centro
-        # perso). Overlay che copre il centro: nessuna forzatura,
-        # li' il centro e' lo streamer, non il gameplay.
-        if has_overlay and not _force_blur and game_w >= 0.28:
-            _ox = float(overlay["x"])
-            _ow = float(overlay["w"])
-            # V112 striscia overlay ammessa, volto mai: il limite
-            # e' ancorato al bordo del volto grezzo, non solo
-            # all'overlay (volto vicino al bordo = fetta di
-            # streamer duplicata nel pannello gameplay).
-            _raw_fx0 = float(face["x"])
-            _raw_fx1 = float(face["x"]) + face_w
-            if _ox + _ow < 0.5 and gx > 0.5 - 0.30 * game_w:
-                gx = max(min(gx, 0.5 - 0.30 * game_w),
-                         _ox + _ow - 0.04, _raw_fx1, 0.0)
-            elif _ox > 0.5 and gx + game_w < 0.5 + 0.30 * game_w:
-                gx = min(max(gx, 0.5 - 0.70 * game_w),
-                         _ox + 0.04 - game_w,
-                         _raw_fx0 - game_w)
-                gx = min(max(gx, 0.0), 1.0 - game_w)
-        gy = min(max(0.5 - game_h / 2, 0.0), 1.0 - game_h)
-        # Qualita' pannello streamer: denoise leggero sul crop
-        # nativo (economico, toglie blocchi di compressione prima
-        # dell'ingrandimento), upscale lanczos, sharpen leggero
-        # dopo. Solo pannello sopra: il gameplay resta nitido e
-        # il costo su Cloady gratuito resta contenuto.
-        if _force_blur:
-            base = (
-                f"[0:v:{video_index}]split=2[bg][fg];"
-                f"[bg]crop=w='min(iw,ih*{width}/{height})':h='min(ih,iw*{height}/{width})',scale={width//4}:{height//4}{sc},boxblur=18:6,scale={width}:{height}{sc}[bgb];"
-                f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2{sc}[fgs];"
-                "[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1[base]"
-            )
-        else:
-          _margin = max(24, round(width * 0.033))
-          _card_x = max(0, width - card_w - _margin)
-          _card_y = max(24, round(height * 0.025))
-          _radius = max(14, round(min(card_w, card_h) * 0.075))
-          # Maschera angoli arrotondati generata su un solo
-          # frame e loopata: costo quasi zero nel render.
-          _mask_expr = (
-              "if(lt(X,{r})*lt(Y,{r}),"
-              "if(lte(hypot({r}-X,{r}-Y),{r}),255,0),"
-              "if(gt(X,W-{r})*lt(Y,{r}),"
-              "if(lte(hypot(X-(W-{r}),{r}-Y),{r}),255,0),"
-              "if(lt(X,{r})*gt(Y,H-{r}),"
-              "if(lte(hypot({r}-X,Y-(H-{r})),{r}),255,0),"
-              "if(gt(X,W-{r})*gt(Y,H-{r}),"
-              "if(lte(hypot(X-(W-{r}),Y-(H-{r})),{r}),255,0),255))))"
-          ).format(r=_radius)
-          _gx_expr = f"{gx:.4f}"
-          if game_track:
-              _keys = _smooth_game_track(game_track, game_w, gx,
-                                         _hard_x0, _hard_x1)
-              if _keys:
-                  _gx_expr = _track_expr(_keys, gx)
-          if fast_scale:
-                # V163 card semplice sorgente bassa: bordo +
-                # un overlay. Via split=3, maschera geq/loop,
-                # alphamerge, ombra boxblur e secondo overlay
-                # RGBA a tutto frame: streamer stessa grandezza
-                # relativa, angoli squadrati invece di tondi.
-                base = (
-                f"[0:v:{video_index}]split=2[top][bottom];"
-                f"[bottom]crop=w=iw*{game_w:.4f}:h=ih*{game_h:.4f}:x='iw*({_gx_expr})':y=ih*{gy:.4f},"
-                f"scale={width}:{height}:force_original_aspect_ratio=increase{sc},crop={width}:{height}[gamev];"
-                f"[top]crop=w=iw*{crop_w:.4f}:h=ih*{crop_h:.4f}:x=iw*{tx:.4f}:y=ih*{ty:.4f}[topcrop];" +
-                _webcam_enhance_chain(
-                    "topcrop", native_w, native_h, card_w, card_h,
-                    fast=True)
-                + ",pad=iw+6:ih+6:3:3:color=0x141414[cardv];"
-                + _card_overlay_chain(_card_x, _card_y,
-                                      face_hold_intervals).replace(
-                                          "[withshadow]", "[gamev]", 1)
-                )
-          else:
-              base = (
-                f"[0:v:{video_index}]split=2[top][bottom];"
-                f"[bottom]crop=w=iw*{game_w:.4f}:h=ih*{game_h:.4f}:x='iw*({_gx_expr})':y=ih*{gy:.4f},"
-                f"scale={width}:{height}:force_original_aspect_ratio=increase{sc},crop={width}:{height}[gamev];"
-                f"[top]crop=w=iw*{crop_w:.4f}:h=ih*{crop_h:.4f}:x=iw*{tx:.4f}:y=ih*{ty:.4f}[topcrop];" +
-                _webcam_enhance_chain(
-                    "topcrop", native_w, native_h, card_w, card_h)
-                + ",pad=iw+6:ih+6:3:3:color=0x141414,format=rgba,"
-                  "split=3[cardmain][cardmasksrc][cardshadowsrc];"
-                # V143: trim PRIMA di geq, altrimenti la maschera
-                # viene ricalcolata a ogni frame (render lentissimo).
-                "[cardmasksrc]format=gray,trim=end_frame=1,"
-                f"geq=lum='{_mask_expr}',"
-                "loop=loop=-1:size=1,setpts=N/FRAME_RATE/TB[cardmask];"
-                "[cardmain][cardmask]alphamerge[cardv];"
-                "[cardshadowsrc]format=rgba,trim=end_frame=1,"
-                "colorchannelmixer=rr=0:gg=0:bb=0:aa=0.45,"
-                "boxblur=14:3,loop=loop=-1:size=1,"
-                "setpts=N/FRAME_RATE/TB[cardshadow];"
-                f"[gamev][cardshadow]overlay={_card_x + 7}:{_card_y + 10}[withshadow];"
-                + _card_overlay_chain(_card_x, _card_y, face_hold_intervals)
-              )
-        # V135 scena mista: tratti facecam piena commutati
-        # sopra lo split normale con una sola card grande.
-        # Fuori dagli intervalli torna streamer sopra e
-        # gameplay sotto scelto dall'utente.
+        # Streamer: scale semplice lanczos/bicubic + micro-unsharp.
+        # Niente maschere/ombre/CAS: meno CPU, niente sgranatura
+        # aggiunta; cam gia' grande/nitida resta pulita.
+        _top_scale = (":flags=bicubic" if fast_scale
+                      else ":flags=lanczos+accurate_rnd")
+        _top_chain = (f"scale={width}:{top_h}"
+                      ":force_original_aspect_ratio=increase"
+                      f"{_top_scale},crop={width}:{top_h}"
+                      ",unsharp=3:3:0.18:3:3:0.0")
+        base = (
+            f"[0:v:{video_index}]split=2[top][bottom];"
+            f"[bottom]crop=w=iw*{game_w:.4f}:h=ih*{game_h:.4f}"
+            f":x='iw*({_gx_expr})':y=ih*{gy:.4f},"
+            f"scale={width}:{bot_h}"
+            f":force_original_aspect_ratio=increase{sc},"
+            f"crop={width}:{bot_h}[gamev];"
+            f"[top]crop=w=iw*{crop_w:.4f}:h=ih*{crop_h:.4f}"
+            f":x=iw*{tx:.4f}:y=ih*{ty:.4f},{_top_chain}[topv];"
+            "[topv][gamev]vstack=inputs=2,setsar=1[base]"
+        )
+        # Streamer mai assente: negli intervalli senza overlay
+        # sorgente, pannello sopra = ultimo frame buono fermo.
+        _hold_ivs = []
+        for _iv in face_hold_intervals or []:
+            try:
+                _a, _b = float(_iv[0]), float(_iv[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if math.isfinite(_a) and math.isfinite(_b) \
+                    and 0 <= _a < _b <= 3600:
+                _hold_ivs.append((_a, _b))
+        if _hold_ivs:
+            _hold_t = max(0.0, _hold_ivs[0][0] - 0.6) \
+                if _hold_ivs[0][0] >= 0.7 \
+                else min(_hold_ivs[0][1] + 0.3,
+                         _hold_ivs[0][1] + 1.0)
+            _enable = "+".join(
+                f"between(t\\,{_a:.3f}\\,{_b:.3f})"
+                for _a, _b in _hold_ivs[:12])
+            base = base.replace(
+                "[topv][gamev]vstack=inputs=2,setsar=1[base]",
+                "[topv]split=2[toplive][topholdsrc];"
+                f"[topholdsrc]trim=start={_hold_t:.3f}"
+                f":end={_hold_t + 0.05:.3f},"
+                "setpts=PTS-STARTPTS,loop=loop=-1:size=1,"
+                "setpts=N/FRAME_RATE/TB[tophold];"
+                "[toplive][tophold]overlay=0:0:"
+                f"enable='{_enable}'[topfinal];"
+                "[topfinal][gamev]vstack=inputs=2,setsar=1[base]",
+                1)
+        # Scena facecam piena: streamer verticale a tutto
+        # schermo in quegli intervalli (niente doppio streamer).
         _fc_intervals = []
         _fc_face = (facecam.get("fullcam_face")
                     if isinstance(facecam, dict) else None)
-        if not _force_blur and isinstance(_fc_face, dict):
+        if isinstance(_fc_face, dict):
             try:
                 _ffx = float(_fc_face["x"]); _ffy = float(_fc_face["y"])
                 _ffw = float(_fc_face["w"]); _ffh = float(_fc_face["h"])
@@ -32550,9 +32402,6 @@ def layout_filter(
                     OverflowError):
                 _fc_intervals = []
         if _fc_intervals:
-            # V143 fullcam: streamer a tutto schermo verticale,
-            # crop centrato sul volto, niente overlay duplicato.
-            # La sorgente fullcam ha pixel veri abbondanti.
             _fc_cx = min(max(_ffx + _ffw / 2, 0.0), 1.0)
             _out_aspect = width / max(1, height)
             _fc_crop_w = min(1.0, _out_aspect / src_aspect)
@@ -32647,7 +32496,7 @@ def layout_filter(
     sharp = "null"
     if subtitle_path:
         escaped = _escape_subtitle_path(subtitle_path)
-        if burned_caption_band:
+        if burned_caption_band and layout != "split":
             # V166 caption gia' bruciate nel sorgente: la fascia
             # bassa viene sfocata/scurita dietro i sottotitoli
             # ClipForge. Mai doppia riga confusa (clip V165).
@@ -33285,31 +33134,39 @@ _RENDER_DEGRADE = {"out_h": 0, "until": 0.0}
 _RENDER_DEGRADE_LOCK = threading.Lock()
 
 
-def _degrade_profile(out_h: int, clip_len: float) -> dict | None:
-    """Profilo leggero per altezza target, o None se gia' minimo."""
+def _profile_for_height(out_h: int, clip_len: float) -> dict | None:
+    """Profilo esatto per altezza. V167 pavimento 540: mai 360."""
+    if out_h >= 1920:
+        return {"out": (1080, 1920), "fps": 30, "crf": "18",
+                "maxrate": "12M", "bufsize": "24M",
+                "audio_br": "128k",
+                "timeout": int(max(180, min(420, clip_len * 8)))}
     if out_h >= 1280:
-        return {"out": (720, 1280), "fps": 24, "crf": "20",
-                "maxrate": "4M", "bufsize": "8M", "audio_br": "96k",
-                "timeout": int(max(100, min(220, clip_len * 4.5)))}
+        return {"out": (720, 1280), "fps": 30, "crf": "20",
+                "maxrate": "6M", "bufsize": "12M",
+                "audio_br": "128k",
+                "timeout": int(max(180, min(420, clip_len * 8)))}
     if out_h >= 960:
         return {"out": (540, 960), "fps": 24, "crf": "20",
-                "maxrate": "4M", "bufsize": "8M", "audio_br": "96k",
-                "timeout": int(max(100, min(220, clip_len * 4.5)))}
-    if out_h >= 640:
-        return {"out": (360, 640), "fps": 20, "crf": "21",
-                "maxrate": "2.5M", "bufsize": "5M", "audio_br": "64k",
-                "timeout": int(max(140, min(300, clip_len * 6)))}
+                "maxrate": "4M", "bufsize": "8M",
+                "audio_br": "96k",
+                "timeout": int(max(180, min(420, clip_len * 8)))}
     return None
 
 
+def _degrade_profile(out_h: int, clip_len: float) -> dict | None:
+    """Compat: profilo per altezza esatta (V167, niente cascata)."""
+    return _profile_for_height(out_h, clip_len)
+
+
 def _degrade_next(out_h: int, clip_len: float) -> dict | None:
-    """Profilo successivo sotto l'altezza corrente."""
+    """Un solo gradino sotto, pavimento 540 (mai 360)."""
+    if out_h > 1920:
+        return _profile_for_height(1920, clip_len)
     if out_h > 1280:
-        return _degrade_profile(1280, clip_len)
+        return _profile_for_height(1280, clip_len)
     if out_h > 960:
-        return _degrade_profile(960, clip_len)
-    if out_h > 640:
-        return _degrade_profile(640, clip_len)
+        return _profile_for_height(960, clip_len)
     return None
 
 
@@ -33441,7 +33298,7 @@ def render_clip(
             _sticky_until = float(_RENDER_DEGRADE.get("until") or 0)
         if _sticky_h and _sticky_h < out_h \
                 and time.time() < _sticky_until:
-            _prof = _degrade_profile(_sticky_h, _m_end - _m_start)
+            _prof = _profile_for_height(_sticky_h, _m_end - _m_start)  # V167 esatto, niente cascata
             if _prof:
                 print(f"[render] host lento noto: parto da "
                       f"{_prof['out'][0]}x{_prof['out'][1]}",
@@ -33466,7 +33323,8 @@ def render_clip(
     try:
         has_subs = make_ass_karaoke(
             subtitle_words, moment["start"], moment["end"],
-            ass_path, out_w, out_h)
+            ass_path, out_w, out_h,
+            junction=(effective_layout == "split"))
     except Exception:
         ass_path.unlink(missing_ok=True)
         raise
@@ -33839,9 +33697,8 @@ def render_clip(
         return _filter_cache[_key]
 
     _filter = _filter_for(has_subs, _has_hdr, _abs_start, _seek_gap)
-    # V143 force-blur dentro layout_filter: niente overlay
-    # streamer [cardv] = layout effettivo blur, non split.
-    if effective_layout == "split" and "[cardv]" not in _filter:
+    # V167 niente vstack = layout effettivo blur, non split.
+    if effective_layout == "split" and "vstack" not in _filter:
         effective_layout = "blur"
     command = [
         "ffmpeg",
@@ -34015,8 +33872,7 @@ def render_clip(
             # aspettare. L'abort da progresso sotto taglia prima
             # ancora se la proiezione e' gia' condannata.
             # V166 5x clip (120..240s): piu' chance al 720 vero.
-            _tout = min(_tout, int(max(120, min(240,
-                                                _clip_len * 5))))
+            _tout = int(max(180, min(420, _clip_len * 8)))  # V167 tempo vero al 720
         if _timeout_cap:
             _tout = min(_tout, int(_timeout_cap))
         if deadline is not None:
@@ -34251,7 +34107,7 @@ def render_clip(
         # V165 timeout a questo profilo: stessa clip piu' leggera.
         # Mai su disco pieno (rc124 non e' ENOSPC) e mai oltre la
         # deadline del job: restano almeno 45s veri.
-        _prof = _degrade_next(out_h, _clip_len)
+        _prof = _degrade_next(out_h, _clip_len) if _ladder == 0 else None
         if _prof and (deadline is None
                       or time.time() < deadline - 45):
             with _RENDER_DEGRADE_LOCK:
