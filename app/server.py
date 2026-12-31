@@ -399,7 +399,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "clipforge-2.1-veloce"
+VERSION = "clipforge-2.1.1-pagamenti"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -7104,6 +7104,10 @@ def _paddle_best_subscription(subs: list[dict[str, Any]],
             pass
         elif status in {"past_due", "paused"} and end > now:
             pass
+        elif status == "canceled" and end > now and isinstance(
+                sub.get("scheduled_change"), dict) and sub[
+                "scheduled_change"].get("action") == "cancel":
+            pass
         else:
             continue
         rank = (_PLAN_RANK_A[plan], end)
@@ -7197,6 +7201,18 @@ def reconcile_paddle_plan(identity: str, force: bool = False,
                     "source": "paddle_no_active_sub"}
         plan, interval = _paddle_items_info(best)
         end = _paddle_period_end(best)
+        _best_sub_id = str(best.get("id") or "")
+        _freeze_until = max(
+            _safe_float(acct.get("paddle_freeze_until")),
+            _safe_float(acct.get("stripe_freeze_until")))
+        if _is_suspended(acct, now) and _freeze_until > now and (
+                not _best_sub_id or _best_sub_id == str(
+                    acct.get("paddle_subscription_id") or "")):
+            acct["paddle_reconciled_at"] = int(now)
+            _save_accounts(data, strict=True)
+            return {"ok": True, "changed": False,
+                    "plan": str(acct.get("plan") or "free"),
+                    "source": "paddle_suspended_freeze"}
         if not end or end <= now:
             end = now + (366 if interval == "year" else 32) * 86400
         sub_id = str(best.get("id") or "")
