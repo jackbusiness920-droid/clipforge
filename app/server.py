@@ -399,7 +399,7 @@ _FF_FORMATS = "mov,matroska,mpegts,avi,asf,flv,mpeg,ogg,wav"
 # Trascriviamo SOLO i segmenti delle clip scelte (non tutto il video):
 # su Cloady 0.5 vCPU stimati ~30-60s per clip da 30s. Se la
 # trascrizione fallisce, la clip esce comunque senza karaoke.
-VERSION = "clipforge-2.1.1-pagamenti"
+VERSION = "clipforge-2.1.3-prezzi-chiari"
 _PROCESS_STARTED_AT = time.time()
 _BOOT_ID = uuid.uuid4().hex  # V70 claim di questo processo
 WHISPER_ENABLED = os.getenv("WHISPER_ENABLED", "1") != "0"
@@ -2672,10 +2672,11 @@ def _freeze_allowance_zero(acct: dict[str, Any]) -> None:
 SUSPENDED_STATUSES = {"refunded", "disputed", "dispute_lost"}
 PAID_ACTIVE_STATUSES = {"active", "trialing", "past_due",
                         "action_required"}
-# Scadenze plausibili: piani mensili e annuali (V151), mai oltre
-# ~13 mesi. Un timestamp in millisecondi o un futuro assurdo NON
-# e' una scadenza valida (V57 fail-closed): scaduto/assente.
-_MAX_EXPIRY_AHEAD = 400 * 86400
+# Scadenze plausibili: piani mensili/annuali (V151) e gift
+# esteso (2.1.2, tetto 3 anni: 365+365 non deve tornare Free).
+# Un timestamp in millisecondi o un futuro assurdo NON e' una
+# scadenza valida (V57 fail-closed): scaduto/assente.
+_MAX_EXPIRY_AHEAD = 1095 * 86400
 
 
 def _plausible_expiry(value: Any, now: float | None = None) -> float:
@@ -6846,6 +6847,11 @@ def _gift_active(acct: dict[str, Any],
                 and _safe_float(acct.get("gift_until")) > now)
 
 
+# 2.1.2 tetto gift ragionevole: 3 anni da ora. Oltre non si
+# cancella piu' il gift (365+365 tornava Free): si cappava.
+_GIFT_MAX_DAYS = 1095
+
+
 def _gift_apply_normalize(acct: dict[str, Any], now: float) -> str:
     """Sanifica gift dentro _normalize_account; ritorna il piano
     effettivo da usare come variabile locale `plan`.
@@ -6858,14 +6864,16 @@ def _gift_apply_normalize(acct: dict[str, Any], now: float) -> str:
     Sospeso (refund/dispute): il gift non riaccende nulla."""
     gift_plan = acct.get("gift_plan")
     gift_until = _safe_float(acct.get("gift_until"))
-    if gift_plan not in {"creator", "pro"} or not gift_until \
-            or gift_until > now + 400 * 86400:
+    if gift_plan not in {"creator", "pro"} or not gift_until:
         acct.pop("gift_plan", None)
         acct.pop("gift_until", None)
         if acct.get("stripe_entitlement_kind") == "gift":
             acct.pop("stripe_entitlement_until", None)
             acct.pop("stripe_entitlement_kind", None)
         return str(acct.get("plan") or "free")
+    # Cap, mai cancellazione: un gift lungo resta valido fino
+    # al tetto di 3 anni da ora (estensioni 365+365 incluse).
+    gift_until = min(gift_until, now + _GIFT_MAX_DAYS * 86400)
     acct["gift_until"] = int(gift_until)
     if gift_until <= now:
         acct.pop("gift_plan", None)
@@ -6916,6 +6924,9 @@ def _apply_gift_to_account(acct: dict[str, Any], plan: str,
     # dalla scadenza attuale, quote non azzerate di nuovo.
     if _gift_active(acct, now) and acct.get("gift_plan") == plan:
         until = _safe_float(acct.get("gift_until")) + int(days) * 86400
+    # Somma corretta fino al tetto di 3 anni da ora: oltre si
+    # cappava, il gift non viene mai cancellato per lunghezza.
+    until = min(until, now + _GIFT_MAX_DAYS * 86400)
     acct["gift_plan"] = plan
     acct["gift_until"] = int(until)
     acct["gift_granted_at"] = int(now)
@@ -18592,10 +18603,15 @@ def legal_page(kind: str, base: str = "") -> str:
 <h2>Chi fornisce il servizio</h2>
 <p>{_legal_contact_line()}</p>
 <h2>Cos'è ClipForge</h2>
-<p>ClipForge è uno strumento online: carichi un file video che possiedi già,
-il sito individua i momenti forti e crea clip verticali con sottotitoli
-parola per parola. ClipForge non scarica video da YouTube o da altre
-piattaforme e non concede alcun diritto sui contenuti di terzi.</p>
+<p>ClipForge è uno strumento online: carichi un file video oppure
+importi un video da un link (file diretto, VOD/clip Twitch o Kick
+pubblici; i link YouTube sono solo un tentativo senza garanzia, perché
+la piattaforma può bloccare l'accesso). Il sito individua i momenti
+forti e crea clip verticali con sottotitoli parola per parola.
+ClipForge non concede alcun diritto sui contenuti di terzi e non rende
+lecita la pubblicazione di materiale altrui: taglio, layout e
+sottotitoli non proteggono da reclami, claim o strike dei titolari
+dei diritti o delle piattaforme.</p>
 <h2>Account</h2>
 <p>Per creare clip serve l'accesso con Google. Crediti, piano, progetti e
 canale YouTube collegato sono legati al tuo account. Sei responsabile della
@@ -18616,9 +18632,11 @@ mese corrente possono restare conteggiati. Un registro minimo di
 sicurezza resta per un periodo limitato, come spiegato nella
 <a href="/privacy">Privacy</a>.</p>
 <h2>Video caricati e diritti: responsabilità tua</h2>
-<p>ClipForge è uno strumento. Caricando un video dichiari di avere il
-diritto di caricarlo e modificarlo, oppure il permesso di chi detiene i
-diritti, oppure un altro uso consentito dalla legge. Taglio, layout e
+<p>ClipForge è uno strumento. Caricando un video o importandolo da
+un link dichiari di avere il diritto di farlo e di modificarlo,
+oppure il permesso di chi detiene i diritti, oppure un altro uso
+consentito dalla legge, e di rispettare le regole della piattaforma
+di origine. Taglio, layout e
 sottotitoli non rendono automaticamente lecita la pubblicazione di materiale
 altrui. Sei tu responsabile delle clip che pubblichi, anche quando usi la
 pubblicazione automatica su YouTube, e devi rispettare le regole di YouTube
@@ -18631,21 +18649,28 @@ segnalazioni scrivi {email}.</p>
 <li>Quote separate: <b>minuti</b> elaborati (durata arrotondata per
 eccesso, minimo 3 minuti per video), <b>video</b> elaborati e
 <b>clip esportabili</b> (download, ZIP o pubblicazione YouTube).
-L'anteprima delle clip trovate non consuma clip esportabili.
+L'anteprima ridotta (360×640, con scritta ANTEPRIMA) non consuma
+clip esportabili ed è disponibile fino a 20 clip per video nel Free
+e 30 in Creator/Pro; l'export è senza watermark.
 Ri-scaricare una clip gia' esportata non conta di nuovo; lo ZIP conta
 solo le clip nuove. Errori del server non consumano quote.</li>
 <li><b>Free</b> €0: 60 minuti, 10 video e 10 clip esportabili al mese,
-qualita' 720p, niente watermark, progetti 7 giorni. ZIP,
+qualita' fino a 720p se sorgente e server lo consentono (in
+emergenza 540p), export senza watermark, progetti 7 giorni. ZIP,
 collegamento YouTube, titoli AI, descrizioni AI, multi-canale e
 storico pubblicazioni non inclusi.</li>
 <li><b>Creator</b> €12 al mese o €99 all'anno IVA inclusa: 300 minuti,
-30 video e 45 clip esportabili al mese, fino a 1080p se sorgente e server lo consentono, ZIP,
+30 video e 45 clip esportabili al mese, fino a 1080p se sorgente e
+server lo consentono (su server lento 720p, in emergenza 540p),
+export senza watermark, ZIP,
 priorita', progetti 30 giorni, collegamento di 1 canale YouTube,
 pubblicazione manuale immediata, 3 proposte titolo AI per clip ed
 esiti delle pubblicazioni immediate (lo storico completo è incluso solo in Pro). Programmazione automatica,
 descrizioni/hashtag/keyword AI e multi-canale non inclusi.</li>
 <li><b>Pro</b> €24 al mese o €199 all'anno IVA inclusa: 900 minuti,
-60 video e 120 clip esportabili al mese, fino a 1080p se sorgente e server lo consentono, ZIP,
+60 video e 120 clip esportabili al mese, fino a 1080p se sorgente e
+server lo consentono (su server lento 720p, in emergenza 540p),
+export senza watermark, ZIP,
 priorita' massima, progetti 90 giorni, pubblicazione YouTube
 immediata e programmazione automatica data e ora, fino a 5 canali
 YouTube collegati, 3 proposte titolo AI per clip,
@@ -18750,7 +18775,8 @@ canale scelto.</li>
 eventuale errore e identificativo YouTube delle pubblicazioni,
 conservato finche' esiste l'account, con un massimo di 500 voci per
 account (le piu' vecchie concluse vengono rimosse).</li>
-<li><b>Progetti:</b> video caricati, clip create, titoli (incluse le
+<li><b>Progetti:</b> video caricati o importati da link (incluso
+l'URL sorgente, conservato col progetto), clip create, titoli (incluse le
 proposte generate localmente dalla trascrizione, senza invio a API
 esterne), descrizioni, keyword e impostazioni di pubblicazione, per
 erogare il servizio.</li>
@@ -19612,6 +19638,14 @@ INDEX_HTML = (
     ".plan .tag{background:#7a5f24;color:#fff;border-radius:99px}\n"
     ".price{color:#211c14}\n"
     ".price small{color:#5f5138}\n"
+    ".price{display:flex;flex-direction:column;align-items:flex-start;gap:2px;letter-spacing:0!important;line-height:1.05}\n"
+    ".price .amount{font-size:54px;font-weight:900;letter-spacing:-1.5px;color:#211c14;line-height:1}\n"
+    ".plan.pro .price .amount{font-size:58px}\n"
+    ".price .period{display:block;font-size:16px;font-weight:750;letter-spacing:0;color:#3f3524;line-height:1.35;white-space:normal}\n"
+    ".price .saving{display:block;font-size:14px;font-weight:700;letter-spacing:0;color:#7a5f24;line-height:1.35}\n"
+    ".plan-desc{font-size:16px;line-height:1.45;color:#4d4230;margin:8px 0 2px;min-height:46px}\n"
+    ".plan-clarity{background:#fffdf8;border:1px solid #d8c9a8;border-radius:12px;padding:13px 14px;margin:16px 0 4px;color:#211c14;font-size:14.5px;line-height:1.5}\n"
+    ".plan-clarity b{color:#211c14}\n"
     ".plan-numbers{display:grid!important;grid-template-columns:repeat(3,1fr)!important;gap:8px}\n"
     ".plan-numbers div{background:#f7f0e1;border:1px solid #d8c9a8;border-radius:10px}\n"
     ".plan-numbers b{color:#211c14}\n"
@@ -19663,12 +19697,12 @@ INDEX_HTML = (
     "<header class=\"hero\">\n"
     "  <span class=\"badge\">Momenti forti · Facecam automatica · Sottotitoli parola per parola</span>\n"
     "  <h1>Un video lungo. <em>Short pronti.</em> Zero montaggio.</h1>\n"
-    "  <p>Carica il file del tuo video: troviamo i momenti forti e creiamo Short 9:16 con streamer sopra, gameplay sotto e sottotitoli parola per parola. Fino a 60 minuti gratis al mese, zero watermark.</p>\n"
-    "  <div class=\"pills\"><span class=\"pill\">60 minuti gratis al mese</span><span class=\"pill\">Video fino a 2 ore · Creator/Pro</span><span class=\"pill\">Facecam automatica</span><span class=\"pill\">Fino a 1080p con Creator/Pro, se la sorgente lo consente</span><span class=\"pill\">Sottotitoli max 4 parole</span><span class=\"pill\">Titoli AI · Creator/Pro</span><span class=\"pill\">YouTube: Creator pubblica subito · Pro programma</span></div>\n"
+    "  <p>Carica il file del tuo video: troviamo i momenti forti e creiamo Short 9:16 con streamer sopra, gameplay sotto e sottotitoli parola per parola. Fino a 60 minuti gratis al mese. Export senza watermark: l\u2019anteprima ridotta ha la scritta ANTEPRIMA.</p>\n"
+    "  <div class=\"pills\"><span class=\"pill\">60 minuti gratis al mese</span><span class=\"pill\">Video fino a 2 ore</span><span class=\"pill\">Facecam automatica</span><span class=\"pill\">Fino a 1080p Creator/Pro se sorgente e server lo consentono</span><span class=\"pill\">Sottotitoli max 4 parole</span><span class=\"pill\">Titoli AI · Creator/Pro</span><span class=\"pill\">YouTube: Creator pubblica subito · Pro programma</span></div>\n"
     "  <div class=\"hero-cta\"><a class=\"btn primary\" href=\"/login\">Inizia gratis con Google</a><a class=\"btn\" href=\"/prezzi\">Vedi i piani</a><span class=\"meta\">Nessuna carta per il Free.</span></div><figure class=\"hero-mock\" role=\"img\" aria-label=\"Anteprima del layout: streamer sopra a tutta larghezza, gameplay sotto, sottotitoli grandi parola per parola\"><div class=\"mock-phone\" aria-hidden=\"true\"><div class=\"mock-top\">Streamer</div><div class=\"mock-sub\">MAX 4 PAROLE</div><div class=\"mock-bottom\">Gameplay</div></div><figcaption>Streamer sopra, gameplay sotto, sottotitoli parola per parola.</figcaption></figure>\n"
     "  <div class=\"goldline\" aria-hidden=\"true\"></div>\n"
     "</header>\n"
-    "<div class=\"marquee\" aria-hidden=\"true\"><div class=\"track\"><span>Momenti forti — <b>Facecam automatica</b> — Sottotitoli parola per parola — <b>1080p</b> — Titoli pronti — <b>Programma su YouTube</b> — </span><span>Momenti forti — <b>Facecam automatica</b> — Sottotitoli parola per parola — <b>1080p</b> — Titoli pronti — <b>Programma su YouTube</b> — </span></div></div>\n"
+    "<div class=\"marquee\" aria-hidden=\"true\"><div class=\"track\"><span>Momenti forti — <b>Facecam automatica</b> — Sottotitoli parola per parola — <b>Fino a 1080p</b> — Titoli pronti — <b>YouTube: Creator subito · Pro programmato</b> — </span><span>Momenti forti — <b>Facecam automatica</b> — Sottotitoli parola per parola — <b>Fino a 1080p</b> — Titoli pronti — <b>YouTube: Creator subito · Pro programmato</b> — </span></div></div>\n"
     "\n"
     "<main>\n"
     "<section class=\"studio\" id=\"studio\" tabindex=\"-1\" aria-labelledby=\"studio-title\">\n"
@@ -19684,7 +19718,7 @@ INDEX_HTML = (
     "    <label for=\"projecttitle\">Titolo del progetto (facoltativo)</label>\n"
     "    <input type=\"text\" id=\"projecttitle\" maxlength=\"80\" placeholder=\"Lascia vuoto: uso il nome del file\" autocomplete=\"off\">\n"
     "    <label for=\"file\">File video</label>\n"
-    "    <div class=\"drop\" id=\"drop\" tabindex=\"0\" role=\"button\" aria-disabled=\"true\" aria-label=\"Scegli il file video da caricare\"><b>Trascina il video</b><br>o tocca per sceglierlo · MP4 · WebM · MKV · MOV · TS · AVI · MTS · max 512 MB Free · 1024 MB Creator · 1500 MB Pro, 2 ore (Creator/Pro)<br><span id=\"filename\"></span><input id=\"file\" type=\"file\" disabled tabindex=\"-1\" aria-hidden=\"true\" accept=\"video/*,.mkv,.mov,.m4v,.ts,.avi,.mts,.m2ts,.wmv,.flv,.mpg,.mpeg,.ogv,.3gp\"></div>\n"
+    "    <div class=\"drop\" id=\"drop\" tabindex=\"0\" role=\"button\" aria-disabled=\"true\" aria-label=\"Scegli il file video da caricare\"><b>Trascina il video</b><br>o tocca per sceglierlo · MP4 · WebM · MKV · MOV · TS · AVI · MTS · max 512 MB Free · 1024 MB Creator · 1500 MB Pro, max 2 ore per video (Free entro i 60 minuti mensili)<br><span id=\"filename\"></span><input id=\"file\" type=\"file\" disabled tabindex=\"-1\" aria-hidden=\"true\" accept=\"video/*,.mkv,.mov,.m4v,.ts,.avi,.mts,.m2ts,.wmv,.flv,.mpg,.mpeg,.ogv,.3gp\"></div>\n"
     "    <p class=\"meta\" style=\"margin-top:9px\">Sottotitoli automatici, parola per parola. Serve un video con audio.</p>\n"
     "    <p class=\"meta\" style=\"margin-top:9px\">Consigliato: file originale 1080p o superiore, senza sottotitoli gia' bruciati nel video: le clip escono piu' nitide.</p>\n"
     "    <details style=\"margin-top:10px\"><summary>Hai un link? (Twitch, Kick o MP4 diretto)</summary><p class=\"meta\">Caricare il file resta il modo migliore. Da link: VOD/clip Twitch e Kick pubblici o file MP4/WebM/MOV diretto. I link YouTube sono solo un tentativo, senza garanzia: se non riesce, carica il file.</p><input type=\"url\" id=\"importurl\" placeholder=\"https://...\" autocomplete=\"off\" style=\"width:100%\"><button class=\"cta\" id=\"importgo\" type=\"button\">Crea le clip dal link</button><p class=\"meta\" id=\"importmsg\" role=\"status\" aria-live=\"polite\"></p></details>\n"
@@ -19743,6 +19777,7 @@ INDEX_HTML = (
     "    </div>\n"
     "    <div class=\"yt-actions\">\n"
     "      <a class=\"btn primary yt-big\" id=\"yt-connect\" href=\"/api/youtube/connect\" aria-describedby=\"yt-status yt-note\">Collega canale YouTube</a>\n"
+    "      <button class=\"btn primary yt-big\" id=\"yt-owner-link\" type=\"button\" style=\"display:none\">Usa il canale del mio Google come proprietario</button>\n"
     "      <button class=\"btn\" id=\"yt-switch\" type=\"button\" style=\"display:none\">Cambia canale</button>\n"
     "      <button class=\"btn\" id=\"yt-disconnect\" type=\"button\" style=\"display:none\">Scollega</button>\n"
     "    </div>\n"
@@ -19772,7 +19807,7 @@ INDEX_HTML = (
     "  <div class=\"cards\">\n"
     "    <div class=\"card\"><div class=\"ico\" aria-hidden=\"true\">◉</div><h3>Facecam automatica</h3><p>Streamer sopra a tutta larghezza, gameplay sotto: reazione e azione sempre in quadro.</p></div>\n"
     "    <div class=\"card\"><div class=\"ico\" aria-hidden=\"true\">Aa</div><h3>Sottotitoli parola per parola</h3><p>Grandi, massimo 4 parole per blocco, cambio rapido a ritmo della voce.</p></div>\n"
-    "    <div class=\"card\"><div class=\"ico\" aria-hidden=\"true\">▶</div><h3>Anteprima di tutte le clip</h3><p>Vedi tutte le clip trovate: il limite del piano vale solo quando esporti.</p></div>\n"
+    "    <div class=\"card\"><div class=\"ico\" aria-hidden=\"true\">▶</div><h3>Anteprima delle clip</h3><p>Anteprima ridotta 360×640 con scritta ANTEPRIMA, fino a 20 clip per video Free e 30 Creator/Pro. Export senza watermark: il limite del piano vale solo quando esporti.</p></div>\n"
     "  </div>\n"
     "</section>\n"
     "\n"
@@ -19780,43 +19815,44 @@ INDEX_HTML = (
     "<h2 id=\"piani-title\">Piani</h2>\n"
     "<div class=\"billing-toggle\" role=\"group\" aria-label=\"Modalita di pagamento\"><button type=\"button\" id=\"toggle-monthly\" class=\"btn primary\" aria-pressed=\"true\">Mensile</button><button type=\"button\" id=\"toggle-annual\" class=\"btn\" aria-pressed=\"false\">Annuale <span id=\"annual-note\">risparmi fino a €89</span></button></div>\n"
     "<div class=\"plans3\">"
-    "<div class=\"plan free\"><h3>Free</h3><div class=\"price\">€0<small>/mese</small></div><div class=\"plan-numbers\"><div><b>60</b><span>minuti<br>al mese</span></div><div><b>10</b><span>video<br>al mese</span></div><div><b>10</b><span>clip esportabili<br>al mese</span></div></div><ul class=\"feat\">"
-    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>720p</b>, niente watermark</li>"
+    "<div class=\"plan free\"><h3>Free</h3><p class=\"plan-desc\">Per provare ClipForge e creare i primi Shorts.</p><div class=\"price\"><span class=\"amount\">€0</span><span class=\"period\">al mese · gratis</span></div><div class=\"plan-numbers\"><div><b>60</b><span>minuti<br>al mese</span></div><div><b>10</b><span>video<br>al mese</span></div><div><b>10</b><span>clip scaricabili<br>o pubblicabili</span></div></div><ul class=\"feat\">"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>fino a 720p</b> se sorgente e server lo consentono (in emergenza 540p), export senza watermark; anteprima 360×640 con scritta ANTEPRIMA</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Sottotitoli automatici, verticale 9:16</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Download singole clip</li>"
     "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> ZIP con tutte le clip</li>"
     "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Collegamento YouTube</li>"
-    "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Titoli AI, 3 proposte per clip</li>"
+    "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Titoli AI: genera 3 titoli alternativi per ogni clip</li>"
     "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Descrizioni, hashtag e keyword AI</li>"
     "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Multi-canale YouTube (fino a 5)</li>"
     "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Storico pubblicazioni</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Progetti salvati · <b>7 giorni</b></li></ul>"
     "<a class=\"btn\" href=\"#studio\">Inizia gratis</a></div>"
-    "<div class=\"plan creator\"><span class=\"tag\">CONSIGLIATO</span><h3>Creator</h3><div class=\"price\" data-price-creator>€12<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>300</b><span>minuti<br>al mese</span></div><div><b>30</b><span>video<br>al mese</span></div><div><b>45</b><span>clip esportabili<br>al mese</span></div></div><ul class=\"feat\">"
-    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>fino a 1080p</b> se la sorgente lo consente, niente watermark</li>"
+    "<div class=\"plan creator\"><span class=\"tag\">CONSIGLIATO</span><h3>Creator</h3><p class=\"plan-desc\">Per creator che vogliono produrre regolarmente e pubblicare su YouTube.</p><div class=\"price\" data-price-creator><span class=\"amount\">€12</span><span class=\"period\">al mese · IVA inclusa</span></div><div class=\"plan-numbers\"><div><b>300</b><span>minuti<br>al mese</span></div><div><b>30</b><span>video<br>al mese</span></div><div><b>45</b><span>clip scaricabili<br>o pubblicabili</span></div></div><ul class=\"feat\">"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>fino a 1080p</b> se sorgente e server lo consentono (su server lento 720p, in emergenza 540p), export senza watermark; anteprima 360×640 con scritta ANTEPRIMA</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> ZIP con tutte le clip</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Elaborazione prioritaria</li>"
-    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Collega YouTube, <b>pubblica subito</b> da ClipForge</li>"
-    "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Programmazione automatica</li>"
-    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Titoli AI, <b>3 proposte</b> per clip</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Collega YouTube: <b>pubblicazione manuale quando vuoi</b></li>"
+    "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Programmazione automatica data e ora</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Titoli AI: <b>genera 3 titoli alternativi per ogni clip</b></li>"
     "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Descrizioni, hashtag e keyword AI</li>"
     "<li class=\"off\"><span class=\"xx\" aria-hidden=\"true\">✕</span><span class=\"sr-only\">Non incluso: </span> Multi-canale YouTube (fino a 5)</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Esiti delle pubblicazioni immediate (storico completo solo Pro)</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Progetti salvati · <b>30 giorni</b></li></ul>"
     "<button class=\"btn primary\" type=\"button\" data-wait=\"creator\" data-buy=\"creator\" disabled>Carico i piani…</button></div>"
-    "<div class=\"plan pro\"><h3>Pro</h3><div class=\"price\" data-price-pro>€24<small>/mese IVA inclusa</small></div><div class=\"plan-numbers\"><div><b>900</b><span>minuti<br>al mese</span></div><div><b>60</b><span>video<br>al mese</span></div><div><b>120</b><span>clip esportabili<br>al mese</span></div></div><ul class=\"feat\">"
-    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>fino a 1080p</b> se la sorgente lo consente, niente watermark</li>"
+    "<div class=\"plan pro\"><h3>Pro</h3><p class=\"plan-desc\">Per creator che pubblicano frequentemente e gestiscono più canali.</p><div class=\"price\" data-price-pro><span class=\"amount\">€24</span><span class=\"period\">al mese · IVA inclusa</span></div><div class=\"plan-numbers\"><div><b>900</b><span>minuti<br>al mese</span></div><div><b>60</b><span>video<br>al mese</span></div><div><b>120</b><span>clip scaricabili<br>o pubblicabili</span></div></div><ul class=\"feat\">"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Qualità <b>fino a 1080p</b> se sorgente e server lo consentono (su server lento 720p, in emergenza 540p), export senza watermark; anteprima 360×640 con scritta ANTEPRIMA</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> ZIP con tutte le clip</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Priorità massima</li>"
-    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Collega YouTube, pubblica subito</li>"
-    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> <b>Programmazione automatica</b> data e ora</li>"
-    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Titoli AI, <b>3 proposte</b> per clip</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Collega YouTube: pubblicazione manuale quando vuoi</li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> <b>Programmazione automatica: scegli data e ora</b></li>"
+    "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Titoli AI: <b>genera 3 titoli alternativi per ogni clip</b></li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Descrizioni, hashtag e keyword AI</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Multi-canale YouTube, <b>fino a 5 canali</b></li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Storico pubblicazioni</li>"
     "<li class=\"on\"><span class=\"ck\" aria-hidden=\"true\">✓</span> Progetti salvati · <b>90 giorni</b></li></ul>"
     "<button class=\"btn primary\" type=\"button\" data-wait=\"pro\" data-buy=\"pro\" disabled>Carico i piani…</button></div></div>\n"
-    "<p class=\"lead\" style=\"text-align:center;font-size:14px;margin-top:18px\">Stessa qualità AI di analisi, taglio e sottotitoli in tutti i piani: titoli, descrizioni e funzioni YouTube cambiano per piano. Vedi in anteprima tutte le clip trovate: il limite vale solo quando esporti (download, ZIP o pubblicazione). Ri-scaricare una clip già esportata non conta di nuovo. Minuti: durata arrotondata per eccesso, minimo 3 minuti per video. Errori del server non consumano quote.</p>\n"
+    "<div class=\"plan-clarity\"><b>Come contano i limiti?</b> Se carichi un video da 20 minuti, consumi <b>20 minuti e 1 video</b>. Nel Free puoi usare i limiti come preferisci: per esempio <b>10 video da 6 minuti</b> oppure <b>1 video da 60 minuti</b>, entro 60 minuti e 10 video al mese (minimo conteggiato 3 minuti per video).<br><b>Puoi visualizzare tutte le clip generate.</b> Il limite indica quante clip puoi scaricare o pubblicare ogni mese. Ri-scaricare una clip già esportata non riconta, lo ZIP conta solo le clip nuove e gli errori del server non consumano quote.</div>\n"
+    "<p class=\"lead\" style=\"text-align:center;font-size:14px;margin-top:18px\">Stessa qualità AI di analisi, taglio e sottotitoli in tutti i piani: titoli, descrizioni e funzioni YouTube cambiano per piano. Anteprima ridotta 360×640 con scritta ANTEPRIMA fino a 20 clip per video Free e 30 Creator/Pro; export senza watermark, il limite vale solo quando esporti (download, ZIP o pubblicazione). Ri-scaricare una clip già esportata non conta di nuovo. Minuti: durata arrotondata per eccesso, minimo 3 minuti per video. Errori del server non consumano quote.</p>\n"
     "<label class=\"checkout-consent\" id=\"checkoutconsentwrap\" style=\"display:none\"><input type=\"checkbox\" id=\"checkoutconsent\" aria-describedby=\"billingmsg\"> <span>Accetto i <a href=\"/termini\">Termini di servizio</a> e la <a href=\"/privacy\">Privacy</a> e chiedo l'erogazione immediata del servizio digitale, consapevole che il diritto di recesso si perde per la parte gia' erogata. Prezzo IVA inclusa, rinnovo automatico mensile o annuale secondo la scelta, cancellabile quando vuoi.</span></label>\n"
     "<div class=\"cal-msg\" id=\"billingmsg\" role=\"status\" aria-live=\"polite\" style=\"text-align:center;margin-top:22px\"></div><p class=\"lead\" style=\"text-align:center;font-size:14px\">Prezzi IVA inclusa. Mensile o annuale con rinnovo automatico, cancellabile quando vuoi: piano attivo fino a fine periodo pagato. Quote rinnovate ogni mese. <a href=\"/termini\">Termini</a> · <a href=\"/privacy\">Privacy</a></p><p class=\"lead\" id=\"waitlead\" style=\"margin-top:22px;display:none\">I pagamenti non sono ancora attivi. Lascia l'email con il tuo consenso: la salviamo solo per avvisarti quando Creator e Pro si potranno acquistare.</p>\n"
     "<form class=\"wait\" id=\"waitform\" style=\"display:none\">\n"
@@ -19826,11 +19862,11 @@ INDEX_HTML = (
     "</form>\n"
     "<div class=\"cal-msg\" id=\"waitmsg\" role=\"status\" aria-live=\"polite\" style=\"text-align:center\"></div>\n"
     "<div class=\"faq-piani\"><h3>Domande sugli abbonamenti</h3>"
-    "<details><summary>Come contano minuti, video e clip?</summary><p>Minuti: durata dei video elaborati. Video: quanti ne elabori. Clip esportabili: quante scarichi, metti in ZIP o pubblichi. L'anteprima è libera.</p></details>"
-    "<details><summary>Ri-scaricare una clip conta di nuovo?</summary><p>No. Una clip già esportata si ri-scarica gratis. Lo ZIP conta solo le clip nuove.</p></details>"
+    "<details><summary>Come contano minuti, video e clip?</summary><p>Se carichi un video da 20 minuti, consumi 20 minuti e 1 video. Nel Free puoi caricare per esempio 10 video da 6 minuti oppure 1 video da 60 minuti, entro i limiti del piano; il minimo conteggiato è 3 minuti per video. Puoi visualizzare tutte le clip generate: il limite indica quante clip puoi scaricare o pubblicare ogni mese. L'anteprima ridotta 360×640 con scritta ANTEPRIMA non consuma clip scaricabili/pubblicabili, fino a 20 clip per video Free e 30 Creator/Pro; l'export è senza watermark.</p></details>"
+    "<details><summary>Ri-scaricare una clip conta di nuovo?</summary><p>No. Una clip già esportata si ri-scarica senza ricontare. Lo ZIP conta solo le clip nuove e gli errori del server non consumano quote.</p></details>"
     "<details><summary>Annuale: le quote arrivano tutte subito?</summary><p>No: minuti, video e clip si rinnovano ogni mese dalla data di attivazione, anche con l'annuale.</p></details>"
     "<details><summary>Se cancello, perdo subito il piano?</summary><p>No: resta attivo fino a fine periodo pagato, poi torni Free. I progetti non si perdono subito.</p></details>"
-    "<details><summary>Creator o Pro per YouTube?</summary><p>Creator collega 1 canale YouTube, pubblica subito, riceve 3 proposte titolo AI per clip e vede gli esiti delle pubblicazioni immediate. Pro programma data e ora, collega fino a 5 canali, ha descrizioni/hashtag/keyword AI e lo storico completo delle pubblicazioni.</p></details><details><summary>Il 1080p è garantito su ogni video?</summary><p>Creator e Pro esportano fino a 1080p quando sorgente e server lo consentono; su server lento ClipForge usa 720p per consegnare in minuti invece che in ore. Il Free esporta a 720p. La nitidezza finale dipende anche dal file caricato: un video sorgente a bassa risoluzione resta più morbido.</p></details></div>\n"
+    "<details><summary>Creator o Pro per YouTube?</summary><p>Creator collega 1 canale YouTube, pubblica manualmente quando vuoi, genera 3 titoli alternativi per ogni clip e vede gli esiti delle pubblicazioni immediate. Pro programma automaticamente data e ora, collega fino a 5 canali, ha descrizioni/hashtag/keyword AI e lo storico completo delle pubblicazioni.</p></details><details><summary>Il 1080p è garantito su ogni video?</summary><p>Creator e Pro esportano fino a 1080p solo quando sorgente e server lo consentono; su server lento ClipForge usa 720p per consegnare in minuti invece che in ore e in emergenza può scendere a 540p. Anche il Free, fino a 720p, in emergenza può uscire a 540p. L\u2019anteprima è ridotta a 360×640 con scritta ANTEPRIMA: l\u2019export è senza watermark. La nitidezza finale dipende anche dal file caricato: un video sorgente a bassa risoluzione resta più morbido.</p></details></div>\n"
     "</section>\n"
     "\n"
     "\n"
@@ -19853,8 +19889,8 @@ INDEX_HTML = (
     "<div class=\"modal\" id=\"upsell\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"upsell-title\">\n"
     " <div class=\"box\"><h2 id=\"upsell-title\">Non fermarti qui</h2>\n"
     " <p id=\"upsell-text\"></p>\n"
-        " <p><b>Creator €12/mese IVA inclusa</b>: 300 minuti, 30 video e 45 clip esportabili al mese, fino a 1080p se sorgente e server lo consentono, ZIP, titoli AI, pubblicazione YouTube immediata.<br>\n"
-    " <b>Pro €24/mese IVA inclusa</b>: 900 minuti, 60 video e 120 clip esportabili al mese, fino a 1080p se sorgente e server lo consentono, ZIP, programmazione YouTube data e ora, multi-canale, descrizioni AI e storico pubblicazioni.</p>\n"
+        " <p><b>Creator €12/mese IVA inclusa</b>: 300 minuti, 30 video e 45 clip esportabili al mese, fino a 1080p se sorgente e server lo consentono (su server lento 720p, in emergenza 540p), export senza watermark, ZIP, titoli AI, pubblicazione YouTube immediata.<br>\n"
+    " <b>Pro €24/mese IVA inclusa</b>: 900 minuti, 60 video e 120 clip esportabili al mese, fino a 1080p se sorgente e server lo consentono (su server lento 720p, in emergenza 540p), export senza watermark, ZIP, programmazione YouTube data e ora, multi-canale, descrizioni AI e storico pubblicazioni.</p>\n"
     " <p class=\"meta\" id=\"upsell-note\">Carico lo stato dei pagamenti…</p>\n"
     " <div class=\"cal-actions\"><a class=\"btn primary\" href=\"#piani\" id=\"upsell-go\">Vedi i piani</a>\n"
     " <button class=\"btn\" type=\"button\" id=\"upsell-close\">Chiudi</button></div></div>\n"
@@ -19931,14 +19967,14 @@ INDEX_HTML = (
     "function renderClips(){const sorted=[...allClips].sort((a,b)=>$(\"sort\").value===\"time\"?(a.peak_time-b.peak_time):(b.score-a.score));\n"
     "const _res=$(\"results\"),_ae=document.activeElement,_fk=_ae&&_res.contains(_ae)?_ae.getAttribute(\"aria-label\"):null;\n"
     "_res.innerHTML=sorted.map(clipCard).join(\"\");_res.setAttribute(\"aria-busy\",\"false\");\n"
-    "document.querySelectorAll(\"[data-dl]\").forEach(b=>b.onclick=async(ev)=>{ev.preventDefault();const href=b.href;try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+currentJob+\"/export-check\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({filenames:[b.dataset.dl]})},15000);if(!_fr.r.ok){if(window.showUpsell)showUpsell((_fr.d&&_fr.d.error)||\"Hai raggiunto il limite di esportazione. Scopri i vantaggi di Creator.\");return}location.href=href;setTimeout(()=>{if(typeof loadAccount===\"function\")loadAccount()},1500)}catch(e){location.href=href}});\n"
+    "document.querySelectorAll(\"[data-dl]\").forEach(b=>b.onclick=async(ev)=>{ev.preventDefault();const href=b.href;try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+currentJob+\"/export-check\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({filenames:[b.dataset.dl]})},15000);if(!_fr.r.ok){if(window.showUpsell)showUpsell((_fr.d&&_fr.d.error)||\"Hai raggiunto il limite di esportazione di questo mese.\");return}location.href=href;setTimeout(()=>{if(typeof loadAccount===\"function\")loadAccount()},1500)}catch(e){location.href=href}});\n"
     "document.querySelectorAll(\"[data-copy]\").forEach(b=>b.onclick=async()=>{let ok=false;try{if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(b.dataset.copy);ok=true}}catch(e){}if(!ok){try{const ta=document.createElement(\"textarea\");ta.value=b.dataset.copy;ta.style.position=\"fixed\";ta.style.opacity=\"0\";document.body.appendChild(ta);ta.select();ok=document.execCommand(\"copy\");ta.remove()}catch(e){}}b.textContent=ok?\"Copiato ✓\":\"Copia non riuscita\";if(ok&&window.__cfAnnounce)window.__cfAnnounce(\"Titolo copiato.\",false);setTimeout(()=>b.textContent=\"Copia titolo\",1800)});\n"
     "document.querySelectorAll(\"[data-titleopt]\").forEach(b=>b.onclick=()=>{const c=allClips.find(x=>x.filename===b.dataset.titleopt);if(!c||!c.title_options)return;const o=c.title_options[+b.dataset.oi];if(!o)return;c.title=o;if(typeof calPlan!==\"undefined\"){const e=calPlan.find(x=>x.filename===c.filename);if(e&&!e.youtube_id&&!e.youtube_claim){e.title=o;(window.__cfCalModified=window.__cfCalModified||{})[e.filename]=true;window.__cfCalDirty=true;if(typeof calRender===\"function\")calRender();if(typeof calSave===\"function\")calSave()}}renderClips();if(window.__cfAnnounce)window.__cfAnnounce(\"Titolo scelto: \"+o,false)});\n"
     "if(_fk&&document.activeElement===document.body){const _t=[..._res.querySelectorAll(\"[aria-label]\")].find(x=>x.getAttribute(\"aria-label\")===_fk);if(_t)_t.focus()}}\n"
     "$(\"sort\").onchange=()=>{renderClips();window.__cfAnnounce(\"Clip ordinate per \"+($(\"sort\").value===\"time\"?\"momento nel video\":\"punteggio\")+\": \"+allClips.length+\" clip.\",false)};\n"
     "function show(j,partial){if(!j||!j.id||j.id!==currentJob)return;const _prevClips=window.__cfAnnouncedClips||0;allClips=j.clips||[];if(partial&&allClips.length>_prevClips)window.__cfAnnounce(allClips.length+\" clip già pronte, altre in arrivo.\",false);window.__cfAnnouncedClips=allClips.length;$(\"results-head\").style.display=\"flex\";\n"
     "$(\"rt\").textContent=partial?allClips.length+\" clip già pronte (altre in arrivo…)\":allClips.length+\" clip trovate\";\n"
-    "$(\"zip\").href=j.zip_url||(\"/api/jobs/\"+j.id+\"/download.zip\");$(\"zip\").style.display=allClips.length?\"inline-block\":\"none\";if(!$(\"zip\").dataset.cfExp){$(\"zip\").dataset.cfExp=\"1\";$(\"zip\").addEventListener(\"click\",async(ev)=>{ev.preventDefault();const href=$(\"zip\").href;try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+currentJob+\"/export-check\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({scope:\"zip\"})},15000);if(!_fr.r.ok){if(window.showUpsell)showUpsell((_fr.d&&_fr.d.error)||\"Hai raggiunto il limite di esportazione. Scopri i vantaggi di Creator.\");return}location.href=href;setTimeout(()=>{if(typeof loadAccount===\"function\")loadAccount()},1500)}catch(e){location.href=href}})}\n"
+    "$(\"zip\").href=j.zip_url||(\"/api/jobs/\"+j.id+\"/download.zip\");$(\"zip\").style.display=allClips.length?\"inline-block\":\"none\";if(!$(\"zip\").dataset.cfExp){$(\"zip\").dataset.cfExp=\"1\";$(\"zip\").addEventListener(\"click\",async(ev)=>{ev.preventDefault();const href=$(\"zip\").href;try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+currentJob+\"/export-check\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({scope:\"zip\"})},15000);if(!_fr.r.ok){if(window.showUpsell)showUpsell((_fr.d&&_fr.d.error)||\"Hai raggiunto il limite di esportazione di questo mese.\");return}location.href=href;setTimeout(()=>{if(typeof loadAccount===\"function\")loadAccount()},1500)}catch(e){location.href=href}})}\n"
     "const sig=allClips.map(c=>(c.filename||c.download_url)+\":\"+(c.title||\"\")+\":\"+(c.title_options||[]).join(\",\")+\":\"+(c.ai_description||\"\")).join(\"|\");const _urlSig=allClips.map(c=>c.download_url||\"\").join(\"|\");if(sig!==lastClipSig||_urlSig!==window.__cfClipUrlSig){const _urlsChanged=_urlSig!==window.__cfClipUrlSig;lastClipSig=sig;window.__cfClipUrlSig=_urlSig;window.__cfJobUrlsAt=Date.now();renderClips();if(_urlsChanged&&typeof calPlan!==\"undefined\"&&calPlan.length){calPlan.forEach(e=>{const c=allClips.find(x=>x.filename===e.filename);if(c){e.poster_url=c.poster_url||null;e.download_url=c.download_url}});if(typeof calRender===\"function\")calRender()}if(typeof calInit===\"function\")calInit()}}\n"
     "// V119 audit UI: URL firmati clip/ZIP/poster scadono in 2h. Pagina aperta a lungo o codice proprietario reinserito: rinnova da solo prima della scadenza, niente download morti/JSON.\n"
     "window.__cfRefreshCurrentJob=async function(force){if(!currentJob||window._cfUploading||window.__cfPublishing||typeof window.__cfFetchJson!==\"function\")return false;const _exp=allClips.length?parseInt((String(allClips[0].download_url||\"\").match(/[?&]exp=(\\d+)/)||[])[1]||\"0\",10):0;if(!force&&_exp&&_exp*1000-Date.now()>30*60*1000)return false;try{const _fr=await window.__cfFetchJson(\"/api/jobs/\"+currentJob,{cache:\"no-store\"},20000);if(_fr.r.ok&&_fr.d&&_fr.d.job){show(_fr.d.job,_fr.d.job.status!==\"done\");return true}}catch(e){}return false};\n"
@@ -20517,12 +20553,12 @@ INDEX_HTML = (
     "// V58: piani gia' completi in HTML statico (SEO + niente\n"
     "// re-render identico via JS: -5,9KB e zero CLS da innerHTML).\n"
     "let waitPlan=\"creator\";\n"
-    "window.__cfBillingInterval=\"month\";(function(){var tm=document.getElementById(\"toggle-monthly\"),ta=document.getElementById(\"toggle-annual\");if(!tm||!ta)return;var setI=function(iv){window.__cfBillingInterval=iv;var ann=iv===\"year\";tm.className=\"btn\"+(ann?\"\":\" primary\");ta.className=\"btn\"+(ann?\" primary\":\"\");tm.setAttribute(\"aria-pressed\",ann?\"false\":\"true\");ta.setAttribute(\"aria-pressed\",ann?\"true\":\"false\");tm.disabled=false;ta.disabled=false;if(!ann){var _bm=document.getElementById(\"billingmsg\");if(_bm&&_bm.textContent.indexOf(\"Prezzi annuali non ancora configurati\")===0)_bm.textContent=\"\"}var pc=document.querySelector(\"[data-price-creator]\"),pp=document.querySelector(\"[data-price-pro]\");if(pc)pc.innerHTML=ann?\"€99<small>/anno IVA inclusa · €8,25/mese · risparmi €45</small>\":\"€12<small>/mese IVA inclusa</small>\";if(pp)pp.innerHTML=ann?\"€199<small>/anno IVA inclusa · €16,58/mese · risparmi €89</small>\":\"€24<small>/mese IVA inclusa</small>\"};/* V153: prezzi annuali sempre visibili anche senza price ID Paddle; errore chiaro solo al checkout annuale, mai sul toggle. */tm.onclick=function(){setI(\"month\")};ta.onclick=function(){setI(\"year\")}} )();\n"
+    "window.__cfBillingInterval=\"month\";(function(){var tm=document.getElementById(\"toggle-monthly\"),ta=document.getElementById(\"toggle-annual\");if(!tm||!ta)return;var setI=function(iv){window.__cfBillingInterval=iv;var ann=iv===\"year\";tm.className=\"btn\"+(ann?\"\":\" primary\");ta.className=\"btn\"+(ann?\" primary\":\"\");tm.setAttribute(\"aria-pressed\",ann?\"false\":\"true\");ta.setAttribute(\"aria-pressed\",ann?\"true\":\"false\");tm.disabled=false;ta.disabled=false;if(!ann){var _bm=document.getElementById(\"billingmsg\");if(_bm&&_bm.textContent.indexOf(\"Prezzi annuali non ancora configurati\")===0)_bm.textContent=\"\"}var pc=document.querySelector(\"[data-price-creator]\"),pp=document.querySelector(\"[data-price-pro]\");if(pc)pc.innerHTML=ann?\"<span class=\\\"amount\\\">€99</span><span class=\\\"period\\\">all\u2019anno · IVA inclusa</span><span class=\\\"saving\\\">€8,25 al mese · risparmi €45</span>\":\"<span class=\\\"amount\\\">€12</span><span class=\\\"period\\\">al mese · IVA inclusa</span>\";if(pp)pp.innerHTML=ann?\"<span class=\\\"amount\\\">€199</span><span class=\\\"period\\\">all\u2019anno · IVA inclusa</span><span class=\\\"saving\\\">€16,58 al mese · risparmi €89</span>\":\"<span class=\\\"amount\\\">€24</span><span class=\\\"period\\\">al mese · IVA inclusa</span>\"};/* V153: prezzi annuali sempre visibili anche senza price ID Paddle; errore chiaro solo al checkout annuale, mai sul toggle. */tm.onclick=function(){setI(\"month\")};ta.onclick=function(){setI(\"year\")}} )();\n"
     "window.__cfFreeYtSync=function(){const a=window._account;const el=document.getElementById(\"yt-free\");if(!el)return;const f=(a&&a.free_youtube)||{};el.textContent=(a&&(a.owner||a.plan===\"pro\"))?\"Pubblicazione YouTube: inclusa nel tuo piano.\":((+f.reserved||0)>0?\"Programmazioni gia' create: restano valide. Nuove pubblicazioni automatiche solo Pro.\":\"Pubblicazioni Creator e Pro. Collegamento YouTube in Creator e Pro.\");const sec=document.getElementById(\"calendario\");const hasExisting=(typeof calPlan!==\"undefined\"&&calPlan.some(function(e){return e.free_reservation_id||e.youtube_claim||e.youtube_id}));if(sec)sec.style.display=(!a||a.owner||a.plan===\"creator\"||a.plan===\"pro\"||hasExisting)?\"block\":\"none\"};\n"
     "function billingSync(){const a=window._account;window.__cfFreeYtSync();if(!a){document.querySelectorAll(\"[data-buy]\").forEach(function(b){b.disabled=true;b.textContent=\"Carico i piani…\"});return}const msg=$(\"billingmsg\");const un=$(\"upsell-note\");const _um=$(\"upsell\");if(un&&!(_um&&_um.classList.contains(\"open\")&&_um.dataset.kind===\"login\"))window.__cfSetText(un,(a&&a.billing_enabled)?\"Si attiva subito dal sito. Prezzo IVA inclusa, rinnovo mensile o annuale, cancelli quando vuoi.\":\"I pagamenti non sono ancora attivi: puoi entrare in lista d'attesa.\");if(window._billingBusy)return;\n"
     "document.querySelectorAll(\"[data-buy]\").forEach(b=>{const setBtn=(txt,dis)=>{if(b.textContent!==txt)b.textContent=txt;if(b.disabled!==dis)b.disabled=dis};const plan=b.dataset.buy;\n"
     "const name=plan===\"creator\"?\"Creator\":\"Pro\";\n"
-    "if(a&&a.owner){setBtn(\"Proprietario illimitato\",true)}\n"
+    "if(a&&a.owner){setBtn(\"Piano attivo\",true)}\n"
     "else if(a&&a.billing_enabled&&a.logged_in){\n"
     " if(a.plan===plan){setBtn(\"Piano attuale\",true)}\n"
     " else if(a.subscription&&a.subscription.suspended){setBtn(\"Pagamenti sospesi\",true)}\n"
@@ -20677,7 +20713,7 @@ INDEX_HTML = (
     "<script>\n"
     "(function(){\n"
     "var st=document.getElementById(\"yt-status\"),conn=document.getElementById(\"yt-connect\"),\n"
-    "disc=document.getElementById(\"yt-disconnect\"),\n"
+    "disc=document.getElementById(\"yt-disconnect\"),ownerLink=document.getElementById(\"yt-owner-link\"),\n"
     "sw=document.getElementById(\"yt-switch\"),note=document.getElementById(\"yt-note\"),\n"
     "title=document.getElementById(\"yt-title\"),avatar=document.getElementById(\"yt-avatar\");\n"
     "if(!st)return;\n"
@@ -20696,7 +20732,7 @@ INDEX_HTML = (
     " if(m){m.textContent=msg;m.classList.remove(\"err\")}}\n"
     "async function refresh(){var _loaded=false;\n"
     " try{var _fr=await window.__cfFetchJson(\"/api/youtube/status\",{cache:\"no-store\"},15000),r=_fr.r,d=_fr.d||{},y=d.youtube||{};\n"
-    "  configured=!!y.configured;connected=!!y.connected;_loaded=!!(r.ok&&d.youtube);renderChannels(y);\n"
+    "  configured=!!y.configured;connected=!!y.connected;_loaded=!!(r.ok&&d.youtube);renderChannels(y);if(ownerLink)ownerLink.style.display=(y.needs_owner_link&&!connected)?\"\":\"none\";\n"
     "  if(!configured){\n"
     "   title.textContent=\"Il tuo canale YouTube\";\n"
     "   st.textContent=\"Non ancora disponibile.\";\n"
@@ -20718,7 +20754,7 @@ INDEX_HTML = (
     "   var _ap=window._account;var _nch=(y.channels||[]).length;if(_ap&&(_ap.owner||_ap.plan===\"pro\")){conn.textContent=\"Aggiungi canale\";conn.style.display=_nch>=5?\"none\":\"\";sw.style.display=\"none\"}else{conn.style.display=\"none\";sw.textContent=\"Cambia canale\";sw.style.display=\"\"}disc.style.display=\"\";disc.textContent=_nch>1?\"Scollega tutto\":\"Scollega\";\n"
     "  }else{\n"
     "   title.textContent=\"Il tuo canale YouTube\";\n"
-    "   var _a2=window._account;st.textContent=(_a2&&_a2.logged_in&&!_a2.owner&&_a2.plan!==\"pro\"&&!((_a2.free_youtube||{}).reserved>0))?\"Collegamento YouTube in Creator e Pro.\":\"\";window.__cfFreeYtSync&&window.__cfFreeYtSync();\n"
+    "   var _a2=window._account;st.textContent=y.needs_owner_link?('Canale gia\\' collegato al tuo Google'+(y.google_channel_title?' ('+y.google_channel_title+')':'')+': usalo anche come proprietario con il pulsante qui sotto.'):(_a2&&_a2.logged_in&&!_a2.owner&&_a2.plan===\"free\"&&!((_a2.free_youtube||{}).reserved>0))?\"Collegamento YouTube in Creator e Pro.\":\"\";window.__cfFreeYtSync&&window.__cfFreeYtSync();\n"
     "   avatar.style.display=\"none\";\n"
     "   conn.style.display=\"\";disc.style.display=\"none\";sw.style.display=\"none\";\n"
     "  }\n"
@@ -20742,6 +20778,7 @@ INDEX_HTML = (
     "  if(!r.ok||!d.url)throw new Error(d.error||\"Collegamento non partito. Riprova.\");\n"
     "  _going=true;window.__cfSuppressOwnerLogout=true;window.location.href=d.url;return}catch(e){st.textContent=e.message+\" Riprova dal pulsante qui sopra.\";if(window.calError)calError(e.message)}}finally{if(!_going){window.__cfYtConnecting=false;conn.removeAttribute(\"aria-disabled\");sw.disabled=false}}}\n"
     "conn.onclick=goConnect;sw.onclick=goConnect;\n"
+    "if(ownerLink)ownerLink.onclick=async function(){ownerLink.disabled=true;st.textContent='Collego il canale Google come proprietario…';try{var _fr=await window.__cfFetchJson('/api/youtube/owner-link',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'},30000);if(!_fr.r.ok||!_fr.d||!_fr.d.ok)throw new Error((_fr.d&&_fr.d.error)||'Collegamento non riuscito.');window.__cfYtBanner='Canale collegato anche come proprietario ✓ Ora puoi programmare le clip.';window.__cfYtError=''}catch(e){st.textContent='Errore: '+e.message;if(window.calError)calError(e.message)}finally{ownerLink.disabled=false}await refresh();if(typeof calRender==='function')calRender()};\n"
     "disc.onclick=async function(){if(!confirm(\"Scollegare il canale YouTube? Le clip gia\' programmate su YouTube restano sul canale; per programmarne altre dovrai ricollegarlo.\"))return;disc.disabled=true;window.__cfYtBanner=\"\";window.__cfYtError=\"\";var err=\"\",warn=\"\";try{var _fr=await window.__cfFetchJson(\"/api/youtube/disconnect\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:\"{}\"},30000),r=_fr.r,d=_fr.d||{};if(!r.ok)throw new Error(d.error||\"Scollegamento non riuscito.\");warn=d.warning||\"\"}catch(e){err=e.message}finally{disc.disabled=false}await refresh();if(err){st.textContent=\"Errore: \"+err;if(window.calError)calError(err);disc.focus()}else if(warn){st.textContent=warn;if(window.__cfAnnounce)window.__cfAnnounce(warn,false);conn.focus()}else{if(window.__cfAnnounce)window.__cfAnnounce(\"Canale YouTube scollegato.\",false);conn.focus()}};\n"
     "window.ytPublish=async function(filenames,_busyRetryJob){\n"
     " if(window.__cfPublishing){\n"
@@ -20891,7 +20928,7 @@ INDEX_HTML = (
     "    <button class=\"tab2\" aria-pressed=\"false\" type=\"button\" data-tab=\"events\">Ultimi accessi</button>\n"
     "    <button class=\"tab2\" aria-pressed=\"false\" type=\"button\" data-tab=\"waitlist\">Lista d'attesa</button>\n"
     "  </div>\n"
-    "  <div class=\"row\" style=\"flex-wrap:wrap\"><div><b>Regala piano</b><div class='meta'>Creator o Pro gratis a uno streamer, senza Paddle. Se non e' ancora registrato, parte al primo accesso Google.</div></div><span style='display:flex;gap:8px;flex-wrap:wrap'><input type=\"email\" id=\"op-gift-email\" placeholder=\"email streamer\" aria-label=\"Email streamer\" style=\"padding:10px;border-radius:10px;border:1px solid #d8c9a3\"><select id=\"op-gift-plan\" aria-label=\"Piano da regalare\" style=\"padding:10px;border-radius:10px;border:1px solid #d8c9a3\"><option value=\"creator\">Creator</option><option value=\"pro\">Pro</option></select><input type=\"number\" id=\"op-gift-days\" value=\"365\" min=\"1\" max=\"365\" aria-label=\"Giorni\" style=\"width:80px;padding:10px;border-radius:10px;border:1px solid #d8c9a3\"><button class=\"tab2\" type=\"button\" id=\"op-gift-go\">Regala</button></span><div class='meta' id=\"op-gift-msg\" role=\"status\" aria-live=\"polite\"></div></div>\n"
+    "  <div class=\"row\" style=\"flex-wrap:wrap\"><div><b>Regala piano</b><div class='meta'>Creator o Pro gratis a uno streamer, senza Paddle. Se non e' ancora registrato, parte al primo accesso Google.</div></div><span style='display:flex;gap:8px;flex-wrap:wrap'><input type=\"email\" id=\"op-gift-email\" placeholder=\"email streamer\" aria-label=\"Email streamer\" style=\"padding:10px;border-radius:10px;border:1px solid #d8c9a3\"><select id=\"op-gift-plan\" aria-label=\"Piano da regalare\" style=\"padding:10px;border-radius:10px;border:1px solid #d8c9a3\"><option value=\"pro\" selected>Pro (programma data e ora)</option><option value=\"creator\">Creator (pubblica solo subito)</option></select><input type=\"number\" id=\"op-gift-days\" value=\"365\" min=\"1\" max=\"365\" aria-label=\"Giorni\" style=\"width:80px;padding:10px;border-radius:10px;border:1px solid #d8c9a3\"><button class=\"tab2\" type=\"button\" id=\"op-gift-go\">Regala</button></span><div class='meta' id=\"op-gift-msg\" role=\"status\" aria-live=\"polite\"></div></div>\n"
     "  <input type=\"search\" id=\"op-search\" aria-label=\"Cerca utenti per nome o email\" autocomplete=\"off\" placeholder=\"Cerca nome o email\" style=\"display:none\">\n"
     "  <div id=\"op-msg\" class=\"sr-only\" role=\"status\" aria-live=\"polite\"></div><div id=\"op-list\" aria-label=\"Elenco pannello proprietario\"></div>\n"
     "  <button class=\"more\" id=\"op-more\" type=\"button\" style=\"display:none\">Mostra altri</button>\n"
@@ -21125,9 +21162,47 @@ def _project_expires_at(identity: str, job_plan: str,
     return max(expires, floor)
 
 
+def _exports_exhausted_error(plan: str) -> str:
+    """2.1.2 messaggio limite export coerente col piano: un Pro
+    non deve leggere 'Scopri Creator'."""
+    if plan == "creator":
+        return ("Hai raggiunto il limite di esportazione di "
+                "questo mese. Passa a Pro per 120 clip al mese.")
+    if plan in {"pro", "owner"}:
+        return ("Hai raggiunto il limite di esportazione di "
+                "questo mese. Le clip si rinnovano al prossimo "
+                "periodo.")
+    return ("Hai raggiunto il limite di esportazione di questo "
+            "mese. Scopri i vantaggi di Creator.")
+
+
 def _job_schedule_deadline(job: "Job") -> float:
     return _project_expires_at(job.identity, _job_retention_plan(job),
                                job.created_at, job.expires_at)
+
+
+def _owner_ratchet_job_retention(job: "Job") -> bool:
+    """2.1.2 B2: il proprietario programma anche su job nati
+    Free/Creator oltre la retention originaria. Ratchet
+    persistente a owner (365 giorni dalla creazione) al
+    salvataggio/publish/calendario owner: protegge anche
+    cleanup e tracking. Mai abbassa una retention piu' lunga.
+    False se il salvataggio fallisce (campi ripristinati: la
+    validazione deadline dara' l'errore visibile)."""
+    if _RETENTION_PLAN_RANK.get(_job_retention_plan(job), 0) >= 3:
+        return True
+    created = _safe_float(job.created_at)
+    base = created if 0 < created <= time.time() + 300 \
+        else time.time()
+    old_plan, old_expires = job.retention_plan, job.expires_at
+    job.retention_plan = "owner"
+    job.expires_at = max(_safe_float(job.expires_at),
+                         base + int(PLANS["owner"]["history_days"])
+                         * 86400)
+    if save_job(job):
+        return True
+    job.retention_plan, job.expires_at = old_plan, old_expires
+    return False
 
 
 def _schedule_max_date_str(job: "Job") -> str:
@@ -21482,24 +21557,31 @@ FREE_MAX_BYPASSES = 3
 # Free collegato). Identity non-Google legacy: fallback job.plan;
 # Google senza account (eliminato/errore lettura): Free, la
 # cache breve rende transitorio un eventuale falso negativo.
-_PRIORITY_CACHE: dict[str, tuple[float, bool]] = {}
+_PRIORITY_CACHE: dict[str, tuple[float, str]] = {}
 _PRIORITY_CACHE_LOCK = threading.Lock()
 _PRIORITY_CACHE_TTL = 20.0
 
 
-def _job_is_priority(job: Job) -> bool:
+def _job_current_plan(job: Job) -> str:
+    """Piano corrente del job per la coda (cache 20s per identity).
+
+    2.1.2: serve il piano vero, non solo prioritario si/no, per
+    distinguere Pro (massima) da Creator. Owner sempre owner;
+    identity non-Google legacy: fallback job.plan; Google senza
+    account: Free (cache breve, falso negativo transitorio)."""
     if job.plan == "owner" or job.identity == "owner:clipforge":
-        return True
+        return "owner"
     identity = str(job.identity or "")
     if not identity.startswith("google:"):
-        return bool(PLANS.get(job.plan, PLANS["free"]).get("priority"))
+        return job.plan if job.plan in PLANS else "free"
     now = time.time()
     with _PRIORITY_CACHE_LOCK:
         hit = _PRIORITY_CACHE.get(identity)
         if hit is not None and hit[0] > now:
             return hit[1]
     plan = current_plan_for_identity(identity, "free")
-    prio = bool(PLANS.get(plan, PLANS["free"]).get("priority"))
+    if plan not in PLANS:
+        plan = "free"
     with _PRIORITY_CACHE_LOCK:
         if len(_PRIORITY_CACHE) >= 512:
             for _k in [k for k, v in _PRIORITY_CACHE.items()
@@ -21507,8 +21589,14 @@ def _job_is_priority(job: Job) -> bool:
                 _PRIORITY_CACHE.pop(_k, None)
             if len(_PRIORITY_CACHE) >= 1024:
                 _PRIORITY_CACHE.clear()
-        _PRIORITY_CACHE[identity] = (now + _PRIORITY_CACHE_TTL, prio)
-    return prio
+        _PRIORITY_CACHE[identity] = (now + _PRIORITY_CACHE_TTL, plan)
+    return plan
+
+
+def _job_is_priority(job: Job) -> bool:
+    # Prioritario = pagante o proprietario (non Free): usato per
+    # l'aging anti-starvation, che protegge solo i Free.
+    return _job_current_plan(job) in {"pro", "creator", "owner"}
 
 
 def _job_is_owner(job: Job) -> bool:
@@ -21517,13 +21605,12 @@ def _job_is_owner(job: Job) -> bool:
 
 
 def _job_queue_tier(job: Job) -> int:
-    """0 paganti, 1 proprietario, 2 Free (vedi nota coda sopra).
-    Piano corrente via _job_is_priority: upgrade Free->Pro entra
-    nel tier paganti, downgrade ne esce; owner resta tier 1 anche
-    con Google collegato (plan owner o identity owner)."""
-    if _job_is_owner(job):
-        return 1
-    return 0 if _job_is_priority(job) else 2
+    """2.1.2 tier distinti: 0 Pro (priorita' massima), 1 Creator,
+    2 proprietario, 3 Free. I paganti stanno sopra il
+    proprietario; il Free anziano (aging) resta primo di tutti.
+    Piano corrente: upgrade/downgrade in coda si riflette."""
+    return {"pro": 0, "creator": 1, "owner": 2}.get(
+        _job_current_plan(job), 3)
 
 
 def _pick_next_locked(items: list[Job], now: float,
@@ -21536,7 +21623,7 @@ def _pick_next_locked(items: list[Job], now: float,
                 or (bypass_map or {}).get(job.id, job.bypasses)
                 >= FREE_MAX_BYPASSES):
             return job
-    for tier in (0, 1):  # paganti FIFO, poi proprietario FIFO
+    for tier in (0, 1, 2):  # Pro, Creator, proprietario (FIFO)
         for job in items:
             if _job_queue_tier(job) == tier:
                 return job
@@ -21550,13 +21637,12 @@ def _note_priority_pick(picked: Job, remaining: Any) -> None:
     in fila: dopo 3 pick la coorte Free (mai sorpassata) diventava
     non scavalcabile e drenava tutta davanti ai paganti rimasti
     in coda da prima di lei."""
-    # Audit V129: solo un pagante (tier 0) conta come sorpasso.
-    # Il pick proprietario (tier 1, _job_is_priority True) creava
-    # Free aged (bypasses>=3) che poi saltavano un Pro arrivato
-    # dopo: il proprietario bloccava i paganti per interposta
-    # persona, contro il tier V128. L'aging a tempo (600s)
-    # resta la protezione anti-starvation dietro l'owner.
-    if _job_queue_tier(picked) != 0:
+    # Audit V129: solo un pagante (tier 0 Pro / 1 Creator) conta
+    # come sorpasso. Il pick proprietario (tier 2) creava Free
+    # aged (bypasses>=3) che poi saltavano un Pro arrivato dopo:
+    # il proprietario bloccava i paganti per interposta persona.
+    # L'aging a tempo (600s) resta la protezione anti-starvation.
+    if _job_queue_tier(picked) not in (0, 1):
         return
     _picked_at = picked.queued_at or picked.created_at
     for other in remaining:
@@ -21641,7 +21727,7 @@ def _queue_info(job: Job) -> dict[str, Any]:
                 _pick = j
                 break
         if _pick is None:
-            for _t in (0, 1):  # paganti, poi proprietario (tier)
+            for _t in (0, 1, 2):  # Pro, Creator, proprietario
                 for j in _rest:
                     if _tier[j.id] == _t:
                         _pick = j
@@ -21654,7 +21740,7 @@ def _queue_info(job: Job) -> dict[str, Any]:
         order.append(_pick)
         if _pick is job:
             break
-        if _tier[_pick.id] == 0:  # V129: owner non crea aged
+        if _tier[_pick.id] in (0, 1):  # V129: owner non crea aged
             _picked_at = _pick.queued_at or _pick.created_at
             for j in _rest:
                 if not _prio[j.id] and \
@@ -29121,6 +29207,28 @@ def sanitize_words(
         except (TypeError, ValueError, IndexError, OverflowError):
             continue
         text = re.sub(r"\s+", " ", text).strip()
+        # 2.1.2 emoji/simboli pittografici fuori dal font ASS sul
+        # server uscivano come quadratini: rimossi qui, lettere,
+        # numeri e punteggiatura utile restano. Un token di sole
+        # emoji sparisce e non consuma uno dei 4 posti del blocco.
+        _before_emoji = text
+        text = "".join(
+            ch for ch in text
+            if not (0x1F000 <= ord(ch) <= 0x1FAFF
+                    or 0x2600 <= ord(ch) <= 0x27BF
+                    or 0x2300 <= ord(ch) <= 0x23FF
+                    or 0x2B00 <= ord(ch) <= 0x2BFF
+                    or 0xFE00 <= ord(ch) <= 0xFE0F
+                    or 0xE0100 <= ord(ch) <= 0xE01EF
+                    or ord(ch) in (0x203C, 0x2049, 0x3030, 0x303D,
+                                   0x3297, 0x3299)))
+        text = re.sub(r"\s+", " ", text).strip()
+        # Residui di sequenze emoji (ZWJ ai bordi, punteggiatura
+        # rimasta sola dopo la rimozione): via, niente token vuoti.
+        text = text.strip("\u200d").strip()
+        if text != _before_emoji and text and not any(
+                ch.isalnum() for ch in text):
+            continue
         # V61 via controlli bidi/zero-width (riordinavano il testo ASS)
         text = "".join(ch for ch in text if ord(ch) not in
                        (0x200b, 0x200e, 0x200f, 0xfeff)  # V80 ZWNJ/ZWJ conservati
@@ -42379,7 +42487,8 @@ def _yt_refresh_usable(rec: dict[str, Any]) -> bool:
         return False
 
 
-def _yt_status_snapshot(identity: str) -> dict[str, Any] | None:
+def _yt_status_snapshot(identity: str,
+                        extra_identity: str = "") -> dict[str, Any] | None:
     """Mini-store per yt_status dalla cache JSON, o None.
 
     V125: yt_status faceva _yt_load() = deepcopy dell'intero
@@ -42399,6 +42508,8 @@ def _yt_status_snapshot(identity: str) -> dict[str, Any] | None:
     except OSError:
         return None
     own = _yt_account_key(identity)
+    extra_key = (_yt_account_key(extra_identity)
+                 if str(extra_identity).startswith("google:") else "")
     with _JSON_CACHE_LOCK:
         hit = _JSON_CACHE.get(str(path))
         if not hit or not sig or hit[0][:2] != sig or not hit[0][2] \
@@ -42412,14 +42523,14 @@ def _yt_status_snapshot(identity: str) -> dict[str, Any] | None:
         mini: dict[str, Any] = {}
         if isinstance(link, dict):
             mini["_owner_link"] = copy.deepcopy(link)
-        for _k in {own, link_key}:
+        for _k in {own, link_key, extra_key}:
             if _k and _k in data:
                 mini[_k] = copy.deepcopy(data[_k])
         if "_quota" in data:
             mini["_quota"] = copy.deepcopy(data["_quota"])
         raw = data.get("_revoke_outbox")
         if isinstance(raw, list):
-            _keys = {own, link_key}
+            _keys = {own, link_key, extra_key}
             _seen: set[str] = set()
             _kept: list[Any] = []
             _valid = 0
@@ -42466,17 +42577,34 @@ def _yt_channel_public(rec: dict[str, Any],
     }
 
 
-def yt_status(identity: str) -> dict[str, Any]:
+def yt_status(identity: str,
+              google_identity: str = "") -> dict[str, Any]:
     if not yt_configured():
         return {"configured": False, "connected": False,
-                "channels": []}
+                "channels": [], "needs_owner_link": False}
     with YT_LOCK:
-        store = _yt_status_snapshot(identity)
+        store = _yt_status_snapshot(identity, google_identity)
         if store is None:
             store = _yt_load()
         key = _yt_resolve_key(store, identity)
         channels = [_yt_channel_public(rec, i == 0)
                     for i, rec in enumerate(_yt_channels(store, key))]
+        # 2.1.2 B1: proprietario senza canale risolto ma Google
+        # in sessione con canale collegato: segnala il link
+        # esplicito possibile (mai link automatico, V65 resta).
+        _needs_owner_link = False
+        _google_channel_title = ""
+        if identity == "owner:clipforge" and str(
+                google_identity).startswith("google:") and not any(
+                    c["connected"] for c in channels):
+            _gkey = _yt_account_key(google_identity)
+            if _gkey != key:
+                for _rec in _yt_channels(store, _gkey):
+                    _pub = _yt_channel_public(_rec)
+                    if _pub["connected"]:
+                        _needs_owner_link = True
+                        _google_channel_title = _pub["channel_title"]
+                        break
         default = channels[0] if channels else {
             "channel_id": "", "channel_title": "",
             "channel_avatar": "", "connected": False,
@@ -42495,6 +42623,8 @@ def yt_status(identity: str) -> dict[str, Any]:
                 "channel_avatar": default["channel_avatar"],
                 "channels": channels,
                 "linked": key != _yt_account_key(identity),
+                "needs_owner_link": _needs_owner_link,
+                "google_channel_title": _google_channel_title,
                 "quota": _yt_quota_state(store)}
 
 
@@ -48103,7 +48233,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(200, {"ok": True, "youtube": {
                     "configured": yt_configured(), "connected": False,
                     "login_required": True}}); return
-            self.json_response(200, {"ok": True, "youtube": yt_status(self.youtube_identity())}); return
+            self.json_response(200, {"ok": True, "youtube": yt_status(
+                self.youtube_identity(),
+                google_identity=self.google_identity()
+                if self.is_owner() else "")}); return
         if parsed.path == "/api/youtube/history":
             if not self.login_gate():
                 return
@@ -48199,6 +48332,8 @@ class Handler(BaseHTTPRequestHandler):
                     "error": "Calendario occupato: riprova tra poco."},
                     extra_headers=[("Retry-After", "2")])
                 return
+            if self.is_owner():
+                _owner_ratchet_job_retention(job)
             try:
                 plan = _reconcile_stale_claims(job) or default_schedule(job)
                 cap = PLANS.get(self.plan_for(), PLANS["free"])["calendar_entries"]
@@ -48284,9 +48419,9 @@ class Handler(BaseHTTPRequestHandler):
                         "code": "exports_exhausted",
                         "needed": _exp.get("needed", 0),
                         "exports_left": _exp.get("exports_left", 0),
-                        "error": "Hai raggiunto il limite di "
-                                 "esportazione. Scopri i vantaggi "
-                                 "di Creator."})
+                        "error": _exports_exhausted_error(
+                            current_plan_for_identity(
+                                _job.identity, "free"))})
                 return
             _dl_ip = _normalize_ip_for_trial(self.client_ip())
             if not _slot_pair_acquire("download", _job.identity,
@@ -48408,9 +48543,9 @@ class Handler(BaseHTTPRequestHandler):
                             "code": "exports_exhausted",
                             "exports_left": _exp.get(
                                 "exports_left", 0),
-                            "error": "Hai raggiunto il limite "
-                                     "di esportazione. Scopri i "
-                                     "vantaggi di Creator."})
+                            "error": _exports_exhausted_error(
+                                current_plan_for_identity(
+                                    _job.identity, "free"))})
                     return
             _dl_ip = _normalize_ip_for_trial(self.client_ip())
             # V118 poster .jpg fuori dallo slot download identita'
@@ -51051,6 +51186,68 @@ class Handler(BaseHTTPRequestHandler):
                     "__Host-cf_yt_state=" + hashlib.sha256(_state.encode()).hexdigest()
                     + "; Path=/; Max-Age=900; HttpOnly; Secure; SameSite=Lax")])
             return
+        if parsed.path == "/api/youtube/owner-link":
+            # 2.1.2 B1: link esplicito owner<->Google. Richiede
+            # ENTRAMBI: token proprietario valido e sessione
+            # Google con canale gia' collegato. Mai da solo
+            # Google, mai automatico da status/letture (V65).
+            if not self.is_owner():
+                self.json_response(403, {"ok": False,
+                    "code": "owner_required",
+                    "error": "Solo il proprietario puo' collegare "
+                             "il canale Google alla modalita' "
+                             "proprietario."})
+                return
+            if not self.google_sub():
+                self.json_response(401, {"ok": False,
+                    "code": "login_required",
+                    "error": "Accedi anche con Google: il canale "
+                             "collegato al tuo Google verra' usato "
+                             "come proprietario."})
+                return
+            if _rate_bucket("yt-owner-link:"
+                            + self.google_identity(), 30, 3600):
+                self.json_response(429, {"ok": False,
+                    "code": "rate_limited",
+                    "error": "Troppi tentativi: riprova tra poco."},
+                    extra_headers=[("Retry-After", "60")])
+                return
+            _link_payload = self.read_json(max_bytes=8192)
+            if _link_payload is None or set(_link_payload):
+                self.json_response(400, {"ok": False,
+                    "error": "Dati non validi."}); return
+            if not yt_configured():
+                self.json_response(503, {"ok": False,
+                    "code": "youtube_not_configured",
+                    "error": "Collegamento YouTube non ancora "
+                             "configurato sul server."}); return
+            _g_status = yt_status(self.google_identity())
+            if not any(c.get("connected")
+                       for c in _g_status.get("channels", [])):
+                self.json_response(409, {"ok": False,
+                    "code": "youtube_not_connected_google",
+                    "error": "Nessun canale collegato a questo "
+                             "Google: collegalo prima dal pulsante "
+                             "Collega canale YouTube."}); return
+            try:
+                yt_link_owner_google(self.google_identity(),
+                                     explicit_connect=True)
+            except OSError:
+                self.json_response(507, {"ok": False,
+                    "code": "disk_full",
+                    "error": "Collegamento non salvato: riprova "
+                             "tra poco."}); return
+            try:
+                record_event("owner_youtube_link", "", "")
+            except Exception:
+                pass
+            self.json_response(200, {"ok": True,
+                "message": "Canale collegato anche come "
+                           "proprietario.",
+                "youtube": yt_status(
+                    "owner:clipforge",
+                    google_identity=self.google_identity())})
+            return
         if parsed.path == "/api/youtube/disconnect":
             if not self.login_gate():
                 return
@@ -51237,9 +51434,8 @@ class Handler(BaseHTTPRequestHandler):
                     "code": "exports_exhausted",
                     "needed": _pre.get("needed", 0),
                     "exports_left": _pre.get("exports_left", 0),
-                    "error": "Hai raggiunto il limite di "
-                             "esportazione. Scopri i vantaggi "
-                             "di Creator."})
+                    "error": _exports_exhausted_error(
+                        self.plan_for())})
                 return
             self.json_response(200, {"ok": True,
                 "needed": _pre.get("needed", 0),
@@ -51330,6 +51526,8 @@ class Handler(BaseHTTPRequestHandler):
                     "error": "Calendario occupato: riprova tra poco. Programmazione non partita."},
                     extra_headers=[("Retry-After", "2")])
                 return
+            if self.is_owner():
+                _owner_ratchet_job_retention(job)
             try:
                 _strict_err = _validate_publish_payload(payload, job)
             finally:
@@ -51519,9 +51717,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.json_response(402, {"ok": False,
                         "code": "exports_exhausted",
                         "exports_left": _pre.get("exports_left", 0),
-                        "error": "Hai raggiunto il limite di "
-                                 "esportazione. Scopri i vantaggi "
-                                 "di Creator."})
+                        "error": _exports_exhausted_error(
+                            self.plan_for())})
                     return
             _quota = yt_quota_status()
             if _valid_now and _quota["uploads_remaining"] < 1:
@@ -52031,6 +52228,8 @@ class Handler(BaseHTTPRequestHandler):
                     "error": "Salvataggio calendario occupato: riprova tra poco. Modifiche non salvate."},
                     extra_headers=[("Retry-After", "2")])
                 return
+            if self.is_owner():
+                _owner_ratchet_job_retention(job)
             def _schedule_locked():
                 _strict_err = _validate_schedule_payload(payload["schedule"], job)
                 if _strict_err:
